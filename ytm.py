@@ -49,6 +49,7 @@ import sys
 import time
 from pathlib import Path
 
+VERSION = "0.2.0"
 WIN = os.name == "nt"
 if WIN:   # config in %APPDATA%\ytm, data and logs in %LOCALAPPDATA%\ytm
     _LOCAL = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
@@ -273,8 +274,9 @@ class DataApi:
             owner = sn.get("videoOwnerChannelTitle")
             if not vid or not owner:  # deleted and private videos have no owner
                 continue
-            out.append({"id": vid, "url": watch_url(vid), "title": sn.get("title") or "?",
-                        "artist": owner.removesuffix(" - Topic"), "duration": ""})
+            song, art = clean_track(sn.get("title") or "?", owner)
+            out.append({"id": vid, "url": watch_url(vid), "title": song, "artist": art, "duration": "",
+                        "orig_title": sn.get("title") or "", "orig_artist": owner})
         return out
 
     def count(self, playlist_id: str) -> int:
@@ -294,8 +296,9 @@ class DataApi:
         for n, v in enumerate(self.pages("videos", part="snippet", myRating="like")):
             sn = v.get("snippet") or {}
             if sn.get("categoryId") == "10" and v.get("id"):
-                items.append({"id": v["id"], "url": watch_url(v["id"]), "title": sn.get("title") or "?",
-                              "artist": (sn.get("channelTitle") or "").removesuffix(" - Topic"), "duration": ""})
+                song, art = clean_track(sn.get("title") or "?", sn.get("channelTitle") or "")
+                items.append({"id": v["id"], "url": watch_url(v["id"]), "title": song, "artist": art, "duration": "",
+                              "orig_title": sn.get("title") or "", "orig_artist": sn.get("channelTitle") or ""})
             if len(items) >= 200 or n >= 999:
                 break
         return items
@@ -415,6 +418,41 @@ def cmd_login(rest: list[str]) -> int:
 
 def _dur(t: dict) -> str:
     return t.get("duration") or ""
+
+
+LABEL_WORDS = ("vevo", "records", "recordings", "music", "entertainment", "official", "topic", "label", "group", "tv", "studios", "channel", "media")
+_DECOR = re.compile(r"\s*[\(\[\{][^\)\]\}]*\b(official|lyrics?|audio|video|visuali[sz]er|animated|hd|4k|mv|m/v|music video)\b[^\)\]\}]*[\)\]\}]", re.I)
+_TAIL = re.compile(r"\s*[|\-]?\s*\b(hd|4k|official (music )?video|official audio|lyrics?)\s*$", re.I)
+
+
+def clean_artist(name: str) -> str:
+    n = (name or "").strip()
+    n = re.sub(r"\s*-\s*Topic$", "", n)
+    if n.upper().endswith("VEVO") and len(n) > 4:
+        n = n[:-4].strip()
+    return n
+
+
+def clean_track(title: str, channel: str) -> tuple[str, str]:
+    """(song, artist) for a video title and its channel: drops "(Official Video)" style decorations, splits "Artist - Song" when
+    the channel is a label / VEVO / Topic channel or names the artist, and drops VEVO and "- Topic" from the artist.
+    Titles that merely contain " - " on an ordinary channel are left alone."""
+    t = " ".join(str(title or "").split())
+    for _ in range(3):
+        nt = _DECOR.sub("", t)
+        nt = _TAIL.sub("", nt).strip(" -|")
+        if nt == t or not nt:
+            break
+        t = nt
+    artist = clean_artist(channel)
+    if " - " in t:
+        a, song = t.split(" - ", 1)
+        ch, art_l, a_l = (channel or "").casefold(), artist.casefold(), a.strip().casefold()
+        names_artist = bool(a_l and art_l) and (a_l in art_l or art_l in a_l)
+        label = any(w in ch for w in LABEL_WORDS if w != "topic") and "topic" not in ch
+        if a.strip() and song.strip() and (names_artist or label):
+            t, artist = song.strip(), a.strip()
+    return t or str(title), artist
 
 
 def track_items(tracks: list[dict]) -> list[dict]:
@@ -777,6 +815,15 @@ def vid_of(url: str) -> str:
     return url if re.fullmatch(r"[A-Za-z0-9_-]{11}", url or "") else ""
 
 
+def why_kind(why: str) -> tuple[str, str]:
+    """("taken", device) when another device took the session, ("yielded", who) when the yield rule paused it, else ("paused", "")."""
+    if why.startswith("remote: take on "):
+        return "taken", why[len("remote: take on "):].strip()
+    if why.startswith("yield to "):
+        return "yielded", why[len("yield to "):].strip()
+    return "paused", ""
+
+
 PAUSE_WHY = RUN / "pause-why.json"
 
 
@@ -849,6 +896,89 @@ def load(items: list[dict], mode: str, plist: str = "", shuffle: bool = False, s
             ipc(["loadfile", it["url"], m, opt])          # mpv 0.37
 
 
+# ---------------------------------------------------------------- daemon log, failure guard, handoff lease
+
+LOG_MAX = 1_000_000
+_LOGN = [0]
+HANDOFF = RUN / "handoff.json"   # {"until": t, "by": "...", "from_remote": bool}: a take is in progress here
+NO_AUDIO = "this machine has no audio output, cannot play here; use ytm view <device> to watch another device"
+
+
+def dlog(msg: str) -> None:
+    """One line in the daemon log with a time stamp; the file is emptied when it passes 1 MB. Titles only with YTM_DEBUG."""
+    _LOGN[0] += 1
+    if _LOGN[0] % 100 == 1:
+        try:
+            if LOG.stat().st_size > LOG_MAX:
+                os.truncate(LOG, 0)
+        except OSError:
+            pass
+    print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+def handoff_set(by: str, from_remote: bool, secs: float = 5.0) -> None:
+    try:
+        RUN.mkdir(parents=True, exist_ok=True)
+        HANDOFF.write_text(json.dumps({"until": time.time() + secs, "by": by, "from_remote": from_remote}))
+    except OSError:
+        pass
+
+
+def handoff_active() -> dict | None:
+    d = load_json(HANDOFF)
+    return d if isinstance(d, dict) and float(d.get("until") or 0) > time.time() else None
+
+
+def has_audio_output() -> bool:
+    """False on a machine where mpv can only offer its automatic device (no sound card, no sound server). An explicit
+    YTM_AO (tests use null) skips the check; Windows is assumed to have audio."""
+    if os.environ.get("YTM_AO") or WIN:
+        return True
+    if "audio" in _AUDIO_CACHE:
+        return _AUDIO_CACHE["audio"]
+    _AUDIO_CACHE["audio"] = _has_audio()
+    return _AUDIO_CACHE["audio"]
+
+
+_AUDIO_CACHE: dict = {}
+
+
+def _has_audio() -> bool:
+    try:
+        r = subprocess.run(mpv_cmd() + ["--no-config", "--audio-device=help"], capture_output=True, text=True, timeout=10, env=tool_env())
+    except (OSError, subprocess.SubprocessError):
+        return True       # cannot tell: do not block
+    devs = [ln.split("'")[1] for ln in r.stdout.splitlines() if ln.strip().startswith("'") and ln.count("'") >= 2]
+    return any(d not in ("auto", "null") for d in devs)
+
+
+class PlayGuard:
+    """Stops the runaway: a file that fails to start (mpv error, or ends within 2 s without playing) counts as a failure, and 2 in a
+    row stop playback; more than 6 track starts in 10 s stop it too. Pure logic, the clock is passed in."""
+
+    FAIL_LIMIT, START_LIMIT, START_WINDOW = 2, 6, 10.0
+
+    def __init__(self) -> None:
+        self.fails = 0
+        self.starts: list[float] = []
+
+    def start(self, now: float) -> str:
+        self.starts = [t for t in self.starts if now - t < self.START_WINDOW] + [now]
+        if len(self.starts) > self.START_LIMIT:
+            return "tracks are starting too fast (more than 6 in 10 s)"
+        return ""
+
+    def end(self, reason: str, played: float) -> str:
+        """Called at each file end; returns a stop reason or ''."""
+        if reason == "error" or (reason == "eof" and played < 2.0):
+            self.fails += 1
+        elif reason in ("eof", "stop") and played >= 2.0:
+            self.fails = 0
+        if self.fails >= self.FAIL_LIMIT:
+            return "playback failed to start twice in a row (no audio output, or the track cannot be played)"
+        return ""
+
+
 # ---------------------------------------------------------------- daemon (mpv + MPRIS)
 
 def run_daemon() -> None:
@@ -884,12 +1014,15 @@ async def daemon_main() -> None:
     if not WIN:
         try:
             mpris = await start_mpris(writer, props)
+            props["_mpris"] = True
         except Exception as exc:  # noqa: BLE001 - headless machine without a session bus is fine
             print("ytm: no MPRIS:", exc, flush=True)
     for i, p in enumerate(["pause", "media-title", "idle-active", "duration", "volume", "playlist-pos",
                            "playlist-count", "time-pos", "path"]):
         writer.write((json.dumps({"command": ["observe_property", i + 1, p]}) + "\n").encode())
     await writer.drain()
+
+    guard = PlayGuard()
 
     async def pump():
         while True:
@@ -900,13 +1033,37 @@ async def daemon_main() -> None:
                 msg = json.loads(line)
             except ValueError:
                 continue
-            if msg.get("event") == "property-change":
+            ev = msg.get("event")
+            if ev == "start-file":
+                now = time.time()
+                if props.get("fail") and now - props.get("fail_at", 0) > 3:
+                    props["fail"] = ""
+                props["started_at"], props["pos_at_end"] = now, 0.0
+                props["taken_at"] = 0.0           # a new track played here clears "taken"
+                why = guard.start(now)
+                dlog("start " + vid_of(str(props.get("path") or "")))
+                if why and not props.get("fail"):
+                    stop_playback(writer, props, why)
+            elif ev == "end-file":
+                played = float(props.get("time-pos") or 0) if props.get("started_at") else 0.0
+                reason = str(msg.get("reason") or "")
+                dlog(f"end reason={reason}" + (f" error={msg.get('file_error')}" if msg.get("file_error") else "") + f" played={played:.0f}s")
+                why = guard.end(reason, played)
+                if why and not props.get("fail"):
+                    stop_playback(writer, props, why)
+            if ev == "property-change":
                 if msg["name"] == "pause" and msg.get("data") is True and not props.get("idle-active"):
                     props["why"] = pause_reason()
-                    print(f"ytm: paused ({props['why']})", flush=True)
+                    if why_kind(props["why"])[0] == "taken":
+                        props["taken_at"] = time.time()
+                    dlog(f"paused ({props['why']})")
                 elif msg["name"] == "pause":
-                    props["why"] = ""
+                    props["why"], props["taken_at"] = "", 0.0
                 props[msg["name"]] = msg.get("data")
+                now = time.monotonic()
+                if msg["name"] == "time-pos" and now - props.get("_wrote", 0.0) < 0.5:
+                    continue          # mpv reports the position many times a second; the state file needs it twice a second
+                props["_wrote"] = now
                 write_state(props)
                 if mpris:
                     try:
@@ -916,7 +1073,8 @@ async def daemon_main() -> None:
                         traceback.print_exc()
     pt = asyncio.create_task(pump())
     side = [asyncio.create_task(sync_publisher(props)), asyncio.create_task(sync_commands()),
-            asyncio.create_task(yield_watcher(props)), asyncio.create_task(autoplay_loop(props))]
+            asyncio.create_task(yield_watcher(props)), asyncio.create_task(autoplay_loop(props)),
+            asyncio.create_task(title_loop())]
     await proc.wait()
     pt.cancel()
     for t in side:
@@ -924,6 +1082,14 @@ async def daemon_main() -> None:
     await asyncio.to_thread(publish_final, props)
     for f in (SOCK, PIDF, STATE):
         f.unlink(missing_ok=True)
+
+
+def stop_playback(writer, props: dict, why: str) -> None:
+    """Halt a runaway: empty the queue, stop, and keep the reason where status, the viewer and devices can show it."""
+    props["fail"], props["fail_at"] = why, time.time()
+    dlog("STOP " + why)
+    for cmd in (["playlist-clear"], ["stop"]):
+        writer.write((json.dumps({"command": cmd}) + "\n").encode())
 
 
 class _PipeReader:
@@ -981,7 +1147,10 @@ def write_state(props: dict) -> None:
     d = {"status": status, "title": props.get("media-title") or "", "volume": props.get("volume"),
          "position": props.get("time-pos"), "duration": props.get("duration"),
          "index": props.get("playlist-pos"), "count": props.get("playlist-count"),
-         "radio": vid_of(str(props.get("path") or "")) in RADIO["ids"], "why": props.get("why") or "" if status == "paused" else ""}
+         "radio": vid_of(str(props.get("path") or "")) in RADIO["ids"], "why": props.get("why") or "" if status == "paused" else "",
+         "fail": props.get("fail") or "", "taken_at": props.get("taken_at") or 0, "mpris": bool(props.get("_mpris"))}
+    kind, who = why_kind(d["why"]) if status == "paused" else ("", "")
+    d["kind"], d["by"] = kind, who
     tmp = STATE.with_suffix(".tmp")
     try:
         tmp.write_text(json.dumps(d))
@@ -1215,7 +1384,9 @@ def build_snapshot(props: dict) -> dict | None:
         state = "paused" if props.get("pause") else "playing"
     return {"state": state, "queue": queue, "index": index, "position": props.get("time-pos") or 0,
             "duration": props.get("duration") or 0, "shuffle": bool(meta.get("shuffle")), "list": meta.get("list") or "",
-            "autoplay": bool(meta.get("autoplay", True)), "title": props.get("media-title") or "", "daemon": True}
+            "autoplay": bool(meta.get("autoplay", True)), "title": props.get("media-title") or "", "daemon": True,
+            "taken_by": why_kind(str(props.get("why") or ""))[1] if state == "paused" and why_kind(str(props.get("why") or ""))[0] == "taken" else "",
+            "fail": str(props.get("fail") or "")}
 
 
 def start_session(queue: list[dict], index: int, position: float, plist: str = "", shuffle: bool = False, autoplay: bool = True) -> None:
@@ -1278,6 +1449,7 @@ async def sync_publisher(props: dict) -> None:
 
 CONFIG_FILE = AUTH_DIR / "config.json"   # {"autoplay": true}
 RADIO_BATCH = 20
+RADIO_LEAD = 30.0   # with nothing queued after the current track, radio is fetched when it is this close to ending (or on `next`)
 RADIO = {"ids": set(), "last_fail": 0.0}
 
 
@@ -1325,20 +1497,84 @@ def radio_fetch(last_id: str, seen: set) -> list[dict]:
     return []
 
 
+def queue_vids() -> list[str]:
+    """Video ids of the queue as it is right now (after any clear, remove, jump)."""
+    try:
+        pl = ipc(["get_property", "playlist"]) or []
+    except (OSError, RuntimeError):
+        return []
+    return [v for v in (vid_of(e.get("filename") or "") for e in pl) if v]
+
+
+def radio_seed(seen: list[str]) -> str:
+    """The track radio continues from: the LAST item of the live queue (the current track when it is the last one),
+    never something that was loaded earlier and has since been cleared or removed."""
+    q = queue_vids()
+    return q[-1] if q else (seen[-1] if seen else "")
+
+
 def radio_refill() -> int:
     """Append a batch of related tracks after the last track of this session (starts playing when the player is idle)."""
     meta = read_meta()
     seen = [x for x in meta.get("seen") or [] if isinstance(x, str)]
-    if not seen:
+    seed = radio_seed(seen)
+    if not seed:
         return 0
     try:
-        items = radio_fetch(seen[-1], set(seen))
+        items = radio_fetch(seed, set(seen))
     except Exception as exc:  # noqa: BLE001 - network, API change: the caller prints one line
         raise YtmError(f"autoplay could not fetch related tracks ({exc.__class__.__name__})") from None
     if not items:
         raise YtmError("autoplay found no related tracks")
     load(items, "append-play")
     return len(items)
+
+
+TITLE_FAIL: dict[str, float] = {}
+
+
+def fill_titles() -> int:
+    """Give queue items that have no title yet (a bare video id from a pipe, a take, an old session) their real title and
+    artist, one lookup per untitled track and at most 3 per call. Returns how many were filled."""
+    meta = read_meta()
+    titles = meta.get("titles") if isinstance(meta.get("titles"), dict) else {}
+    now = time.time()
+    todo = [v for v in queue_vids() if (not titles.get(v) or titles.get(v) == v or str(titles.get(v)).startswith("http"))
+            and TITLE_FAIL.get(v, 0) < now][:3]
+    if not todo:
+        return 0
+    from ytmusicapi import YTMusic
+    yt, n = YTMusic(), 0
+    for vid in todo:
+        try:
+            d = yt.get_song(vid).get("videoDetails") or {}
+        except Exception:  # noqa: BLE001 - offline or removed: try again later (not for 5 minutes)
+            TITLE_FAIL[vid] = now + 300
+            continue
+        song, art = clean_track(d.get("title") or "", d.get("author") or "")
+        if song:
+            titles[vid] = f"{song} - {art}" if art else song
+            n += 1
+    meta = read_meta()
+    meta["titles"] = {**(meta.get("titles") or {}), **titles}
+    try:
+        META.write_text(json.dumps(meta))
+    except OSError:
+        pass
+    return n
+
+
+async def title_loop() -> None:
+    last = 0.0
+    while True:
+        await asyncio.sleep(4)
+        if time.time() - last < 4:
+            continue
+        try:
+            if await asyncio.to_thread(fill_titles):
+                last = 0.0
+        except Exception:  # noqa: BLE001
+            last = time.time() + 60
 
 
 def mark_radio() -> None:
@@ -1353,8 +1589,14 @@ async def autoplay_loop(props: dict) -> None:
         mark_radio()
         idle = props.get("idle-active", True)
         count, pos = props.get("playlist-count") or 0, props.get("playlist-pos")
-        want = (not idle and pos is not None and count - pos - 1 <= 2) or (idle and was_active)
+        left_after = count - pos - 1 if pos is not None else 99
+        tp, du = props.get("time-pos"), props.get("duration")
+        near_end = bool(tp is not None and du and du - tp <= RADIO_LEAD)
+        want = (not idle and pos is not None and ((0 < left_after <= 2) or (left_after == 0 and near_end))) or (idle and was_active)
         was_active = not idle
+        if props.get("fail"):
+            was_active = False
+            continue            # playback was stopped on purpose (no audio, runaway): do not refill
         if not want or time.time() < RADIO["last_fail"] + 30 or not session_autoplay():
             continue
         try:
@@ -1463,15 +1705,26 @@ async def yield_watcher(props: dict) -> None:
         except YtmError:
             continue
         who = tr.update(time.time(), local_since, playing, yield_sessions(r, cfg["device"]))
+        if who and handoff_active():
+            dlog(f"yield to {who} skipped: handoff in progress")
+            who = None
         if who and cfg.get("yield", True) is not False:
             try:
                 mark_pause(f"yield to {who}")
                 await asyncio.to_thread(ipc, ["set_property", "pause", True])
             except (OSError, RuntimeError):
                 continue
+            dlog(f"yield decision: paused for {who}")
             log_sync(f"yielded: {who} started playing, ytm paused")
             if SYNC["force"]:
                 SYNC["force"].set()
+
+
+def yield_line() -> str:
+    cfg = sync_cfg()
+    if not cfg:
+        return "yield: off (no sync service configured)"
+    return "yield: " + ("on" if cfg.get("yield", True) is not False else "off")
 
 
 def cmd_yield(rest: list[str]) -> int:
@@ -1497,14 +1750,22 @@ def cmd_yield(rest: list[str]) -> int:
 
 
 def run_remote(c: dict) -> None:
+    dlog(f"remote command {c.get('action')} from {c.get('by') or c.get('from') or '?'}")
     if c.get("action") == "pause":
-        mark_pause("remote: " + str(c.get("by") or "another device or the phone page"))
+        by = str(c.get("by") or "another device or the phone page")
+        if by.startswith("take on "):
+            handoff_set(by, True)         # a take is in progress here: no yield, no counter-take for a few seconds
+        mark_pause("remote: " + by)
         ipc(["set_property", "pause", True])
     elif c.get("action") == "play_ext":      # from the phone page: a browser/app session to play here
         queue, plist, _hit = resolve_track(c.get("vid") or "", c.get("list") or "", c.get("title") or "", c.get("artist") or "",
                                            float(c.get("duration") or 0))
         start_session(queue, 0, float(c.get("position") or 0), plist, False)
     elif c.get("action") == "play" and c.get("queue"):
+        if not has_audio_output():
+            dlog("refused play: no audio output")
+            return
+        handoff_set("play from " + str(c.get("from") or "?"), False)
         start_session(c["queue"], int(c.get("index") or 0), float(c.get("position") or 0), c.get("list") or "", bool(c.get("shuffle")),
                       c.get("autoplay", True) is not False)
 
@@ -1655,6 +1916,15 @@ def cur_title(d: dict) -> str:
     return c.get("title") or d.get("title") or c["id"]
 
 
+def current_vid_pos() -> tuple[str, float]:
+    if not daemon_alive():
+        return "", 0.0
+    try:
+        return vid_of(str(ipc(["get_property", "path"]) or "")), float(ipc(["get_property", "time-pos"]) or 0)
+    except (OSError, RuntimeError):
+        return "", 0.0
+
+
 def local_loaded() -> bool:
     if not daemon_alive():
         return False
@@ -1664,14 +1934,16 @@ def local_loaded() -> bool:
         return False
 
 
-def resume_hint() -> None:
-    """One line when nothing is loaded here but another device played recently. Never auto-takes; silent if the service is down."""
+def resume_hint() -> bool:
+    """One line when nothing is loaded here but another device played recently. Never auto-takes; silent if the service is down.
+    True when a hint was printed."""
     if local_loaded() or not sync_cfg():
-        return
+        return False
+    printed = False
     try:
         now, devs, me = fetch_sessions(2)
     except YtmError:
-        return
+        return False
     best = None
     for n, d in devs.items():
         if n != me and d.get("queue") and last_played(d, now) < 6 * 3600:
@@ -1683,12 +1955,15 @@ def resume_hint() -> None:
         verb = "is playing" if d.get("state") == "playing" else "was playing"
         when = "" if d.get("state") == "playing" else f", {ago(last_played(d, now))}"
         print(f'{best} {verb} "{t}" at {mmss(live_pos(d, now))}{when}. Run: ytm take {best}')
+        printed = True
     live = [x for x in EXT["list"] if x.get("state") == "playing"]
     if live:
         x = max(live, key=ext_rank)
         where = f"On this machine, {x['app']} (browser)" if x["device"] == me and x["kind"] == "browser" else \
             "On this machine, " + x["app"] if x["device"] == me else x["label"]
         print(f'{where} is playing "{ext_title(x)}" at {mmss(ext_pos(x, now))}. Run: ytm take {x["device"]}')
+        printed = True
+    return printed
 
 
 def cmd_devices(rest: list[str]) -> int:
@@ -1731,10 +2006,12 @@ def cmd_devices(rest: list[str]) -> int:
         q = d["queue"]
         when = "now" if d["state"] == "playing" else ago(last_played(d, now))
         note = "" if d.get("daemon_up") else "  [no player running, cannot receive send]"
-        print(f'{tag:<14} {d["state"]:<8} "{cur_title(d)}"  {mmss(live_pos(d, now))}/{mmss(d.get("duration") or 0)}'
+        word = f"taken by {d['taken_by']}" if d.get("taken_by") and d["state"] != "playing" else d["state"]
+        print(f'{tag:<14} {word:<8} "{cur_title(d)}"  {mmss(live_pos(d, now))}/{mmss(d.get("duration") or 0)}'
               f'  [{(d.get("index") or 0) + 1}/{len(q)}]  {when}{note}')
     if EXT["devices"]:
         print("(music outside ytm is watched on: " + ", ".join(sorted(EXT["devices"])) + ")")
+    print(yield_line())
     return 0
 
 
@@ -1746,7 +2023,15 @@ def find_device(devs: dict, name: str, extra: list[str] | tuple = ()) -> str:
     raise YtmError(f"no device called {name!r}; known: " + (", ".join(list(devs) + [e for e in extra if e not in devs]) or "none"))
 
 
-def cmd_take(rest: list[str]) -> int:
+def cmd_take(rest: list[str], force: bool = False) -> int:
+    force = force or "--force" in rest
+    rest = [r for r in rest if r != "--force"]
+    if not has_audio_output():
+        raise YtmError(NO_AUDIO)
+    h = handoff_active()
+    if h and h.get("from_remote") and not force:
+        raise YtmError(f"{str(h.get('by', '')).removeprefix('take on ') or 'another device'} just took this session from here; "
+                       "wait a few seconds, or use: ytm take --force")
     now, devs, me = fetch_sessions()
     want = rest[0].split("(")[0].strip().lower() if rest else None
     cands = []     # (rank, "ytm" | "ext", device, session)
@@ -1769,6 +2054,13 @@ def cmd_take(rest: list[str]) -> int:
     _rank, kind, src, d = max(cands, key=lambda c: c[0])
     if kind == "ext":
         return take_external(d, now, me)
+    cur_vid, _p = current_vid_pos()
+    q = d.get("queue") or []
+    src_vid = q[min(d.get("index") or 0, len(q) - 1)]["id"] if q else ""
+    if cur_vid and cur_vid == src_vid and local_loaded() and not (ipc(["get_property", "pause"])):
+        print(f'Already playing "{cur_title(d)}" here; nothing to take.')
+        return 0
+    handoff_set("take from " + src, False)
     pos = max(0.0, live_pos(d, now) - 2)
     if d["state"] == "playing" and d.get("daemon_up"):
         sync_req("POST", f"/v1/cmd/{src}", {"action": "pause", "by": f"take on {me}"})     # pause the source first, so two machines never play at once
@@ -2075,9 +2367,38 @@ def split_title(t: str) -> tuple[str, str]:
     return t, ""
 
 
+def cw(ch: str) -> int:
+    """Terminal columns one character takes: 2 for CJK and emoji, 0 for combining marks and zero-width joiners."""
+    import unicodedata
+    o = ord(ch)
+    if o < 0x300:
+        return 1
+    if unicodedata.combining(ch) or o in (0x200B, 0x200C, 0x200D, 0xFE0F, 0xFE0E):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F") or 0x1F300 <= o <= 0x1FAFF or 0x2600 <= o <= 0x27BF and unicodedata.east_asian_width(ch) == "W":
+        return 2
+    return 1
+
+
+def swidth(s: str) -> int:
+    return sum(cw(c) for c in str(s))
+
+
 def fit(s: str, w: int) -> str:
+    """The text cut to at most w terminal columns (wide characters count 2), with ~ when something was cut."""
     s = str(s)
-    return s if len(s) <= w else s[:max(0, w - 1)] + "~" if w > 1 else s[:w]
+    if w <= 0:
+        return ""
+    if swidth(s) <= w:
+        return s
+    out, used = [], 0
+    for ch in s:
+        c = cw(ch)
+        if used + c > w - 1:
+            break
+        out.append(ch)
+        used += c
+    return "".join(out) + "~"
 
 
 def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list[float] | None, color: bool = True) -> list[str]:
@@ -2093,7 +2414,7 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
         aw = ah * 2
         if aw > cols // 2:
             aw, ah = (cols // 2) // 2 * 2, (cols // 2) // 4 * 2
-    rw = cols - (aw + 3 if aw else 0)
+    rw = max(1, cols - (aw + 3 if aw else 0) - 1)     # never the last column: some terminals wrap there
     right: list[str] = []
     if d.get("local"):
         t, a = split_title(d.get("title") or "")
@@ -2102,19 +2423,30 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
         right.append("")
         pos, dur = d.get("pos") or 0, d.get("dur") or 0
         tm, td = mmss(pos), mmss(dur)
-        bw = max(8, rw - len(tm) - len(td) - 4)
-        fill = int(bw * min(1.0, pos / dur)) if dur else 0
-        right.append(f"{tm} [" + "=" * max(0, fill - 1) + (">" if fill else "") + "-" * (bw - fill) + f"] {td}")
+        bw = rw - len(tm) - len(td) - 4
+        if bw >= 4:
+            fill = int(bw * min(1.0, pos / dur)) if dur else 0
+            right.append(f"{tm} [" + "=" * max(0, fill - 1) + (">" if fill else "") + "-" * (bw - fill) + f"] {td}")
+        else:
+            right.append(fit(f"{tm} / {td}", rw))
         state = (d.get("status") or "stopped").upper()
-        right.append(f"{state}   vol {int(d.get('vol') or 0)}   track {(d.get('index') or 0) + 1}/{d.get('count') or 0}")
+        if d.get("kind") == "taken":
+            state = ("\x1b[33m" if color else "") + f"TAKEN by {d.get('by')}  (t to take it back)" + R
+        elif d.get("kind") == "yielded":
+            state = ("\x1b[36m" if color else "") + f"YIELDED to {d.get('by')}" + R
+        elif d.get("fail"):
+            state = ("\x1b[31m" if color else "") + "STOPPED: " + fit(str(d["fail"]), max(10, rw - 12)) + R
+        right.append(fit(f"{state}   vol {int(d.get('vol') or 0)}   track {(d.get('index') or 0) + 1}/{d.get('count') or 0}", rw))
         right.append(DIM + fit("next: " + (d.get("next") or "(end of queue)"), rw) + R)
         right.append("")
-        if bars is not None:
+        if bars is not None and d.get("kind") != "taken":
             room = max(0, min(10, rows - 3 - len(right) - 1))
             for lv in range(room, 0, -1):
                 right.append("".join("#" if b * room >= lv - 0.5 else " " for b in bars)[:rw])
     else:
-        right.append(B + "Nothing is playing on this machine" + R)
+        right.append(B + fit("Nothing is playing on this machine", rw) + R)
+        if d.get("fail"):
+            right.append(("\x1b[31m" if color else "") + fit("stopped: " + str(d["fail"]), rw) + R)
         right.append("")
         if d.get("others"):
             right.append("Other devices:")
@@ -2131,11 +2463,13 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
         r = right[i] if i < len(right) else ""
         if aw:
             left = art[i] if art and i < len(art) else " " * aw
+            if d.get("kind") == "taken" and color and art:
+                left = DIM + left
             out.append(left + R + "\x00" + r)   # left | right: painted separately, so bars never repaint the art
         else:
             out.append(r)
     out.append("")
-    out.append(DIM + fit("space pause  n next  p prev  +/- volume  left/right seek 10s  t take  q quit", cols) + R)
+    out.append(DIM + fit("space pause  n next  p prev  +/- volume  left/right seek 10s  t take  q quit", cols - 1) + R)
     return out
 
 
@@ -2273,7 +2607,9 @@ def cmd_view(rest: list[str]) -> int:
                         cur = next((i for i, e in enumerate(pl) if e.get("current")), 0)
                         q_info["vid"] = vid_of(pl[cur].get("filename") or "") if pl else ""
                         nxt = pl[cur + 1] if cur + 1 < len(pl) else None
-                        q_info["next"] = (nxt.get("title") or vid_of(nxt.get("filename") or "")) if nxt else ""
+                        ttl = read_meta().get("titles") or {}
+                        nv = vid_of(nxt.get("filename") or "") if nxt else ""
+                        q_info["next"] = (ttl.get(nv) or nxt.get("title") or "(loading title)") if nxt else ""
                     levels = read_levels(ipc(["get_property", "af-metadata/ytmviz"])) if d.get("status") == "playing" else (0.0, 0.0, 0.0)
                 except (OSError, RuntimeError):
                     levels = (0.0, 0.0, 0.0)
@@ -2291,7 +2627,7 @@ def cmd_view(rest: list[str]) -> int:
             if aw > cols // 2:
                 aw, ah = (cols // 2) // 2 * 2, (cols // 2) // 4 * 2
             art = start_art(q_info["vid"], aw, ah, mode) if (d["local"] and aw) else None
-            nb = max(8, min(60, cols - (aw + 3 if aw else 0)))
+            nb = max(4, min(60, cols - (aw + 3 if aw else 0) - 1))
             bars = bars_state.step(nb, *levels, t0) if d["local"] else None
             frame = build_frame(cols, rws, d, art, bars, color)
             buf = paint(prev, frame, aw + 4 if aw else 0)
@@ -2319,6 +2655,8 @@ def cmd_view(rest: list[str]) -> int:
                     ipc(["seek", 10.0])
                 elif key == "LEFT":
                     ipc(["seek", -10.0])
+                elif key in ("t", "T") and not has_audio_output():
+                    say("no audio output here: t is off (view another device instead)")
                 elif key in ("t", "T") and not st["busy"]:
                     st["busy"] = True
                     say("taking from the most recent other device ...")
@@ -2370,9 +2708,10 @@ def status_text() -> str:
     except (OSError, ValueError):
         return "stopped" if daemon_alive() else "not running"
     if d["status"] == "stopped":
-        return "stopped"
+        return "stopped" + (f": {d['fail']}" if d.get("fail") else "")
     pos, dur = d.get("position") or 0, d.get("duration") or 0
-    return (f"{d['status']}: {d['title']}  {int(pos) // 60}:{int(pos) % 60:02d}/{int(dur) // 60}:{int(dur) % 60:02d}"
+    word = {"taken": f"taken by {d.get('by')}", "yielded": f"yielded to {d.get('by')}"}.get(d.get("kind") or "", d["status"])
+    return (f"{word}: {d['title']}  {int(pos) // 60}:{int(pos) % 60:02d}/{int(dur) // 60}:{int(dur) % 60:02d}"
             f"  vol {int(d.get('volume') or 0)}  [{(d.get('index') or 0) + 1}/{d.get('count') or 0}]" + ("  [radio]" if d.get("radio") else "")
             + (f"  (paused by {d['why']})" if d["status"] == "paused" and d.get("why") else ""))
 
@@ -2742,10 +3081,13 @@ def go_next() -> None:
 def status_fields() -> dict:
     d = load_json(STATE) if daemon_alive() else None
     if not isinstance(d, dict):
-        return {"state": "stopped" if daemon_alive() else "not running", "title": "", "artist": "", "pos": "0:00", "dur": "0:00",
+        return {"state": "stopped" if daemon_alive() else "not running", "taken_by": "", "taken_at": 0, "fail": "", "title": "", "artist": "", "pos": "0:00", "dur": "0:00",
                 "vol": 0, "index": 0, "count": 0, "radio": False, "why": ""}
     t, a = split_title(d.get("title") or "")
-    return {"state": d.get("status") or "stopped", "title": t, "artist": a, "pos": tm(d.get("position") or 0), "dur": tm(d.get("duration") or 0),
+    st = d.get("status") or "stopped"
+    kind = d.get("kind") or ""
+    return {"state": kind if kind in ("taken", "yielded") else st, "taken_by": d.get("by") if kind == "taken" else "",
+            "taken_at": d.get("taken_at") or 0 if kind == "taken" else 0, "fail": d.get("fail") or "", "title": t, "artist": a, "pos": tm(d.get("position") or 0), "dur": tm(d.get("duration") or 0),
             "vol": int(d.get("volume") or 0), "index": (d.get("index") or 0) + 1, "count": d.get("count") or 0,
             "radio": bool(d.get("radio")), "why": d.get("why") or ""}
 
@@ -2760,6 +3102,7 @@ def cmd_status(rest: list[str]) -> int:
         fmt_t = rest[i + 1]
     time.sleep(0.15)
     f = status_fields()
+    f["yield"] = yield_line().split()[1]
     playing = f["state"] == "playing"
     if quiet:
         return 0 if playing else 1
@@ -2772,6 +3115,7 @@ def cmd_status(rest: list[str]) -> int:
         if "--local" not in rest:
             for ln in also_playing():
                 print(ln)
+        print(yield_line())
     return 0 if playing else 1
 
 
@@ -2793,6 +3137,66 @@ def cmd_forget(name: str) -> int:
     return 0
 
 
+def cmd_doctor(rest: list[str]) -> int:
+    """A self-check of this machine: one line per thing, so problems show without reading logs."""
+    bad = [0]
+
+    def line(level: str, what: str, detail: str = "") -> None:
+        if level == "FAIL":
+            bad[0] += 1
+        print(f"{level:<4}  {what}" + (f": {detail}" if detail else ""))
+    line("ok", "ytm", f"{VERSION}, python {sys.version.split()[0]}, {'windows' if WIN else 'linux'}")
+    try:
+        r = subprocess.run(mpv_cmd() + ["--version"], capture_output=True, text=True, timeout=10, env=tool_env())
+        line("ok", "mpv", (r.stdout.splitlines() or ["?"])[0].split(" Copyright")[0])
+    except (OSError, subprocess.SubprocessError):
+        line("FAIL", "mpv", "not found (install mpv)")
+    try:
+        r = subprocess.run([ytdlp_path(), "--version"], capture_output=True, text=True, timeout=10, env=tool_env())
+        line("ok", "yt-dlp", r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        line("FAIL", "yt-dlp", "not found")
+    try:
+        import ytmusicapi
+        line("ok", "ytmusicapi", getattr(ytmusicapi, "__version__", "?"))
+    except ImportError:
+        line("FAIL", "ytmusicapi", "not installed")
+    line("ok" if has_audio_output() else "WARN", "audio output", "found" if has_audio_output() else "none: this machine cannot play (use ytm view <device>)")
+    st = load_json(STATE) if daemon_alive() else None
+    if daemon_alive():
+        line("ok", "player", "running" + (f", {st.get('status')}" if isinstance(st, dict) else ""))
+        if WIN:
+            line("ok", "media controls", "Windows SMTC through mpv --media-controls")
+        else:
+            line("ok" if isinstance(st, dict) and st.get("mpris") else "WARN", "MPRIS", "exported" if isinstance(st, dict) and st.get("mpris")
+                 else "not exported (no session bus, or the player predates this check; media keys will not work)")
+    else:
+        line("ok", "player", "not running (it starts with the first play)")
+    cfg = sync_cfg()
+    if not cfg:
+        line("ok", "sync service", "not configured (single machine mode)")
+    else:
+        t0 = time.time()
+        try:
+            r = sync_req("GET", "/v1/sessions", None, 4, cfg)
+            line("ok", "sync service", f"reachable ({int((time.time() - t0) * 1000)} ms), this device is {cfg['device']!r}")
+            devs = r.get("devices") or {}
+            line("ok", "devices", ", ".join(f"{n} ({d.get('state')}{'' if d.get('daemon_up') else ', no player'})" for n, d in devs.items()) or "none yet")
+            exts = [x for x in r.get("external") or [] if isinstance(x, dict)]
+            seen = cfg["device"] in (r.get("ext_devices") or [])
+            mine = [x for x in exts if x.get("device") == cfg["device"]]
+            line("ok" if seen else "WARN", "outside-ytm publisher", ("running here, " + f"{len(mine)} session(s) seen ("
+                 + ", ".join(sorted({str(x.get('state')) for x in mine}) or ["none"]) + ")") if seen else
+                 "not seen on this device (ytm_external.py is not running or cannot reach the service)")
+            line("ok", "watched elsewhere", ", ".join(sorted(r.get("ext_devices") or [])) or "nowhere")
+        except YtmError as exc:
+            line("FAIL", "sync service", str(exc))
+    line("ok", "yield", yield_line().split(": ", 1)[1])
+    line("ok", "autoplay", "on" if autoplay_enabled() else "off")
+    line("ok", "login", ", ".join(x for x, ok in (("browser headers", BROWSER_FILE.is_file()), ("google sign-in", OAUTH_FILE.exists() and OAUTH_CLIENT.exists())) if ok) or "none (search and play need none)")
+    return 1 if bad[0] else 0
+
+
 HELP = """ytm: a terminal YouTube Music player (mpv + yt-dlp + ytmusicapi)
 
 PLAY
@@ -2807,6 +3211,7 @@ QUEUE
   ytm jump 3 | ytm remove 3 | ytm clear
 
 CONTROL
+  ytm play (no argument) | p            resume, or start the loaded queue, or point at another device's session
   ytm pause | resume | toggle | next | prev | stop        ytm vol 50 | vol +5
   ytm seek 5s | -30s | 1m30s | 1:30 | @90 | 50%          ytm ff [s] | rw [s] | restart
   ytm status [--json | --format '{state} {title} {pos}/{dur}' | -q | --local]     ytm pause --all | resume --all
@@ -2822,6 +3227,7 @@ VIEWER
   ytm view [--mono]                    full-screen ASCII album art, progress and level bars (alias: viz)
 
 SETTINGS
+  ytm doctor            self-check of this machine (tools, audio output, player, sync service, publisher, yield)
   ytm yield [on|off]    pause when another of your sessions starts playing
   ytm autoplay [on|off] keep going with related tracks when the queue runs out
 
@@ -2833,7 +3239,7 @@ ALIASES = {"skip": "next", "back": "prev", "previous": "prev", "np": "status", "
            "playpause": "toggle", "unpause": "resume", "pl": "playlist", "viz": "view", "ls": "list"}
 KNOWN = ["play", "queue", "search", "pause", "resume", "toggle", "next", "prev", "stop", "seek", "vol", "status", "list", "login", "lib",
          "playlists", "play-playlist", "playlist", "liked", "devices", "take", "send", "yield", "autoplay", "view", "help", "ff", "rw",
-         "restart", "jump", "remove", "clear", "skip", "back", "previous", "np", "now", "q", "pl", "viz", "library", "pause-all", "resume-all"]
+         "restart", "jump", "remove", "clear", "doctor", "p", "skip", "back", "previous", "np", "now", "q", "pl", "viz", "library", "pause-all", "resume-all"]
 
 
 def cmd_play_queue(cmd: str, rest: list[str]) -> int:
@@ -2869,7 +3275,7 @@ def cmd_play_queue(cmd: str, rest: list[str]) -> int:
             play_items(items, shuffle, pl["playlistId"], autoplay is not False, quiet=True)
             return 0
     if cmd == "play" and not rest and not piped_stdin():
-        raise SystemExit("usage: ytm play <query | number | -> [-n N] [-i] [--no-autoplay]")
+        return play_bare()
     items, labels = pick_items(rest, n, interactive, force)
     if not items:
         raise SystemExit("ytm: no results")
@@ -2882,6 +3288,35 @@ def cmd_play_queue(cmd: str, rest: list[str]) -> int:
     for i, h in enumerate(items):
         print(("Playing" if replace and i == 0 or cmd == "play" else "Queued") + (f" {labels[i]}" if labels[i] else "") + ": " + fmt(h))
     return 0
+
+
+def play_bare() -> int:
+    """`ytm play` with no argument: resume a paused player, start a loaded queue that stopped, else point at another device's
+    session; only with nothing at all show the usage."""
+    if daemon_alive():
+        try:
+            idle = bool(ipc(["get_property", "idle-active"]))
+            count = int(ipc(["get_property", "playlist-count"]) or 0)
+            if not idle:
+                if ipc(["get_property", "pause"]):
+                    ipc(["set_property", "pause", False])
+                    time.sleep(0.15)
+                    print(status_text())
+                else:
+                    print("already playing: " + status_text())
+                return 0
+            if count:
+                pos = ipc(["get_property", "playlist-pos"])
+                ipc(["playlist-play-index", pos if isinstance(pos, int) and pos >= 0 else 0])
+                ipc(["set_property", "pause", False])
+                time.sleep(0.15)
+                print(status_text())
+                return 0
+        except (OSError, RuntimeError):
+            pass
+    if resume_hint():
+        return 0
+    raise SystemExit("usage: ytm play <query | number | -> [-n N] [-i] [--no-autoplay]   (nothing is loaded to resume)")
 
 
 def cmd_playlist_pick(cmd: str, rest: list[str]) -> int:
@@ -2964,6 +3399,16 @@ def dispatch(argv: list[str]) -> int:
             resume_hint()
         return 0
     cmd, rest = argv[0], argv[1:]
+    if cmd == "p":      # short for toggle-or-play
+        if local_loaded():
+            mark_pause("ytm toggle")
+            ipc(["cycle", "pause"])
+            time.sleep(0.15)
+            print(status_text())
+            return 0
+        return play_bare()
+    if cmd == "stop" and not daemon_alive():
+        return 0
     if cmd == "_daemon":
         run_daemon()
         return 0
@@ -3007,6 +3452,8 @@ def dispatch(argv: list[str]) -> int:
         return sync_cmd(lambda r: cmd_toggle_config(r, "autoplay", "keep playing related tracks when the queue runs out"), argv)
     if cmd == "view":
         return cmd_view(rest)
+    if cmd == "doctor":
+        return cmd_doctor(rest)
     if cmd in ("resume", "unpause") and not local_loaded():
         resume_hint()
     if cmd == "status":
@@ -3029,6 +3476,9 @@ def dispatch(argv: list[str]) -> int:
         raise SystemExit(f"ytm: unknown command {cmd!r}" + (f" (did you mean: {ALIASES.get(near[0], near[0])}?)" if near else " (try: ytm help)"))
     need_daemon()
     if cmd == "pause":
+        if ipc(["get_property", "pause"]) and not ipc(["get_property", "idle-active"]):
+            print("already paused: " + status_text())
+            return 0
         mark_pause("ytm pause")
         ipc(["set_property", "pause", True])
     elif cmd in ("resume", "unpause"):
@@ -3079,6 +3529,9 @@ def dispatch(argv: list[str]) -> int:
             pos = int(ipc(["get_property", "playlist-pos"]) or 0)
             ipc(["playlist-clear"])      # keeps the track that is playing
             print(f"cleared {max(0, count - 1)} tracks from the queue")
+            cur = status_fields()
+            if cur["title"] and session_autoplay():
+                print(f'autoplay will continue with radio from "{cur["title"]}"' + (f" - {cur['artist']}" if cur["artist"] else ""))
             return 0
         if not rest:
             raise SystemExit(f"usage: ytm {cmd} <position>   (see: ytm queue)")

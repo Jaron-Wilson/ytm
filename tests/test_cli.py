@@ -141,7 +141,7 @@ class NoTracebackTests(unittest.TestCase):
              ["remove", "99"], ["clear"], ["search"], ["play"], ["queue", "-i"], ["status"], ["status", "--format"], ["status", "-q"], ["list"],
              ["take"], ["take", "nobody"], ["send"], ["send", "nobody"], ["devices"], ["devices", "--forget"], ["yield", "maybe"],
              ["autoplay", "maybe"], ["login", "--file", "/nonexistent"], ["playlist"], ["playlist", "3"], ["playlists"], ["liked"], ["lib"],
-             ["play-playlist"], ["next"], ["prev"], ["pause"], ["resume"], ["toggle"], ["stop"], ["restart"], ["skiip"], ["nonsense"], ["help"]]
+             ["play-playlist"], ["next"], ["prev"], ["pause"], ["resume"], ["toggle"], ["stop"], ["restart"], ["skiip"], ["nonsense"], ["help"], ["doctor"], ["p"], ["play"]]
 
     def test_no_traceback(self):
         with tempfile.TemporaryDirectory() as d:
@@ -150,7 +150,7 @@ class NoTracebackTests(unittest.TestCase):
                 r = subprocess.run([sys.executable, str(ROOT / "ytm.py")] + args, env=env, capture_output=True, text=True, timeout=30,
                                    stdin=subprocess.DEVNULL)
                 self.assertNotIn("Traceback", r.stderr + r.stdout, args)
-                if args not in (["help"], ["status", "-q"]):
+                if args not in (["help"], ["status", "-q"], ["stop"]):
                     self.assertTrue(r.stderr.strip() or r.stdout.strip(), args)
 
 
