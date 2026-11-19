@@ -2092,7 +2092,17 @@ def cmd_yield(rest: list[str]) -> int:
 
 JAM = {"role": "none", "rev": 0, "offset": 0.0, "seen": None, "view": {}, "tick": 0}   # role: none | pending | host | member
 JAM_SAVED = RUN / "jam-saved.json"   # a member's own queue and position, restored when it leaves the jam
+JAM_STATUS = RUN / "jam-status.json"  # the connection state and its history (written by the daemon; `ytm jam status` shows it)
+JAM["link"] = ytm_jam.JamLink()
 JAM_WAIT = 2.0
+
+
+def jam_save_status() -> None:
+    try:
+        save_json(JAM_STATUS, {"role": JAM["role"], "code": (JAM["view"] or {}).get("code") or "", "link": JAM["link"].snapshot(),
+                               "updated": time.time()})
+    except OSError:
+        pass
 
 
 def jam_active() -> bool:
@@ -2234,6 +2244,7 @@ async def jam_loop(props: dict) -> None:
             JAM["role"] = "none"
             await asyncio.sleep(10)
             continue
+        link = JAM["link"]
         try:
             view = JAM["view"] or {}
             if JAM["role"] == "host":
@@ -2244,11 +2255,19 @@ async def jam_loop(props: dict) -> None:
                     log_sync(f"jam: publish failed ({exc})")
             t0 = time.time()
             view = await asyncio.to_thread(sync_req, "GET", f"/v1/jam/poll?device={quote(cfg['device'], safe='')}&since={JAM['rev']}&wait={JAM_WAIT}",
-                                           None, JAM_WAIT + 10, cfg)
+                                           None, ytm_jam.JamLink.STALE, cfg)
             t1 = time.time()
-        except YtmError:
-            await asyncio.sleep(5)
+        except YtmError as exc:
+            was_ok = link.state == "ok"
+            wait = link.fail(str(exc)[:80])
+            if was_ok:
+                log_sync(f"jam: connection to the hub dropped ({exc}); retrying")
+            jam_save_status()
+            await asyncio.sleep(wait)
             continue
+        if link.ok() == "back":
+            log_sync("jam: connection to the hub is back; the jam continues")
+        jam_save_status()
         JAM["offset"] = ytm_jam.clock_offset(t0, t1, float(view.get("now") or t1))
         JAM["rev"], JAM["view"] = int(view.get("rev") or 0), view
         try:
@@ -2318,12 +2337,22 @@ def jam_open_list() -> list[dict]:
 
 
 def jam_load(V) -> None:
-    """Refresh what the Jam panel shows: this device's state and the open jams (a sync call, a few seconds at most)."""
+    """Refresh what the Jam panel shows: this device's state and the open jams (a sync call, a few seconds at most).
+    A drop and a return are shown as a toast once each; leaving the jam by a kick or the host ending it is said too."""
+    before = (V.jam_view or {}).get("role")
+    V.jam_loaded_at = time.time()
     try:
-        V.jam_me, V.jam_view = jam_get_view()
+        V.jam_me, view = jam_get_view()
         V.jam_jams = jam_open_list()
+        if V.jam_err:
+            V.say("connected to the jam hub again")
         V.jam_err = ""
+        V.jam_view = view
+        if before in ("host", "member") and view.get("role") not in ("host", "member"):
+            V.say("you are no longer in the jam" + (f": {view['note']}" if view.get("note") else ""))
     except YtmError as exc:
+        if not V.jam_err:
+            V.say("jam hub: connection dropped, reconnecting...")
         V.jam_err = str(exc)
     V.jam_sel = max(0, min(V.jam_sel, len(V.jam_jams) - 1))
 
@@ -2493,7 +2522,7 @@ def jam_panel_lines(V, me: str) -> dict:
     role = v.get("role") or "none"
     lines = []
     if V.jam_err:
-        lines.append("Sync service: " + V.jam_err)
+        lines.append("reconnecting... (" + V.jam_err + "; retrying)")
     members = list(v.get("members") or [])
     if V.jam_mode == "settings":
         vals = jam_setting_values(V)
@@ -2566,6 +2595,8 @@ def jam_panel_lines(V, me: str) -> dict:
     lines.append("")
     if V.jam_msg:
         lines.append(V.jam_msg)
+    if V.msg and time.time() < V.msg_until:       # toasts (connection, kicks) show here too: the panel covers the status line
+        lines.append("> " + V.msg)
     if role == "host":
         lines.append("E stop hosting   R rename   O settings   Y/N accept or decline   Esc close")
     elif role == "member":
@@ -2589,6 +2620,12 @@ def cmd_jam(rest: list[str]) -> int:
     if sub in ("status", "show"):
         for line in jam_lines(sync_req("GET", "/v1/jam/status?device=" + quote(me, safe=""), None, 6, cfg), me):
             print(line)
+        st = load_json(JAM_STATUS)
+        if isinstance(st, dict) and isinstance(st.get("link"), dict):
+            link = st["link"]
+            print(f"connection: {link.get('state')}" + ("" if link.get("state") == "ok" else " (reconnecting)"))
+            for ev in (link.get("events") or [])[-5:]:
+                print(f"  {time.strftime('%H:%M:%S', time.localtime(ev.get('t') or 0))}  {ev.get('what')}")
         return 0
     if sub == "start":
         if "--public" in args:
@@ -4090,6 +4127,7 @@ class ViewState:
         self.jam_mode = "list"          # list | settings | rename
         self.jam_name_input = ""
         self.jam_presettings: dict = {} # settings chosen before hosting; sent with the start
+        self.jam_loaded_at = 0.0        # when the panel last asked the hub (it asks again every few seconds while open)
         self.hscroll = 0
         self.redraw = False
         self.note_until = 0.0
@@ -4896,6 +4934,8 @@ def cmd_view(rest: list[str]) -> int:
                 out.write(buf)
                 out.flush()
             prev = grid
+            if V.jam_on and time.time() - V.jam_loaded_at > 3:
+                hooks["jam_load"]()          # the open Jam panel keeps its state and its connection line current
             for key in keys.read(max(0.0, 1.0 / FPS - (time.time() - t0))):
                 try:
                     if view_key(V, key, act, hooks):

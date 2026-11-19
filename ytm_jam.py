@@ -96,6 +96,60 @@ def drift_action(local: float, target: float) -> tuple[str, float]:
     return "steady", 1.0
 
 
+class JamLink:
+    """The connection to the hub, as a state machine with a short history (for the status file and the panel).
+
+    ok() after a good answer, fail() after an error. Silence for STALE seconds counts as a failure too (check()).
+    fail() returns the wait before the next try (backoff). Pure: the clock is passed in."""
+
+    STALE = 10.0
+    BACKOFF = (1.0, 2.0, 4.0, 8.0, 10.0)
+    KEEP = 30
+
+    def __init__(self, clock=time.time) -> None:
+        self.clock = clock
+        self.state = "ok"
+        self.last_ok = clock()
+        self.down_since = 0.0
+        self.fails = 0
+        self.events: list[dict] = []
+
+    def _event(self, what: str) -> None:
+        self.events = (self.events + [{"t": round(self.clock(), 1), "what": what}])[-self.KEEP:]
+
+    def ok(self) -> str:
+        """A good answer. Returns "back" when this ends an outage, else ""."""
+        now = self.clock()
+        self.last_ok = now
+        self.fails = 0
+        if self.state == "down":
+            self.state = "ok"
+            self._event(f"connection back after {int(now - self.down_since)} s")
+            return "back"
+        return ""
+
+    def fail(self, why: str = "no answer") -> float:
+        """An error or a silence. Returns how long to wait before the next try."""
+        now = self.clock()
+        if self.state == "ok":
+            self.state = "down"
+            self.down_since = now
+            self._event(f"connection dropped: {why}")
+        self.fails += 1
+        return self.BACKOFF[min(self.fails - 1, len(self.BACKOFF) - 1)]
+
+    def check(self) -> bool:
+        """True (and a failure is recorded) when the hub has been silent for STALE seconds."""
+        if self.state == "ok" and self.clock() - self.last_ok > self.STALE:
+            self.fail("no reply for 10 s")
+            return True
+        return False
+
+    def snapshot(self) -> dict:
+        return {"state": self.state, "since": self.down_since if self.state == "down" else self.last_ok,
+                "events": list(self.events)}
+
+
 def clock_offset(t_sent: float, t_recv: float, hub_now: float) -> float:
     """Seconds to add to this machine's clock to get the hub's (NTP style, from one poll: the hub stamped its
     answer halfway through the round trip)."""
@@ -194,7 +248,7 @@ class Hub:
             raise JamError("you are not hosting a jam", 403)
         return code, jam
 
-    def _view(self, device: str, now: float) -> dict:
+    def _view(self, device: str, now: float, pop: bool = True) -> dict:
         out: dict = {"rev": self.rev, "now": now}
         code = self.where.get(device)
         jam = self.jams.get(code) if code else None
@@ -211,7 +265,7 @@ class Hub:
             out.update(role="pending", code=self.asking[device], host=self.jams[self.asking[device]]["host"])
         else:
             out["role"] = "none"
-        note = self.notes.pop(device, "")
+        note = self.notes.pop(device, "") if pop else self.notes.get(device, "")
         if note:
             out["note"] = note
         return out
@@ -245,11 +299,12 @@ class Hub:
             return self._view(device, self.clock())
 
     def status(self, device: str) -> dict:
+        """This device's view without consuming its note: the daemon's poll delivers kicks and endings."""
         with self.cond:
             now = self.clock()
             if self._prune(now):
                 self._bump()
-            return self._view(device, now)
+            return self._view(device, now, pop=False)
 
     def listing(self) -> list[dict]:
         with self.cond:

@@ -305,6 +305,94 @@ class JamSettings(unittest.TestCase):
         self.assertEqual(e.exception.code, 423)
 
 
+class LinkTests(unittest.TestCase):
+    """The connection state machine with a scripted clock: drops, backoff, silence and recovery."""
+
+    def test_drop_backoff_and_back(self):
+        clk = FakeClock(100.0)
+        link = ytm_jam.JamLink(clock=clk)
+        self.assertEqual(link.fail("refused"), 1.0)
+        self.assertEqual(link.state, "down")
+        clk.t += 1
+        self.assertEqual(link.fail("refused"), 2.0)          # backoff doubles
+        for _ in range(6):
+            link.fail("refused")
+        self.assertEqual(link.fail("refused"), 10.0)         # capped
+        clk.t += 20
+        self.assertEqual(link.ok(), "back")
+        self.assertEqual(link.state, "ok")
+        self.assertEqual(link.ok(), "")                      # no second "back"
+        whats = [e["what"] for e in link.events]
+        self.assertTrue(whats[0].startswith("connection dropped: refused"))
+        self.assertTrue(whats[-1].startswith("connection back after"))
+        self.assertEqual(link.fails, 0)
+
+    def test_silence_counts_as_a_drop(self):
+        clk = FakeClock(0.0)
+        link = ytm_jam.JamLink(clock=clk)
+        clk.t = 9.0
+        self.assertFalse(link.check())
+        clk.t = 10.5
+        self.assertTrue(link.check())
+        self.assertEqual(link.state, "down")
+        self.assertIn("no reply for 10 s", link.events[-1]["what"])
+        self.assertFalse(link.check())                       # already down: not counted again
+
+    def test_history_is_kept_short(self):
+        clk = FakeClock(0.0)
+        link = ytm_jam.JamLink(clock=clk)
+        for _ in range(40):
+            link.fail("x")
+            link.ok()
+        self.assertLessEqual(len(link.events), ytm_jam.JamLink.KEEP)
+
+
+class DropTests(unittest.TestCase):
+    """A fake sync service that drops the connection on purpose: the client sees errors, then answers again."""
+
+    def test_client_sees_drops_and_recovers(self):
+        import http.server
+        import threading as th
+        drops = {"left": 2}
+
+        class Flaky(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if drops["left"] > 0:
+                    drops["left"] -= 1
+                    self.close_connection = True
+                    self.connection.close()          # drop without a reply
+                    return
+                body = b'{"role": "none", "rev": 1, "now": 0}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Flaky)
+        th.Thread(target=srv.serve_forever, daemon=True).start()
+        cfg = {"url": f"http://127.0.0.1:{srv.server_address[1]}", "token": "t" * 32, "device": "pc"}
+        clk = FakeClock(0.0)
+        link = ytm_jam.JamLink(clock=clk)
+        try:
+            for _ in range(2):
+                with self.assertRaises(ytm.YtmError):
+                    ytm.sync_req("GET", "/v1/jam/poll?device=pc&since=0&wait=0", None, 3, cfg)
+                link.fail("dropped")
+            clk.t = 5.0
+            view = ytm.sync_req("GET", "/v1/jam/poll?device=pc&since=0&wait=0", None, 3, cfg)
+            self.assertEqual(view["role"], "none")
+            self.assertEqual(link.ok(), "back")
+            self.assertEqual(link.snapshot()["state"], "ok")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 class DaemonHelpers(unittest.TestCase):
     """The follower's queue merge rules are the hub's; these check the pure bits the daemon uses."""
 

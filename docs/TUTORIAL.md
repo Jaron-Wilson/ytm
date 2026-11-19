@@ -108,6 +108,11 @@ Once you host, the top of the panel shows the jam name, the join code and who is
 
 From a terminal the same start is `ytm jam start` (local) or `ytm jam start --public`.
 
+**If the connection drops:** the panel says `reconnecting...` and a short message appears. The player keeps
+trying again, backing off up to every 10 s, and picks the jam up where it was when the connection is back.
+A notice also says when you are no longer in the jam (kicked, or the host ended it). `ytm jam status` lists the
+connection history (the same record is in the jam status file in the player's run folder).
+
 A jam lets several of your machines play the same track at the same position. One machine hosts it, the others follow.
 Members follow the host's track, its position, and its queue. A follower that drifts more than 1 s is moved back into
 step. Small drifts are corrected slowly, so you should not hear jumps.

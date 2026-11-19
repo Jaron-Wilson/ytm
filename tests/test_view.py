@@ -324,3 +324,45 @@ class JamPanelTests(unittest.TestCase):
     def test_keys_post_the_right_actions_for_a_member(self):
         state, _text = self.screen_after(["J", "\x1b[B", "\r", "L", "\x1b", "q"])
         self.assertEqual(state["posts"], [["join", {"code": "ZZZ999"}], ["leave", None]])
+
+
+FLAKY_STUBS = r"""
+DEFAULTS = {"add": "everyone", "insert": "end", "ai": "host", "search": True, "vote": 50, "locked": False}
+P["calls"] = 0
+def flaky_view():
+    P["calls"] += 1; dump()
+    if P["calls"] == 1:
+        raise ytm.YtmError("the sync service is unreachable (refused)")
+    return ("server", {"role": "none"})
+ytm.jam_get_view = flaky_view
+ytm.jam_open_list = lambda: []
+ytm.jam_post = lambda op, body=None: {"role": "none"}
+ytm.daemon_alive = lambda: True
+"""
+FLAKY_CHILD = CHILD.replace("sys.exit(ytm.cmd_view([]))", FLAKY_STUBS + "sys.exit(ytm.cmd_view([]))")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs a pty")
+class JamConnectionTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import pyte  # noqa: F401
+        except ImportError:
+            self.skipTest("pyte not installed")
+
+    def screen(self, script, cols=70):
+        import pyte
+        state, buf, _b, _a = ViewPtyTests.run_view(self, script, cols=cols, child=FLAKY_CHILD)
+        scr = pyte.Screen(cols, 30)
+        pyte.ByteStream(scr).feed(buf.encode("utf-8"))
+        return state, "\n".join(scr.display)
+
+    def test_drop_shows_reconnecting_in_the_panel_and_a_toast(self):
+        state, text = self.screen(["J", "q"])
+        self.assertIn("reconnecting...", text)
+        self.assertIn("connection dropped, reconnecting", text)
+
+    def test_return_is_announced_after_the_panel_refreshes(self):
+        state, text = self.screen(["J"] + [""] * 8 + ["q"])  # the panel asks again after 3 s, and that one succeeds
+        self.assertGreaterEqual(state["calls"], 2)
+        self.assertIn("connected to the jam hub again", text)
