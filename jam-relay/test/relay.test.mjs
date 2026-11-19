@@ -697,7 +697,7 @@ describe("relay (default settings)", () => {
       assert.match(res.headers.get("content-type"), /text\/html/);
       assert.equal(res.headers.get("cache-control"), "no-store");
       assert.equal(res.headers.get("x-content-type-options"), "nosniff");
-      assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+      assert.equal(res.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
       const csp = res.headers.get("content-security-policy");
       assert.match(csp, /default-src 'none'/);
       assert.match(csp, /script-src 'self' 'unsafe-inline' https:\/\/www\.youtube\.com/);

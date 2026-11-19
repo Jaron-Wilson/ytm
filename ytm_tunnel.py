@@ -99,7 +99,8 @@ def sanitize_play(p, now_ms: int, qlen: int):
     return {"vid": vid, "title": clean_str(p.get("title"), 200), "artist": clean_str(p.get("artist"), 200),
             "pos": _num(p.get("pos"), 0, 1e5, 0), "t": t, "state": state, "dur": _num(p.get("dur"), 0, 1e5, 0),
             "idx": int(_num(p.get("idx"), -1, max(qlen - 1, -1), -1)), "qv": int(_num(p.get("qv"), 0, 2 ** 31, 0)),
-            "note": clean_str(p.get("note"), 120)}
+            "note": clean_str(p.get("note"), 120),
+            "embed": p.get("embed") if isinstance(p.get("embed"), str) and (VID_RE.match(p.get("embed")) or p.get("embed") == "none") else ""}
 
 
 def sanitize_queue(arr):
@@ -349,7 +350,7 @@ class LocalRelay:
     @staticmethod
     def _empty_play() -> dict:
         return {"vid": "", "title": "", "artist": "", "pos": 0, "t": int(time.time() * 1000), "state": "stopped", "dur": 0,
-                "idx": -1, "qv": 0, "note": ""}
+                "idx": -1, "qv": 0, "note": "", "embed": ""}
 
     def touch(self) -> None:
         self.last_activity = time.time()
@@ -697,6 +698,12 @@ class LocalRelay:
             if not self.send_host({"t": "search", "rid": rid, "from": gid, "q": q}):
                 return c.send({"t": "error", "msg": "host is offline"})
             return self.touch()
+        if t == "embed_failed":          # the guest's own player cannot embed this song: only the host needs to know
+            ev = m.get("vid") if isinstance(m.get("vid"), str) and VID_RE.match(m.get("vid")) else ""
+            if ev and self.win.hit(("embed", gid, ev), 1, 3600) and self.win.hit(("embed", "room"), 20, 60):
+                self.send_host({"t": "embed_failed", "vid": ev, "from": gid, "code": int(_num(m.get("code"), 0, 999, 0)),
+                                "ua": re.sub(r"[^A-Za-z0-9 .-]", "", clean_str(m.get("ua"), 24))})
+            return
         if t == "ask":
             q = clean_str(m.get("text"), 120)
             rid = clean_str(m.get("rid"), 16) if isinstance(m.get("rid"), str) else ""
@@ -860,7 +867,7 @@ class _Handler(BaseHTTPRequestHandler):
                          "frame-src https://www.youtube.com https://www.youtube-nocookie.com", f"connect-src 'self' ws://{host} wss://{host}",
                          "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"])
         self._reply(200, self.relay.page, "text/html; charset=utf-8",
-                    {"Content-Security-Policy": csp, "Referrer-Policy": "no-referrer"})
+                    {"Content-Security-Policy": csp, "Referrer-Policy": "strict-origin-when-cross-origin"})
 
     def _ws(self, code: str, host: str) -> None:
         rl = self.relay

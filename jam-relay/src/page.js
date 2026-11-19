@@ -348,6 +348,22 @@ const APP_JS = String.raw`
   function relayNow() { return Date.now() + offset; }
 
   // ---------- rendering ----------
+  // the video the browser plays: the host names an embeddable twin (embed) when the real upload cannot be embedded
+  function playId(p) {
+    if (p) { p.pv = VID.test(p.embed || "") ? p.embed : (p.vid || ""); if (blockedVid && p.pv !== blockedVid) { blockedVid = ""; $("yt-err").hidden = true; } }
+    return p;
+  }
+  function uaFamily() {        // browser family only, for the host's log
+    var u = navigator.userAgent || "";
+    var ios = /iPhone|iPad|iPod/.test(u) || (/Macintosh/.test(u) && navigator.maxTouchPoints > 1);
+    return (ios ? "ios " : /Android/.test(u) ? "android " : "desktop ") + (/Edg\//.test(u) ? "edge" : /Chrome|CriOS/.test(u) ? "chrome" : /Firefox|FxiOS/.test(u) ? "firefox" : /Safari/.test(u) ? "safari" : "other");
+  }
+  window.ytmDebug = function () {        // what the player is on (for checks from a test browser)
+    var v = ""; try { v = player && playerReady ? player.getVideoData().video_id : ""; } catch (e) {}
+    return { cur: curVid, blocked: blockedVid, playing: v };
+  };
+  var reported = {};       // songs this page already told the host it cannot embed (once each)
+
   var lastNote = "";
   function noteCheck() {            // the host's player skipped or stopped: say it once
     var n = (S && S.play && S.play.note) || "";
@@ -359,12 +375,14 @@ const APP_JS = String.raw`
     if (m.light) {
       if (!S) return;
       S.play = m.play; S.host_online = m.host_online;
+      playId(S.play);
       noteCheck();
       renderNow();
       return;
     }
     if (S && typeof m.v === "number" && typeof S.v === "number" && m.v < S.v && m.v > S.v - 1e6) return;
     S = m;
+    playId(S.play);
     noteCheck();
     if (!joined) { joined = true; show("v-main"); }
     renderAll();
@@ -610,8 +628,8 @@ const APP_JS = String.raw`
     tapped = true;
     join = { phase: "idle", since: 0, lead: 0.3, locked: false };
     try {
-      if (player && playerReady && S && S.play && VID.test(S.play.vid || "")) {
-        curVid = S.play.vid;
+      if (player && playerReady && S && S.play && VID.test(S.play.pv || "")) {
+        curVid = S.play.pv;
         player.mute();
         player.loadVideoById({ videoId: curVid, startSeconds: Math.max(0, targetPos(S.play, relayNow())) });
         player.playVideo();
@@ -622,12 +640,12 @@ const APP_JS = String.raw`
 
   function makePlayer() {
     if (player || !S || !S.play) return;
-    var vid = VID.test(S.play.vid || "") ? S.play.vid : undefined;
+    var vid = VID.test(S.play.pv || "") ? S.play.pv : undefined;
     player = new YT.Player("yt", {
       videoId: vid,
       width: 24, height: 14,
       host: "https://www.youtube-nocookie.com",
-      playerVars: { playsinline: 1, controls: 0, rel: 0, fs: 0, disablekb: 1, modestbranding: 1, origin: location.origin },
+      playerVars: { playsinline: 1, controls: 0, rel: 0, fs: 0, disablekb: 1, modestbranding: 1, origin: location.origin, widget_referrer: location.origin },
       events: {
         onReady: function () { playerReady = true; curVid = vid || ""; loadedAt = Date.now(); },
         onAutoplayBlocked: function () { if (listening) $("tap").hidden = false; },
@@ -643,8 +661,12 @@ const APP_JS = String.raw`
     var c = e && e.data;
     var box = $("yt-err");
     box.textContent = "";
-    var vid = S && S.play && S.play.vid;
+    var vid = S && S.play && S.play.pv;
     blockedVid = vid || "";
+    if ((c === 101 || c === 150) && vid && !reported[vid] && S.play.embed !== "none") {
+      reported[vid] = true;      // the host looks for an embeddable twin and republishes; this page then switches to it
+      send({ t: "embed_failed", vid: vid, code: c, ua: uaFamily() });
+    }
     clearInterval(fadeTimer);
     $("tap").hidden = true;
     setSync("can't play here");
@@ -696,13 +718,13 @@ const APP_JS = String.raw`
       setSync("");
       return;
     }
-    if (p.vid !== curVid) {
-      curVid = p.vid; loadedAt = now; curRate = 1;
+    if (p.pv !== curVid) {
+      curVid = p.pv; loadedAt = now; curRate = 1;
       $("yt-err").hidden = true;
       join = { phase: "idle", since: 0, lead: 0.3, locked: false };
     }
-    if (blockedVid && p.vid !== blockedVid) blockedVid = "";
-    if (blockedVid && p.vid === blockedVid) {       // this one cannot play here: stay quiet (no reloads, no overlay) until the next track
+    if (blockedVid && p.pv !== blockedVid) blockedVid = "";
+    if (blockedVid && p.pv === blockedVid) {       // this one cannot play here: stay quiet (no reloads, no overlay) until the next track
       $("tap").hidden = true;
       setSync("can't play here");
       try { if (ps === 1 || ps === 3) player.pauseVideo(); } catch (x) {}
@@ -917,6 +939,6 @@ const APP_JS = String.raw`
 export const GUEST_PAGE =
   '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
   '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-  '<meta name="referrer" content="no-referrer"><meta name="color-scheme" content="dark">' +
+  '<meta name="referrer" content="strict-origin-when-cross-origin"><meta name="color-scheme" content="dark">' +
   "<title>ytm jam</title><style>" + CSS + "</style></head><body>" + BODY +
   "<script>" + PURE_JS + APP_JS + "</script></body></html>";

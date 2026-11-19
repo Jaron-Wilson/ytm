@@ -73,6 +73,7 @@ export function sanitizePlay(p, now, queueLen) {
     idx: Math.trunc(num(p.idx, -1, Math.max(queueLen - 1, -1), -1)),
     qv: Math.trunc(num(p.qv, 0, 2 ** 31, 0)),
     note: cleanStr(p.note, 120),
+    embed: typeof p.embed === "string" && (VID.test(p.embed) || p.embed === "none") ? p.embed : "",
   };
 }
 
@@ -682,6 +683,14 @@ export class Room {
         }
         if (!this.sendHost({ t: "search", rid, from: id, q })) return this.send(ws, { t: "error", msg: "host is offline" });
         await this.touch();
+        return;
+      }
+      case "embed_failed": {
+        // the guest's own player cannot embed this song: only the host needs to know (once per song and guest)
+        const ev = typeof m.vid === "string" && VID.test(m.vid) ? m.vid : "";
+        if (ev && this.win.hit("e:" + id + ev, 1, 3600000, now) && this.win.hit("e:room", 20, 60000, now)) {
+          this.sendHost({ t: "embed_failed", vid: ev, from: id, code: Math.trunc(num(m.code, 0, 999, 0)), ua: cleanStr(m.ua, 24).replace(/[^A-Za-z0-9 .-]/g, "") });
+        }
         return;
       }
       case "ask": {

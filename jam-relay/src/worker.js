@@ -122,7 +122,7 @@ function pageResponse(url) {
       "cache-control": "no-store",
       "content-security-policy": csp,
       "x-content-type-options": "nosniff",
-      "referrer-policy": "no-referrer",
+      "referrer-policy": "strict-origin-when-cross-origin",
     },
   });
 }

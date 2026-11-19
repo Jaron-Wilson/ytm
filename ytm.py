@@ -1465,6 +1465,7 @@ async def daemon_main() -> None:
                         traceback.print_exc()
     threading.Thread(target=relay_thread, args=(props,), daemon=True, name="relay").start()
     threading.Thread(target=relay_guest_thread, args=(props,), daemon=True, name="relay-guest").start()
+    threading.Thread(target=embed_worker, daemon=True, name="embed").start()
     pt = asyncio.create_task(pump())
     logger = HistoryLogger()
     side = [asyncio.create_task(sync_publisher(props)), asyncio.create_task(sync_commands()),
@@ -2657,7 +2658,8 @@ def jam_setting_values(V) -> dict:
         rs = (load_json(RELAY_STATUS) or {}).get("settings")
         rs = rs if isinstance(rs, dict) else {}
         return dict(JAM_DEFAULT_SETTINGS, add="host" if not rs.get("add", True) else ("approval" if rs.get("review", True) else "everyone"),
-                    insert=cfg_insert_mode(), vote=int(rs.get("vote", 50)), locked=bool(rs.get("locked", False)))
+                    insert=cfg_insert_mode(), vote=int(rs.get("vote", 50)), locked=bool(rs.get("locked", False)),
+                    search=rs.get("search", True) is not False, ai="host" if rs.get("ask", True) is not False else "guest")
     if v.get("role") in ("host", "member") and isinstance(v.get("settings"), dict):
         return dict(v["settings"])
     return dict(JAM_DEFAULT_SETTINGS, **V.jam_presettings)
@@ -3705,6 +3707,9 @@ def relay_handle(link, f: dict) -> None:
         asks.append({"id": vid, "title": item["title"], "artist": item["artist"], "by": str(f.get("name") or "guest")[:24], "at": time.time()})
         save_json(RELAY_ASKS, asks[-50:])
         dlog("relay: a guest asked to add a song (waiting for the host)")
+    elif t == "embed_failed":
+        dlog(f"embed: a guest's player says {f.get('vid')} cannot play ({f.get('code') or '?'} on {str(f.get('ua') or '?')[:24]})")
+        embed_failed(str(f.get("vid") or ""))
     elif t == "askai":
         if not relay_rule("ask") or not relay_rule("add"):
             dlog("relay: refused a guest's AI request (the host turned it off)")
@@ -3726,6 +3731,195 @@ def relay_handle(link, f: dict) -> None:
         items = [{"id": h.get("id") or "", "title": h.get("title") or "", "artist": h.get("artist") or "",
                   "duration": int(parse_time(str(h.get("duration") or "")))} for h in hits if h.get("id")]
         link.send({"t": "results", "to": f.get("from"), "rid": f.get("rid"), "items": items})
+
+
+# ---------------------------------------------------------------- embeddable twins for browser guests
+
+EMBED_ALT: dict[str, str] = {}       # video id -> embeddable twin id ("" = looked, none needed or none found)
+EMBED_OK: dict[str, bool] = {}       # video id -> may be embedded in a web page
+EMBED_PENDING: set[str] = set()
+EMBED_QUEUE: "list[tuple]" = []
+EMBED_BAD_WORDS = ("live", "cover", "remix", "karaoke", "reaction", "instrumental", "slowed", "sped up", "nightcore", "8d", "tutorial", "lesson")
+
+
+def embeddable(vid: str) -> bool | None:
+    """A hint whether the owner allows embedding (yt-dlp's playable_in_embed); None when it could not be asked. Cached per id.
+    The truth is the guest page's own player: it reports error 101/150 (see embed_failed), and that wins over this hint."""
+    if vid in EMBED_OK:
+        return EMBED_OK[vid]
+    try:
+        r = subprocess.run([ytdlp_path(), "--skip-download", "--no-warnings", "--print", "%(playable_in_embed)s", f"https://www.youtube.com/watch?v={vid}"],
+                           capture_output=True, text=True, timeout=40, env=tool_env())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout.strip().splitlines()[-1:] or [""]
+    if out[0] not in ("True", "False"):
+        return None
+    EMBED_OK[vid] = out[0] == "True"
+    return EMBED_OK[vid]
+
+
+def embed_kind(title: str, channel: str) -> int:
+    """0 official music video, 1 lyric video, 2 audio upload, 9 anything else (live, cover, remix ... are never used)."""
+    t = f" {title.lower()} "
+    if "lyric" in t:
+        return 1
+    if "official" in t and any(w in t for w in ("video", " mv ", "m/v", "music video")) and "audio" not in t:
+        return 0
+    if "audio" in t or channel.lower().endswith("- topic"):
+        return 2
+    return 9
+
+
+def pick_alternative(cands: list[dict], vid: str, title: str, dur: float, ok, allow_unknown: bool = False) -> tuple[str, str] | None:
+    """The twin of a track that cannot be embedded: official music video first, then lyric video, then audio upload; each must
+    be embeddable (ok(id) is True) and last as long as the original (3 s, or 8 s for tracks over 6 minutes). (id, kind) or None."""
+    if dur <= 0:
+        return None
+    win = 3.0 if dur <= 360 else 8.0
+    names = {0: "official video", 1: "lyric video", 2: "audio upload"}
+    orig = title.lower()
+    ranked = []
+    for c in cands:
+        cid, d = str(c.get("id") or ""), float(c.get("duration") or 0)
+        if cid == vid or not VID_RE_PY.match(cid) or d <= 0 or abs(d - dur) > win:
+            continue
+        ct = str(c.get("title") or "")
+        if any(w in ct.lower() and w not in orig for w in EMBED_BAD_WORDS):
+            continue
+        k = embed_kind(ct, str(c.get("channel") or ""))
+        if k != 9:
+            ranked.append((k, abs(d - dur), cid))
+    for k, _gap, cid in sorted(ranked):
+        r = ok(cid)
+        if r is True or (r is None and allow_unknown):       # unknown only when a guest's player will check it anyway (and report a failure)
+            return cid, names[k]
+    return None
+
+
+def embed_search(q: str, n: int = 8) -> list[dict]:
+    """YouTube (not Music) search with yt-dlp, flat: id, title, channel, duration."""
+    try:
+        r = subprocess.run([ytdlp_path(), "--flat-playlist", "--dump-json", "--no-warnings", f"ytsearch{n}:{q}"], capture_output=True,
+                           text=True, timeout=30, env=tool_env())
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        try:
+            j = json.loads(line)
+        except ValueError:
+            continue
+        out.append({"id": j.get("id") or "", "title": j.get("title") or "", "channel": j.get("channel") or j.get("uploader") or "",
+                    "duration": j.get("duration") or 0})
+    return out
+
+
+def embed_duration(vid: str) -> float:
+    try:
+        r = subprocess.run([ytdlp_path(), "--skip-download", "--no-warnings", "--print", "duration", f"https://www.youtube.com/watch?v={vid}"],
+                           capture_output=True, text=True, timeout=30, env=tool_env())
+        return float(r.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return 0.0
+
+
+def embed_resolve(vid: str, title: str, artist: str, dur: float = 0.0, search=None, ok=None, length=None, force: bool = False) -> str:
+    """The id browser guests should play for this track: "" when the real one embeds (or could not be checked), else a twin.
+    Every substitution and every miss is logged. The checks are injectable for tests."""
+    ok = ok or embeddable
+    if not force and ok(vid) is not False:        # forced: a guest's own player said it cannot embed this one
+        return ""
+    dur = dur or (length or embed_duration)(vid)
+    query = f"{title} {artist}".strip()
+    found = None
+    for q in (query, query + " official video"):
+        found = pick_alternative((search or embed_search)(q), vid, title, dur, ok, allow_unknown=force)
+        if found:
+            break
+    if found:
+        dlog(f"embed: {vid} cannot be embedded, browser guests get {found[0]} ({found[1]})")
+        return found[0]
+    dlog(f"embed: {vid} cannot be embedded and no embeddable twin was found; browser guests skip it")
+    return ""
+
+
+EMBED_CACHE_MAX = 500
+EMBED_TRIES: dict[str, int] = {}
+EMBED_CTX: dict = {"queue": [], "vid": "", "dur": 0.0}
+
+
+def embed_cache_file() -> Path:
+    return RUN / "embed-cache.json"
+
+
+def embed_cache_load() -> None:
+    """Songs a guest's player once refused (and their twin, or "none"), kept across jams so the twin is ready the next time."""
+    j = load_json(embed_cache_file())
+    if isinstance(j, dict):
+        for k, v in j.items():
+            if VID_RE_PY.match(k) and (v == "none" or VID_RE_PY.match(str(v))):
+                EMBED_ALT.setdefault(k, v)
+
+
+def embed_cache_save() -> None:
+    bad = {k: v for k, v in EMBED_ALT.items() if v}
+    save_json(embed_cache_file(), dict(list(bad.items())[-EMBED_CACHE_MAX:]))
+
+
+def embed_failed(vid: str) -> None:
+    """A guest's player raised 101/150 for vid: queue a forced lookup (the track it belongs to, or the twin that failed too)."""
+    if not VID_RE_PY.match(vid or "") or vid in EMBED_PENDING:
+        return
+    orig = vid
+    for k, v in EMBED_ALT.items():
+        if v == vid:
+            orig = k              # the twin failed as well: look for another one
+            EMBED_OK[vid] = False
+    if EMBED_TRIES.get(orig, 0) >= 3:
+        return
+    EMBED_TRIES[orig] = EMBED_TRIES.get(orig, 0) + 1
+    EMBED_OK[orig] = False
+    item = next((x for x in EMBED_CTX["queue"] if x.get("id") == orig), None) or {}
+    dur = float(EMBED_CTX["dur"] or 0) if EMBED_CTX["vid"] == orig else 0.0
+    EMBED_PENDING.add(orig)
+    EMBED_ALT.pop(orig, None)
+    EMBED_QUEUE.insert(0, (orig, item.get("title") or "", item.get("artist") or "", dur, True))
+
+
+def embed_want(loc: dict) -> None:
+    """Ask for the playing track and the next two to be checked (once each; the worker thread does it)."""
+    q, i = loc.get("queue") or [], int(loc.get("index") or 0)
+    EMBED_CTX.update(queue=q, vid=loc.get("vid") or "", dur=float(loc.get("dur") or 0))
+    for pos, it in enumerate(q[max(i, 0):max(i, 0) + 3]):
+        vid = it.get("id") or ""
+        if vid and vid not in EMBED_ALT and vid not in EMBED_PENDING:
+            EMBED_PENDING.add(vid)
+            EMBED_QUEUE.append((vid, it.get("title") or "", it.get("artist") or "", float(loc.get("dur") or 0) if pos == 0 and it.get("id") == loc.get("vid") else 0.0, False))
+
+
+def embed_worker() -> None:
+    try:
+        embed_cache_load()
+    except Exception:  # noqa: BLE001 - a bad cache file only means a cold start
+        pass
+    while True:
+        if not EMBED_QUEUE:
+            time.sleep(1.0)
+            continue
+        vid, title, artist, dur, force = EMBED_QUEUE.pop(0)
+        try:
+            alt = embed_resolve(vid, title, artist, dur, force=force)
+            EMBED_ALT[vid] = alt or ("none" if force else "")
+            if force:
+                embed_cache_save()
+        except Exception as exc:  # noqa: BLE001 - a failed lookup must not stop the worker
+            dlog(f"embed: lookup for {vid} failed ({exc.__class__.__name__})")
+            EMBED_ALT[vid] = ""
+        EMBED_PENDING.discard(vid)
+        if len(EMBED_ALT) > 2000:
+            for k in list(EMBED_ALT)[:500]:
+                EMBED_ALT.pop(k, None)
 
 
 def relay_want_set(changes: dict) -> None:
@@ -4178,9 +4372,11 @@ def relay_thread(props: dict) -> None:
                     last = time.time()
                     loc = jam_local(props)
                     if loc:
+                        embed_want(loc)
                         link.publish({"vid": loc["vid"], "title": loc["title"], "pos": loc["pos"], "dur": loc["dur"],
                                       "state": loc["state"], "idx": loc["index"], "t": int(time.time() * 1000),
-                                      "note": props.get("note") or "" if time.time() - props.get("note_at", 0) < 8 else ""}, loc["queue"])
+                                      "note": props.get("note") or "" if time.time() - props.get("note_at", 0) < 8 else "",
+                                      "embed": EMBED_ALT.get(loc["vid"], "")}, loc["queue"])
                 relay_apply_cmd(link)
                 while RELAY_OUT:
                     link.send(RELAY_OUT.pop(0))

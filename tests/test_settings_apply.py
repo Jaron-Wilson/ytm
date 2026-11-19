@@ -137,6 +137,27 @@ class SettingsApply(unittest.TestCase):
         ytm.relay_resync(self.host, {})
         self.assertTrue(self._wait(lambda: self.relay.settings["search"] is False and self.relay.settings["ask"] is False))
 
+    def test_panel_keys_toggle_search_and_ai_off_on_off_on_and_the_guest_sees_each(self):
+        class V:                                        # what the Jam panel reads
+            jam_view, jam_presettings = {}, {}
+        for key, field in (("4", "search"), ("3", "ask")):
+            for want in (False, True, False, True):
+                self.assertTrue(self._wait(lambda: ytm.jam_setting_values(V)[("search" if field == "search" else "ai")] is not None))
+                step = ytm.jam_settings_step(V, key)
+                ytm.jam_apply_settings(step)
+                self.state(lambda f: f["settings"][field] is want)
+                self.assertTrue(self._wait(lambda: (ytm.load_json(ytm.RELAY_STATUS) or {}).get("settings", {}).get(field) is want))
+                self.assertIs(self.relay.settings[field], want)
+                shown = ytm.jam_setting_values(V)
+                self.assertIs(shown["search"] if field == "search" else (shown["ai"] == "host"), want)      # the panel shows the truth
+                self.guest.search("calm", "r" + key + str(want))
+                if want:
+                    ytm.relay_resync(self.host, {})        # the host's kept choice agrees with the room: nothing is re-sent against it
+                    self.assertTrue(self.frame("results", 8) is not None or field == "ask")
+                elif field == "search":
+                    self.assertIn("host turned search off", self.frame("error")["msg"])
+        self.assertEqual(ytm.load_json(ytm.RELAY_WANT)["settings"], {"search": True, "ask": True})
+
     def test_vote_lock_search_and_ai_reach_the_guest_and_change_behaviour(self):
         ytm.jam_apply_settings({"vote": 75, "locked": True})
         st = self.state(lambda f: f["settings"]["vote"] == 75 and f["settings"]["locked"])
