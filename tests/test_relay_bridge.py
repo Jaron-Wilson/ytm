@@ -87,10 +87,10 @@ class BridgeEndToEnd(unittest.TestCase):
         st = None
         for _ in range(30):
             f = guest.next_frame(1.0)
-            if f and f.get("t") == "state" and f.get("play", {}).get("vid") == VID:
-                st = f
+            if f and f.get("t") == "state" and f.get("play", {}).get("vid") == VID and abs(f["play"].get("pos", 0) - 12.0) < 0.5:
+                st = f                     # the bridge's fresh publish of the host's position (the room may hold an older one)
                 break
-        self.assertIsNotNone(st, "the guest never heard the host's track")
+        self.assertIsNotNone(st, "the guest never heard the host's current position")
         self.assertEqual(st["play"]["title"], "Host song")
         self.assertAlmostEqual(st["play"]["pos"], 12.0, delta=0.1)
         guest.add(VID2, "Ask", "Act")
