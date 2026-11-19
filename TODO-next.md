@@ -15,3 +15,19 @@ Not done, in order:
 3. jam-relay/ is BUILT (helper finished after the first report): Worker, SQLite Room and Limiter Durable Objects, guest page, wrangler.toml with placeholders, wrangler 4.165.0 as a devDependency, 36 passing tests (`cd jam-relay && npm test`, about 55 s, starts its own `wrangler dev --local`). Hibernation checked locally. Unverified: the guest page in a real browser (YouTube IFrame, drift correction, mobile layout), anything on real Cloudflare. Remaining: the Python side (hub, relay WebSocket client, host/guest flows, QR) and the README deploy section with the free-tier conclusion. Do NOT deploy or log in to Cloudflare.
 4. Dated entry in ~/ops/CHANGELOG.md for the config/viewer work (not written yet).
 5. Rules: no Claude attribution anywhere, no em or en dashes or emojis, secret scan staged files, never touch his real playback or sync instance in tests, install copies must match the repo (server ~/.local/share/ytm, laptop via ssh, PC %LOCALAPPDATA%\ytm via winpc push), back up with .bak-jam.
+
+## State (2026-11-19, after the Jam round)
+Committed: 7b5c044 Jam (ytm_jam.py hub, /v1/jam routes, daemon jam loop, `ytm jam ...`, viewer J box, tests/test_jam.py),
+2da03c8 viewer 0 resets art brightness (help box shows the level), f2353a2 docs/TUTORIAL.md (linked from README),
+c5424ea install lists include ytm_jam.py. Full suite: 212 tests OK (`python3 -m unittest discover tests`).
+Installed (identical hashes): server (ytm-sync restarted), laptop (files only; its player was stopped), PC (files only; its player was playing).
+Backups *.bak-jam on all three. Changelog entry written in ~/ops/CHANGELOG.md.
+
+Jam still open:
+- Not tested on a second real device, and the daemon jam loop is not tested with real mpv. Measure sync error (median, p95) with silent playback (YTM_AO=null) on a private sync instance.
+- Restart the laptop and PC daemons while idle so they run the jam loop (the old daemons do not have it).
+- `ytm next` on a member does not become a vote yet (only `ytm jam skip`). Viewer `n` on a member is a local skip and will desync it.
+- Accept or decline prompt in the viewer (now CLI only: ytm jam accept|decline); JAM badge and members in the devices panel; phone page jam view; one-line stderr notice is only in the daemon log.
+- Cloudflare relay (jam-relay/) is not wired to Python yet (no WebSocket client). Nothing deployed; do not deploy without Jaron's go.
+
+Crossfade: not started (plan above in this file, section 1).
