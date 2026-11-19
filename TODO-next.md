@@ -50,3 +50,17 @@ Known gaps, do not claim them as working:
 Still NOT started: public guest relay (Python WebSocket client against `wrangler dev --local`, guest page without login, plain search,
 AI suggestions from the host, ytm_qr.py, README deploy steps for Jaron to approve, tutorial "join from a friend's link").
 Nothing deployed; no Cloudflare login. The installs on server, laptop and PC are older than 900f221 and 00675f3 (reinstall when touching installs).
+
+## Update (latest): panel hosting, connection handling (cc3e563, 1ebd5e3); hub settings 00675f3
+Done and tested (42 tests in test_view JamPanel/JamConnection + test_jam, all OK under /tmp/pytevenv with pyte; system python skips the pyte ones):
+- Jam panel: not in a jam: "[S] Host a jam from this song (local or public)"; S then 1 = local, 2 = public (public refused: "not set up yet", until jam.relay is set and the relay client exists).
+  Hosting: name, code, join line, members, pending Y/N, E stop hosting, R rename, O settings. Host settings screen (O) works before you start (values sent with the start).
+- CLI: `ytm jam start [--local|--public]` (public refused the same way). Hub rename (host only).
+- Connection: JamLink (ytm_jam.py): 10 s silence = drop, backoff 1 to 10 s, "reconnecting..." in the panel, toasts for drop and return and for leaving the jam, history in RUN/jam-status.json; `ytm jam status` prints it. Hub status view no longer consumes kick/end notes (the daemon's poll does).
+Tested only by fakes: the drop test uses a local fake server that drops connections; the kicked/ended toast path is not covered by a test yet.
+Known gaps (honest):
+- insert "next" applied by the hub only (followers reload the queue when a middle insert arrives).
+- The settings screen is a list inside the panel, not a side-by-side layout at wide sizes (tested at 70 and 120 columns for hosting, settings only at 70).
+- Public jam and the relay client: NOT built. Relay steps in the README deploy section still to write. Nothing deployed, no Cloudflare login.
+- Installs on server, laptop and PC are older than cc3e563 (reinstall when touching installs).
+- Ctrl+C does not leave the viewer under the pty test harness (also true for the original viewer in that harness); q is the key that quits.
