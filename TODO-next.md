@@ -36,3 +36,17 @@ Crossfade: not started (plan above in this file, section 1).
 - 900f221: `J` in ytm view opens the Jam panel from any panel (state at top, pending Y/N, open jams with Up/Down + Enter, S start, L leave, E end, R refresh, Esc/J close). Queue J no longer moves down; Shift+Down does. Tests: 215 OK (system python; 2 pyte tests skip there), and the 2 pyte tests pass in a scratch venv with pyte (`/tmp/pytevenv`, not in the repo).
 - Installs are now STALE for ytm.py: server, laptop and PC have 7b5c044-era code (no panel). Reinstall the three copies when next touching installs (server also restarts ytm-sync only if ytm_sync.py changed).
 - Relay for public guests (jam-relay, ytm_qr.py, guest flows, README deploy steps, tutorial "join from a friend's link"): NOT started. Needs: Python WebSocket client, host/guest flows tested against `wrangler dev --local`, guest page with no login, AI requests on the host returning suggestions only, QR encoder, deploy section for Jaron to approve. Do NOT deploy or log in to Cloudflare; the real Cloudflare path is untested until he says go.
+
+## Update (later): Jam hub settings done (00675f3); public guest relay and settings panel still open
+Done and tested (29 Jam tests pass): hub `settings` (host only): add everyone|host|approval, insert end|next, ai host|guest,
+search on|off, vote 0 to 100, lock. Approval queue with `approve` (on/off per member). Routes in ytm_sync.py: POST /v1/jam/settings, /v1/jam/approve.
+Known gaps, do not claim them as working:
+- insert "next" is recorded and applied by the hub only. The host daemon and the followers do not yet apply a middle insert: a follower
+  would reload the queue (a short restart of that track). Fix in jam_host_step / jam_follow (apply inserts with loadfile + playlist-move).
+- ai "guest" and the guest-side AI token are not implemented (the hub only stores the choice).
+- The viewer has no settings panel yet (no wide/narrow layout, no keys). Plan: `T` in the Jam panel opens settings when the terminal is >= 100 columns;
+  narrow terminals get the settings as a list inside the panel. Test with pyte at 120x30 and 70x30.
+- Approval requests are visible only in the hub view (`asks`); the Jam panel does not show them yet.
+Still NOT started: public guest relay (Python WebSocket client against `wrangler dev --local`, guest page without login, plain search,
+AI suggestions from the host, ytm_qr.py, README deploy steps for Jaron to approve, tutorial "join from a friend's link").
+Nothing deployed; no Cloudflare login. The installs on server, laptop and PC are older than 900f221 and 00675f3 (reinstall when touching installs).
