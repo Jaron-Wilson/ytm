@@ -58,6 +58,7 @@ from urllib.parse import quote
 
 import ytm_jam
 import ytm_relay
+import ytm_qr
 
 VERSION = "0.2.0"
 WIN = os.name == "nt"
@@ -2417,7 +2418,7 @@ def jam_do(V, op: str, body: dict | None = None) -> None:
                     ensure_daemon()           # the bridge runs inside the player
                 except SystemExit:
                     pass
-                V.jam_msg = f"Public jam ready. Join link: {relay_join_link(room['code'])}  (the QR code comes next)"
+                V.jam_msg = f"Public jam ready. Join link: {relay_join_link(room['code'])}  (press I for the QR code)"
                 jam_load(V)
                 return
             vote = int(jam_setting_values(V).get("vote", 50))
@@ -2501,6 +2502,9 @@ def jam_panel_key(V, k: str, hooks: dict) -> bool:
         elif len(k) == 1 and k.isprintable() and len(V.jam_name_input) < 40:
             V.jam_name_input += k
         return False
+    if V.jam_qr and k in ("i", "I", "ESC"):
+        V.jam_qr = False
+        return False
     if k == "CTRL_C" or (k in ("q", "Q") and V.jam_mode in ("list", "settings", "start")):
         V.jam_on = False
         return True
@@ -2541,6 +2545,8 @@ def jam_panel_key(V, k: str, hooks: dict) -> bool:
         hooks["jam_do"]("end")
     elif k in ("o", "O"):
         V.jam_mode = "settings"
+    elif k in ("i", "I") and relay_host_cfg():
+        V.jam_qr = True
     elif k in ("r", "R"):
         if role == "host":
             V.jam_mode = "rename"
@@ -2599,7 +2605,7 @@ def jam_panel_lines(V, me: str) -> dict:
     if V.jam_mode == "start":
         lines.append("Start a jam. Which kind?")
         lines.append("1  Local jam: your own devices over your private network (Enter does this)")
-        lines.append("2  Public jam: anyone with the link, through the relay  (not built yet)")
+        lines.append("2  Public jam: anyone with the link, through the relay")
         lines.append("Esc goes back")
         if V.jam_msg:
             lines.append(V.jam_msg)
@@ -2608,8 +2614,14 @@ def jam_panel_lines(V, me: str) -> dict:
         lines.append("Rename the jam (Enter saves, Esc cancels):")
         lines.append(f"> {V.jam_name_input}_")
         return jam_wrap(lines, None)
+    if relay_host_cfg() and V.jam_qr:
+        lines.append("Public jam: scan this with a phone camera, or open the link. I goes back.")
+        lines.append(relay_join_link(relay_host_cfg()["code"]))
+        lines.append("")
+        lines.extend(relay_qr_text(relay_host_cfg()["code"]).split("\n"))
+        return jam_wrap(lines, None)
     if relay_host_cfg():
-        lines.append(f"PUBLIC JAM: join link {relay_join_link(relay_host_cfg()['code'])}")
+        lines.append(f"PUBLIC JAM: join link {relay_join_link(relay_host_cfg()['code'])}   (I shows the QR code)")
     if role == "host":
         lines.append(f"HOSTING: {v.get('name') or 'your jam'}   code {v.get('code')}")
         lines.append(f"Join: ytm jam join {v.get('code')}   (or pick it in the Jam list on another device)")
@@ -2696,6 +2708,8 @@ def cmd_jam(rest: list[str]) -> int:
             room = relay_start(int(50 if v is None else v))
             ensure_daemon()               # the bridge runs inside the player
             print(f"public jam ready. Join link: {relay_join_link(room['code'])}")
+            print(relay_qr_text(room["code"]))
+            print("Scan the code with a phone camera to open the join page.")
             print("anyone with the link can listen and ask for songs; you approve adds (ytm jam approve-add) and joins (ytm jam accept)")
             return 0
         vote = int(50 if v is None else v)
@@ -2834,6 +2848,11 @@ def relay_end() -> None:
 
 def relay_join_link(code: str) -> str:
     return f"{relay_base().rstrip('/')}/r/{code}"
+
+
+def relay_qr_text(code: str) -> str:
+    """The join link as a QR code drawn with terminal characters (ytm_qr.py), for the CLI and the Jam panel."""
+    return ytm_qr.render(ytm_qr.encode(relay_join_link(code)), border=2)
 
 
 def relay_write_status(pending, members, settings) -> None:
@@ -4369,6 +4388,7 @@ class ViewState:
         self.jam_me = ""                # this device's name on the sync service
         self.jam_mode = "list"          # list | settings | rename
         self.jam_name_input = ""
+        self.jam_qr = False             # the Jam panel shows the public join link as a QR code (key I)
         self.jam_presettings: dict = {} # settings chosen before hosting; sent with the start
         self.jam_loaded_at = 0.0        # when the panel last asked the hub (it asks again every few seconds while open)
         self.hscroll = 0
