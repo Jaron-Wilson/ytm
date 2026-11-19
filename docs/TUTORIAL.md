@@ -1,0 +1,120 @@
+# ytm tutorial
+
+This walks through the everyday things: install, first play, search, the queue, the viewer keys, asking the AI,
+settings, moving playback between your machines, and listening together (Jam). The full command list is in the
+README (`ytm help` prints it too).
+
+## 1. Install
+
+**Linux** (no root needed):
+
+1. Install mpv with your package manager, for example `sudo apt install mpv`.
+2. From the repo folder, run `sh install.sh`.
+3. If it says to, add `~/.local/bin` to your PATH.
+
+**Windows** (no admin needed), in PowerShell from the repo folder:
+
+1. Run `powershell -ExecutionPolicy Bypass -File install.ps1`.
+2. Open a new terminal. The `ytm` command is now there.
+
+Check that it works with `ytm doctor`. It lists what is missing.
+
+## 2. First play
+
+1. Run `ytm play "daft punk get lucky"`. It searches, plays the top hit, and returns to the prompt.
+2. Run `ytm status` to see what is playing.
+3. Run `ytm p` (or `ytm pause`) to pause and resume. `ytm next` and `ytm prev` change track.
+
+The player runs in the background, so your terminal is free again. Closing the terminal does not stop the music.
+
+## 3. Search
+
+1. Run `ytm search "some artist" -n 8`. The results are numbered.
+2. Run `ytm play 3` to play result 3 of your last search. `ytm play 1 4 6` and `ytm play 2-5` work too.
+3. Add `-i` to pick from a list, or `--json` for scripts.
+
+## 4. The queue
+
+1. Add a song with `ytm queue "song name"`. It goes to the end. Add `--next` to play it after the current track.
+2. Run `ytm queue` to see the list.
+3. Use `ytm jump 3` to play entry 3, `ytm remove 3` to drop it, and `ytm clear` to empty the upcoming tracks.
+4. `ytm shuffle on` and `ytm autoplay off` change how the queue moves on. Autoplay keeps adding related songs when the queue runs out.
+
+## 5. The viewer
+
+Run `ytm view` for a full-screen view with album art, progress, level bars, the queue and search.
+Press `?` in the viewer to see the keys in a box.
+
+Keys, by panel:
+
+- **Everywhere:** Space pauses. `+` and `-` change volume. `s` shuffles the upcoming tracks. Tab moves to the next panel.
+  `/` searches. `D` or F2 opens the devices. `a` asks the AI for songs. `[` and `]` make the album art darker or brighter
+  (saved). `0` puts the art brightness back to the default, 1.00. The help box shows the current level. `r` or Ctrl+L
+  redraws. `?` is the help. `q` quits.
+- **Now playing:** `n` and `p` go to the next or previous track. `<` and `>` seek 10 s back or forward. `m` makes a mix from
+  this track (`M` adds it to the end). `t` takes the session from another device.
+- **Queue:** Up and Down select (or `j` and `k`). Enter jumps to the track. `d` removes it. `.` or Home goes back to the
+  current track. `K` and `J` move a track up or down. `c` clears after, before, or all upcoming tracks.
+- **Search:** Enter plays now, `a` adds to the queue, `n` plays next, `m` starts a mix. `P` plays all answers, `A` adds all.
+- **Devices:** Enter views that device. Esc goes back.
+- **Jam:** `J` opens a box with the jam and who is in it. Esc or `J` closes it. (In the queue panel `J` moves a track
+  down, as before.)
+
+## 6. Ask the AI
+
+1. Set it up once with `ytm ai setup`. It asks for the gateway address, the model and the token. The token is typed hidden.
+2. Run `ytm ask "chill songs for a rainy evening"`. The answers can be played or added to the queue.
+3. In the viewer, press `a` in the Now playing or Queue panel to ask. `P` plays the answers, `A` adds them.
+4. `ytm ai status` checks the setup and `ytm ai test` sends one test request.
+
+## 7. Settings
+
+Every setting can be changed from the command line.
+
+- `ytm config` lists all settings, their values, and where each value comes from.
+- `ytm config set <key> <value>` changes one. `ytm config unset <key>` goes back to the default.
+- `ytm config get <key>` prints one value.
+
+Useful keys: `autoplay`, `history`, `art_brightness`, `yield` (pause when another of your devices starts playing),
+`device.name` (this machine's name in `ytm devices`), `jam.vote` and `jam.latency` (see Jam below).
+
+## 8. Devices and handoff
+
+Your machines can share one sync service. It runs on one machine, reachable over your private network only.
+
+1. On each machine, run `ytm sync setup --url <service address>`. Paste the token when it asks; it is typed hidden.
+2. Run `ytm devices` to see what each machine last played.
+3. `ytm take laptop` moves the session from the laptop to here. `ytm send pc` sends what you are playing here to the PC.
+4. `ytm view pc` watches and controls the PC's player from here. The viewer keys work on it too.
+5. `ytm sync status` checks the connection. `ytm yield off` stops ytm from pausing when another device starts playing.
+
+## 9. Jam: listen together
+
+A jam lets several of your machines play the same track at the same position. One machine hosts it, the others follow.
+Members follow the host's track, its position, and its queue. A follower that drifts more than 1 s is moved back into
+step. Small drifts are corrected slowly, so you should not hear jumps.
+
+You need the sync service set up on every machine (step 8). The host must be playing something.
+
+1. On the host, run `ytm jam start`. It prints a code, for example `ABC234`.
+2. On another machine, run `ytm jam join ABC234`, or `ytm jam join` alone to pick from the open jams.
+3. The host accepts or declines: `ytm jam accept laptop`, or `ytm jam decline laptop`.
+4. Anyone in the jam can add a song: `ytm jam add "song name"`. The host can stop that with `ytm jam lock`
+   and open it again with `ytm jam unlock`.
+5. Skips: the host's `ytm jam skip` skips at once. A member's `ytm jam skip` is a vote. Enough votes skip the track.
+   `jam.vote` sets the share of the other members that must vote (default 50). 0 lets anyone skip at once.
+6. `ytm jam status` shows the jam, who is in it, what is playing, and pending requests. `J` in the viewer shows the same.
+7. `ytm jam leave` leaves. Your own queue comes back, paused, so you can press play. The host leaving, or `ytm jam end`,
+   ends the jam for everyone.
+8. `ytm jam kick laptop` removes a member.
+
+Audio delay: if one machine's sound is late (Bluetooth is often 100 to 200 ms), set that machine's
+`ytm config set jam.latency 150`. Its player then runs that much ahead, so the sound lines up.
+
+Jam works over the private network only. Friends who are not on your network are not supported yet.
+
+## 10. Config file location and more help
+
+- `ytm config path` shows the config file. The settings file for the sync service is kept beside it.
+- `ytm help` lists every command. `ytm doctor` checks this machine.
+- The README has the details for each part: Library, Ask, Mix, History, Resume on another device, the phone page and Troubleshooting.

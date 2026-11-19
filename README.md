@@ -7,6 +7,8 @@ you control with short commands. It works on Linux and Windows from one codebase
 It is a personal tool: it uses yt-dlp and mpv to play audio you could play in YouTube Music yourself, with your own account when you
 sign in. Use it for personal listening and respect the terms of the services involved.
 
+New here? The step-by-step guide (install, first play, search, queue, viewer keys, settings, devices, Jam) is in [docs/TUTORIAL.md](docs/TUTORIAL.md).
+
 ## Features
 
 - Search and play with no account: `ytm play "daft punk get lucky"`
