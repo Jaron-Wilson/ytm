@@ -10,7 +10,7 @@ mkdir -p "$DEST" "$BIN"
 [ -x "$DEST/venv/bin/python" ] || python3 -m venv "$DEST/venv"
 "$DEST/venv/bin/pip" install -q --upgrade pip
 "$DEST/venv/bin/pip" install -q -r "$SRC/requirements.txt"
-for f in ytm.py ytm_sync.py ytm_external.py; do
+for f in ytm.py ytm_sync.py ytm_external.py ytm_jam.py; do
   [ -f "$DEST/$f" ] && cp "$DEST/$f" "$DEST/$f.bak-install"
   cp "$SRC/$f" "$DEST/$f"
 done
