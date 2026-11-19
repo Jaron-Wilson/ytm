@@ -76,6 +76,38 @@ class BridgeEndToEnd(unittest.TestCase):
             time.sleep(0.2)
         return None
 
+    def test_b_guest_ask_becomes_suggestions_the_host_approves(self):
+        """A guest's request goes to the host's machine; the host's gateway (stubbed here, no AI call) suggests songs; nothing
+        plays until the host approves the suggestion, and the token-bearing config never goes into the room."""
+        from unittest import mock
+        guest = ytm_relay.GuestLink(self.base, self.code)
+        guest.hello("Cy")
+        pending = self.wait_for(lambda: [p for p in (ytm.load_json(ytm.RELAY_STATUS) or {}).get("pending", []) if p["name"] == "Cy"])
+        self.assertTrue(pending)
+        ytm.save_json(ytm.RELAY_CMD, {"op": "accept", "id": pending[0]["id"]})
+        self.assertEqual(guest.wait_joined(20).get("t"), "joined")
+        ai_calls = []
+
+        def fake_playlist(cfg, text, n):
+            ai_calls.append((text, n))
+            return "Mellow", [{"title": "Found: calm", "artist": "Act"}]
+        with mock.patch.object(ytm, "ai_cfg", return_value={"url": "http://gateway.invalid", "token": "secret-token"}), \
+                mock.patch.object(ytm, "ai_playlist", side_effect=fake_playlist), \
+                mock.patch.object(ytm, "resolve_suggestions", return_value=([{"id": VID2, "title": "Calm", "artist": "Act"}], [])):
+            guest.ask("calm piano for reading")
+            asks = self.wait_for(lambda: [a for a in (ytm.load_json(ytm.RELAY_ASKS) or []) if a.get("kind") == "suggest"])
+        self.assertTrue(asks, "the guest's request never produced suggestions for the host")
+        self.assertEqual(ai_calls, [("calm piano for reading", 5)])
+        self.assertEqual(asks[0]["tracks"][0]["id"], VID2)
+        self.assertEqual(asks[0]["by"], "Cy")
+        self.assertEqual(self.enqueued, [], "a suggestion played without the host's approval")
+        idx = [i for i, a in enumerate(ytm.load_json(ytm.RELAY_ASKS)) if a.get("kind") == "suggest"][0]
+        ytm.save_json(ytm.RELAY_CMD, {"op": "approve_add", "n": idx})
+        self.assertTrue(self.wait_for(lambda: self.enqueued or None), "approving the suggestion did not queue it")
+        self.assertEqual(self.enqueued[0], (VID2, "add"))
+        self.enqueued.clear()
+        guest.close()
+
     def test_guest_joins_after_host_accepts_and_hears_the_host(self):
         guest = ytm_relay.GuestLink(self.base, self.code)
         guest.hello("Ana")

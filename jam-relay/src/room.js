@@ -682,6 +682,17 @@ export class Room {
         await this.touch();
         return;
       }
+      case "ask": {
+        // a guest asks for songs by description; the host's own machine asks its AI and sends suggestions back for approval
+        const q = cleanStr(m.text, 120);
+        if (!q) return this.send(ws, { t: "error", msg: "say what you want to hear" });
+        if (!this.win.hit("k:" + id, 3, 600000, now) || !this.win.hit("k:room", 20, 3600000, now)) {
+          return this.send(ws, { t: "error", msg: "slow down, too many requests" });
+        }
+        if (!this.sendHost({ t: "askai", id, name: mem.name, text: q })) return this.send(ws, { t: "error", msg: "host is offline" });
+        await this.touch();
+        return this.send(ws, { t: "ack", what: "ask" });
+      }
       case "leave": {
         delete c.members[id];
         c.votes = c.votes.filter((x) => x !== id);

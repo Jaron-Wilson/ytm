@@ -2874,6 +2874,11 @@ def relay_handle(link, f: dict) -> None:
         asks.append({"id": vid, "title": item["title"], "artist": item["artist"], "by": str(f.get("name") or "guest")[:24], "at": time.time()})
         save_json(RELAY_ASKS, asks[-50:])
         dlog("relay: a guest asked to add a song (waiting for the host)")
+    elif t == "askai":
+        # the host's own gateway makes the suggestions; the token never leaves this machine and nothing is queued until the host approves
+        import threading
+        threading.Thread(target=relay_suggest, args=(str(f.get("name") or "guest")[:24], str(f.get("text") or "")[:120]),
+                         daemon=True, name="relay-ask").start()
     elif t == "search":
         try:
             hits = search(str(f.get("q") or "")[:100], 5)
@@ -2882,6 +2887,26 @@ def relay_handle(link, f: dict) -> None:
         items = [{"id": h.get("id") or "", "title": h.get("title") or "", "artist": h.get("artist") or "",
                   "duration": int(parse_time(str(h.get("duration") or "")))} for h in hits if h.get("id")]
         link.send({"t": "results", "to": f.get("from"), "rid": f.get("rid"), "items": items})
+
+
+def relay_suggest(by: str, text: str) -> None:
+    """Runs in its own thread: the AI suggests songs for a guest's request; they wait in RELAY_ASKS as one suggestion."""
+    try:
+        cfg = ai_cfg()
+        title, wanted = ai_playlist(cfg, text, 5)
+        found, _missed = resolve_suggestions(wanted)
+    except (YtmError, OSError, RuntimeError, ValueError) as exc:
+        dlog(f"relay: a guest's request could not be answered here ({exc})")
+        return
+    tracks = [{"id": h.get("id") or "", "title": h.get("title") or "", "artist": h.get("artist") or ""} for h in found if h.get("id")]
+    if not tracks:
+        return
+    asks = load_json(RELAY_ASKS)
+    asks = asks if isinstance(asks, list) else []
+    asks.append({"kind": "suggest", "id": tracks[0]["id"], "title": f"Suggested for \"{text}\": {title or 'a playlist'}",
+                 "artist": f"{len(tracks)} songs", "tracks": tracks, "by": by, "request": text, "at": time.time()})
+    save_json(RELAY_ASKS, asks[-50:])
+    dlog(f"relay: suggestions ready for a guest's request ({len(tracks)} song{'s' if len(tracks) != 1 else ''}); approve them with ytm jam approve-add")
 
 
 def relay_apply_cmd(link) -> None:
@@ -2904,8 +2929,9 @@ def relay_apply_cmd(link) -> None:
         if 0 <= n < len(asks):
             ask = asks.pop(n)
             save_json(RELAY_ASKS, asks)
-            enqueue_item({"id": ask["id"], "url": watch_url(ask["id"]), "title": ask.get("title") or "", "artist": ask.get("artist") or ""},
-                         "add" if cfg_insert_mode() == "end" else "playnext")
+            how = "add" if cfg_insert_mode() == "end" else "playnext"
+            for tr in ask.get("tracks") or [ask]:           # a suggestion adds all its songs, in order
+                enqueue_item({"id": tr["id"], "url": watch_url(tr["id"]), "title": tr.get("title") or "", "artist": tr.get("artist") or ""}, how)
 
 
 def cfg_insert_mode() -> str:

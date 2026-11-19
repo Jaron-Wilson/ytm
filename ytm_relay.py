@@ -255,6 +255,9 @@ class GuestLink:
     def search(self, q: str, rid: str) -> None:
         self.ws.send_json({"t": "search", "q": q, "rid": rid})
 
+    def ask(self, text: str) -> None:
+        self.ws.send_json({"t": "ask", "text": text})
+
     def next_frame(self, timeout: float | None = 1.0) -> dict | None:
         return self.ws.recv_json(timeout)
 
