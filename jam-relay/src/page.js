@@ -127,6 +127,9 @@ const BODY = String.raw`
     <h2>Add a song</h2>
     <div class="row"><input type="text" id="q" maxlength="100" placeholder="Search songs" enterkeyhint="search"><button id="b-search" class="primary">Search</button></div>
     <ul id="results"></ul>
+    <h2>Ask the host</h2>
+    <div class="row"><input type="text" id="ask-q" maxlength="120" placeholder="e.g. calm piano to read to"><button id="b-ask">Ask</button></div>
+    <p class="muted">The host's AI suggests songs, and the host approves them before anything plays.</p>
   </div>
 
   <h2>Queue</h2>
@@ -227,7 +230,10 @@ const APP_JS = String.raw`
       case "ended": ss("jam_token_" + code, ""); ended("This jam has ended or does not exist."); break;
       case "state": onState(m); break;
       case "results": renderResults(m); break;
-      case "ack": if (m.what === "add") { var b = addButtons.shift(); if (b) { b.textContent = "Added"; b.disabled = true; } } break;
+      case "ack":
+        if (m.what === "add") { var b = addButtons.shift(); if (b) { b.textContent = "Added"; b.disabled = true; } }
+        if (m.what === "ask") toast("Your request reached the host.");
+        break;
       case "error":
         var b2 = addButtons.shift();
         if (b2) { b2.textContent = "Add"; b2.disabled = false; }
@@ -369,6 +375,12 @@ const APP_JS = String.raw`
   }
   $("b-search").onclick = doSearch;
   $("q").onkeydown = function (e) { if (e.key === "Enter") doSearch(); };
+  $("b-ask").onclick = function () {
+    var t = $("ask-q").value.trim();
+    if (!t) return;
+    send({ t: "ask", text: t.slice(0, 120) });
+    $("ask-q").value = "";
+  };
   $("b-vote").onclick = function () { send({ t: "vote" }); };
   $("b-leave").onclick = function () {
     send({ t: "leave" });
