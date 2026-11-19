@@ -73,3 +73,18 @@ All three machines run 28bdb2c's files (hashes checked; install.sh on server and
 
 ## Public jam wording (latest)
 The panel and CLI now say "Public jam: not built yet. Local jam works now." (the relay client and guest page are not built, and the relay is not deployed).
+
+## Reinstall (HEAD 7730a61, hashes ytm.py 6a2f63dc, ytm_sync.py 4486b880, ytm_jam.py 0bfe10ca, ytm_external.py e8323c36)
+Server: installed, daemon stopped (no playback). Laptop: installed, daemon restarted (was stopped), doctor ok.
+PC: installed, daemon NOT restarted because it was playing; the PC song was paused during the run ("paused by remote: ytm view"),
+source not confirmed. PC runs the old daemon until it is idle and restarted. Doctor on PC ok.
+
+## Public Jam: NOT built in this round
+Still to do, in order (each needs its own tests against `wrangler dev --local`, with a fake guest):
+1. Python WebSocket client (stdlib, handshake, masked frames), ytm_relay.py. Host and guest flows.
+2. Relay rules: only jam state (video ids, positions, queue, names); no sync tokens, no commands; the player accepts jam state from the relay and never runs anything from it; cap guests per jam; rate-limit joins; end idle jams.
+3. Guest page (no login, listens in sync, plain search, AI requests answered by the host's machine as suggestions only).
+4. ytm_qr.py (pure Python QR) for the join link.
+5. README deploy steps for Jaron to approve (no deploy done, no Cloudflare login).
+6. Tutorial section "join a jam from a friend's link".
+Untested on real Cloudflare: everything in the relay.
