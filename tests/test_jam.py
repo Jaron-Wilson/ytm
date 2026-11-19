@@ -483,3 +483,102 @@ class HttpRoutes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TwoClients(unittest.TestCase):
+    """Two fake clients: a host (publishes its playback to a real in-process hub) and a listener (its own fake player).
+    Each check here was a reported bug in the viewer, and each is checked from the outside."""
+
+    def setUp(self):
+        import ytm as ytm_mod
+        self.ytm = ytm_mod
+        self.saved = (ytm_mod.ipc, ytm_mod.jam_local, dict(ytm_mod.JAM), ytm_mod.jam_get_view)
+
+    def tearDown(self):
+        ytm_mod = self.ytm
+        ytm_mod.ipc, ytm_mod.jam_local, ytm_mod.jam_get_view = self.saved[0], self.saved[1], self.saved[3]
+        ytm_mod.JAM.clear()
+        ytm_mod.JAM.update(self.saved[2])
+
+    def test_listener_is_seeked_back_to_the_hosts_position(self):
+        hub = Hub()
+        code = hub.start("pc")["code"]
+        hub.join("laptop", code)
+        hub.accept("pc", "laptop")
+        hub.set_queue("pc", [{"id": VID, "title": "Moon"}], 0)
+        hub.publish("pc", {"vid": VID, "title": "Moon", "index": 0, "pos": 87.0, "state": "playing", "duration": 200})
+        view = hub.poll("laptop", 0, 0)
+        fake = {"pos": 112.0, "seeks": []}          # the listener is 25 s ahead of the host
+
+        def ipc(cmd, *a, **k):
+            if cmd[0] == "get_property" and cmd[1] == "time-pos":
+                return fake["pos"]
+            if cmd[0] == "get_property" and cmd[1] == "pause":
+                return False
+            if cmd[0] == "seek":
+                fake["seeks"].append(cmd)
+                fake["pos"] = cmd[1]
+            return None
+        self.ytm.ipc = ipc
+        self.ytm.jam_local = lambda props: {"queue": [{"id": VID, "title": "Moon"}], "index": 0, "state": "playing", "pos": 112,
+                                            "dur": 200, "title": "", "vid": VID}
+        self.ytm.JAM["offset"] = 0.0
+        self.ytm.jam_follow(view, {})
+        self.assertEqual(len(fake["seeks"]), 1)
+        self.assertLess(abs(fake["pos"] - 87.0), 1.0)
+
+    def test_small_drift_is_nudged_not_seeked(self):
+        hub = Hub()
+        code = hub.start("pc")["code"]
+        hub.join("laptop", code)
+        hub.accept("pc", "laptop")
+        hub.set_queue("pc", [{"id": VID, "title": "Moon"}], 0)
+        hub.publish("pc", {"vid": VID, "title": "Moon", "index": 0, "pos": 87.0, "state": "playing", "duration": 200})
+        view = hub.poll("laptop", 0, 0)
+        fake = {"pos": 87.5, "speed": 1.0, "seeks": 0}
+
+        def ipc(cmd, *a, **k):
+            if cmd[0] == "get_property" and cmd[1] == "time-pos":
+                return fake["pos"]
+            if cmd[0] == "get_property" and cmd[1] == "pause":
+                return False
+            if cmd[0] == "seek":
+                fake["seeks"] += 1
+            if cmd[0] == "set_property" and cmd[1] == "speed":
+                fake["speed"] = cmd[2]
+            return None
+        self.ytm.ipc = ipc
+        self.ytm.jam_local = lambda props: {"queue": [{"id": VID, "title": "Moon"}], "index": 0, "state": "playing", "pos": 87.5,
+                                            "dur": 200, "title": "", "vid": VID}
+        self.ytm.JAM["offset"] = 0.0
+        self.ytm.jam_follow(view, {})
+        self.assertEqual(fake["seeks"], 0)
+        self.assertLess(fake["speed"], 1.0)                  # ahead by half a second: slowed a little
+
+    def test_accepted_request_clears_the_asked_message(self):
+        V = self.ytm.ViewState()
+        V.jam_msg = "Asked to join JHCUTP. The host presses Y to accept."
+        member_view = {"role": "member", "code": "JHCUTP", "host": "pc", "members": ["laptop"], "queue": [], "state": {}, "settings": {}}
+        self.ytm.jam_get_view = lambda: ("laptop", member_view)
+        self.ytm.jam_fetch(V)
+        self.assertEqual(V.jam_msg, "")
+
+    def test_lock_and_add_mode_are_separate_and_consistent(self):
+        V = self.ytm.ViewState()
+        V.jam_me = "pc"
+        V.jam_view = {"role": "host", "code": "JHCUTP", "name": "", "members": ["laptop"], "pending": [], "queue": [], "state": {},
+                      "locked": True, "settings": {"add": "everyone", "insert": "end", "ai": "host", "search": True, "vote": 50, "locked": True}}
+        text = "\n".join(self.ytm.jam_panel_lines(V, "pc")["lines"])
+        self.assertIn("Who may add: everyone", text)
+        self.assertIn("Lock: on", text)
+        self.assertNotIn("locked by the host", text)
+        V.jam_view["locked"] = False
+        V.jam_view["settings"]["locked"] = False
+        text = "\n".join(self.ytm.jam_panel_lines(V, "pc")["lines"])
+        self.assertIn("Lock: off", text)
+
+    def test_panel_lines_are_wrapped_to_the_narrow_box(self):
+        out = self.ytm.jam_wrap(["word " * 40], 0)
+        self.assertTrue(all(len(x) <= 60 for x in out["lines"]))
+        self.assertEqual(out["sel"], 0)
+        self.assertIn("word", out["lines"][-1])

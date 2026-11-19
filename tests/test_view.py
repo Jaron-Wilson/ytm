@@ -295,6 +295,12 @@ class JamPanelTests(unittest.TestCase):
             self.assertIn("[O] Host settings", text, cols)
             self.assertIn("ZZZ999", text, cols)
 
+    def test_host_message_is_wrapped_not_cut_at_120_columns(self):
+        state, text = self.screen_after(["J", "S", "1", "q"], cols=120)
+        self.assertIn("others run ytm jam", text)
+        self.assertIn("join NEW123, or join from the Jam panel.", text)
+        self.assertNotIn("~", text)                  # nothing cut at the edge
+
     def test_host_flow_start_see_code_then_end(self):
         for cols in (120, 70):
             state, text = self.screen_after(["J", "S", "1", "E", "q"], cols=cols)
@@ -369,3 +375,39 @@ class JamConnectionTests(unittest.TestCase):
         state, text = self.screen(["J"] + [""] * 8 + ["q"])  # the panel asks again after 3 s, and that one succeeds
         self.assertGreaterEqual(state["calls"], 2)
         self.assertIn("connected to the jam hub again", text)
+
+
+JAM_NOW_STUBS = r"""
+ytm.local_state = lambda: {"status": "stopped"}
+JN = {"role": "member", "code": "ABC234", "host": "server", "name": "Friday drive", "members": ["pc"], "pending": [],
+      "queue": [{"id": "aaaaaaaaaaa", "title": "Jam Track - Band", "by": "server"}, {"id": "bbbbbbbbbbb", "title": "Next One", "by": "pc"}],
+      "index": 0, "state": {"vid": "aaaaaaaaaaa", "title": "Jam Track - Band", "state": "playing", "pos": 42.0, "duration": 200.0, "t": 0.0},
+      "settings": {"add": "everyone", "insert": "end", "ai": "host", "search": True, "vote": 50, "locked": False}}
+ytm.sync_cfg = lambda: {"url": "http://127.0.0.1:9", "token": "t" * 32, "device": "pc"}
+ytm.jam_get_view = lambda: ("pc", JN)
+ytm.jam_open_list = lambda: []
+ytm.jam_post = lambda op, body=None: JN
+ytm.daemon_alive = lambda: True
+"""
+JAM_NOW_CHILD = CHILD.replace("sys.exit(ytm.cmd_view([]))", JAM_NOW_STUBS + "sys.exit(ytm.cmd_view([]))")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs a pty")
+class JamNowPlayingTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import pyte  # noqa: F401
+        except ImportError:
+            self.skipTest("pyte not installed")
+
+    def test_in_a_jam_with_nothing_here_shows_the_jam_track(self):
+        import pyte
+        for cols in (120, 70):
+            state, buf, _b, _a = ViewPtyTests.run_view(self, ["q"], cols=cols, child=JAM_NOW_CHILD)
+            scr = pyte.Screen(cols, 30)
+            pyte.ByteStream(scr).feed(buf.encode("utf-8"))
+            text = "\n".join(scr.display)
+            self.assertIn("Jam Track", text, cols)
+            self.assertIn("in jam: Friday drive", text, cols)
+            self.assertNotIn("Nothing is playing on this machine", text, cols)
+            self.assertIn("0:42", text, cols)

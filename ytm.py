@@ -2171,7 +2171,7 @@ def jam_follow(view: dict, props: dict) -> None:
         if local_ids and len(hub_ids) > len(local_ids) and hub_ids[:len(local_ids)] == local_ids:
             load([{"id": q["id"], "url": watch_url(q["id"]), "title": q.get("title") or ""} for q in hub[len(local_ids):]], "append", src="device")
         elif hub_ids:
-            start_session(hub, int(view.get("index") or 0), expected_pos(st, now_hub) + jam_latency(), "", False, False)
+            start_session(hub, int(view.get("index") or 0), ytm_jam.expected_pos(st, now_hub) + jam_latency(), "", False, False)
             if not host_playing:
                 ipc(["set_property", "pause", True])
             return
@@ -2185,9 +2185,9 @@ def jam_follow(view: dict, props: dict) -> None:
     if not host_playing or local_paused:
         ipc(["set_property", "speed", 1.0])
         return
-    target = expected_pos(st, now_hub) + jam_latency()
+    target = ytm_jam.expected_pos(st, now_hub) + jam_latency()
     local = float(ipc(["get_property", "time-pos"]) or 0.0)
-    kind, val = drift_action(local, target)
+    kind, val = ytm_jam.drift_action(local, target)
     if kind == "seek":
         ipc(["seek", round(val, 2), "absolute"])
         dlog(f"jam: seek to {val:.1f} (was {local:.1f})")
@@ -2279,6 +2279,8 @@ async def jam_loop(props: dict) -> None:
             await asyncio.sleep(3)
         except (OSError, RuntimeError):
             pass          # mpv is busy or not up yet; the next round tries again
+        except Exception as exc:  # noqa: BLE001 - a bug here must not end the jam loop silently: log it and go on
+            dlog(f"jam: {exc.__class__.__name__}: {exc}")
 
 
 def jam_lines(view: dict, me: str) -> list[str]:
@@ -2336,24 +2338,40 @@ def jam_open_list() -> list[dict]:
     return sync_req("GET", "/v1/jam/list", None, 4, cfg).get("jams") or []
 
 
-def jam_load(V) -> None:
-    """Refresh what the Jam panel shows: this device's state and the open jams (a sync call, a few seconds at most).
-    A drop and a return are shown as a toast once each; leaving the jam by a kick or the host ending it is said too."""
+def jam_fetch(V) -> bool:
+    """One read of this device's jam state, shared by the panel and the now-playing view. Keeps the connection line and the
+    drop and return toasts in step, clears a join request that was accepted, and says when this device left the jam."""
     before = (V.jam_view or {}).get("role")
     V.jam_loaded_at = time.time()
     try:
         V.jam_me, view = jam_get_view()
-        V.jam_jams = jam_open_list()
-        if V.jam_err:
-            V.say("connected to the jam hub again")
-        V.jam_err = ""
-        V.jam_view = view
-        if before in ("host", "member") and view.get("role") not in ("host", "member"):
-            V.say("you are no longer in the jam" + (f": {view['note']}" if view.get("note") else ""))
     except YtmError as exc:
         if not V.jam_err:
             V.say("jam hub: connection dropped, reconnecting...")
         V.jam_err = str(exc)
+        JAM_VIEW_CACHE.clear()
+        return False
+    if V.jam_err:
+        V.say("connected to the jam hub again")
+    V.jam_err = ""
+    role = view.get("role")
+    if role in ("host", "member") and V.jam_msg.startswith("Asked to join"):
+        V.jam_msg = ""                 # accepted: the join request is over
+    if before in ("host", "member") and role not in ("host", "member"):
+        V.say("you are no longer in the jam" + (f": {view['note']}" if view.get("note") else ""))
+    V.jam_view = view
+    JAM_VIEW_CACHE.clear()
+    JAM_VIEW_CACHE.update(view)
+    return True
+
+
+def jam_load(V) -> None:
+    """Refresh what the Jam panel shows: this device's state and the open jams (a sync call, a few seconds at most)."""
+    if jam_fetch(V):
+        try:
+            V.jam_jams = jam_open_list()
+        except YtmError as exc:
+            V.jam_err = str(exc)
     V.jam_sel = max(0, min(V.jam_sel, len(V.jam_jams) - 1))
 
 
@@ -2372,6 +2390,13 @@ def jam_setting_values(V) -> dict:
 def jam_public_check() -> None:
     """A public jam (anyone with the link, through the relay) needs jam.relay set; the relay client is not built yet."""
     raise YtmError("Public jam: not built yet. Local jam works now.")
+
+
+def jam_quiet_refresh(V) -> None:
+    """The jam state for the now-playing view while the panel is closed. Silent when there is no sync service."""
+    if sync_cfg() is None:
+        return
+    jam_fetch(V)
 
 
 def jam_do(V, op: str, body: dict | None = None) -> None:
@@ -2513,6 +2538,19 @@ def jam_panel_key(V, k: str, hooks: dict) -> bool:
     return False
 
 
+def jam_wrap(lines: list[str], sel: int | None, width: int = 60) -> dict:
+    """Wrap long panel lines to the narrow box (about 62 columns inside), so nothing is cut at the edge at any width.
+    The highlighted row stays highlighted."""
+    import textwrap
+    out, new_sel = [], None
+    for i, line in enumerate(lines):
+        if sel == i:
+            new_sel = len(out)
+        parts = textwrap.wrap(line, width, subsequent_indent="  ", break_on_hyphens=False) if len(line) > width else [line]
+        out.extend(parts or [""])
+    return {"lines": out, "sel": new_sel}
+
+
 def jam_panel_lines(V, me: str) -> dict:
     """The Jam panel. Not in a jam: the host line first, then the open jams. Hosting: the name, the join code and the
     members first. Host settings (O) is its own screen. Returns {"lines": [...], "sel": highlighted line index or None}."""
@@ -2539,7 +2577,7 @@ def jam_panel_lines(V, me: str) -> dict:
             lines.append("Only the host can change these.")
         if V.jam_msg:
             lines.append(V.jam_msg)
-        return {"lines": lines, "sel": None}
+        return jam_wrap(lines, None)
     if V.jam_mode == "start":
         lines.append("Start a jam. Which kind?")
         lines.append("1  Local jam: your own devices over your private network (Enter does this)")
@@ -2547,11 +2585,11 @@ def jam_panel_lines(V, me: str) -> dict:
         lines.append("Esc goes back")
         if V.jam_msg:
             lines.append(V.jam_msg)
-        return {"lines": lines, "sel": None}
+        return jam_wrap(lines, None)
     if V.jam_mode == "rename":
         lines.append("Rename the jam (Enter saves, Esc cancels):")
         lines.append(f"> {V.jam_name_input}_")
-        return {"lines": lines, "sel": None}
+        return jam_wrap(lines, None)
     if role == "host":
         lines.append(f"HOSTING: {v.get('name') or 'your jam'}   code {v.get('code')}")
         lines.append(f"Join: ytm jam join {v.get('code')}   (or pick it in the Jam list on another device)")
@@ -2573,7 +2611,11 @@ def jam_panel_lines(V, me: str) -> dict:
             lines.append(f"Playing: {st.get('title') or st.get('vid')} ({st.get('state')}, {mmss(st.get('pos') or 0)}/{mmss(st.get('duration') or 0)})")
         else:
             lines.append("Playing: nothing yet")
-        lines.append(f"Queue: {len(v.get('queue') or [])} track(s), " + ("locked by the host" if v.get("locked") else "anyone may add"))
+        add_mode = {"everyone": "everyone", "host": "host only", "approval": "approval needed"}.get(
+            (v.get("settings") or {}).get("add", "everyone"), "everyone")
+        lines.append(f"Queue: {len(v.get('queue') or [])} track(s)")
+        lines.append(f"Who may add: {add_mode}")
+        lines.append("Lock: " + ("on (the host adds; members cannot)" if v.get("locked") else "off"))
     lines.append("")
     lines.append("[O] Host settings" + (f"   (add: {jam_setting_values(V)['add']}, skips: {jam_setting_values(V)['vote']}%)"))
     lines.append("")
@@ -2597,12 +2639,13 @@ def jam_panel_lines(V, me: str) -> dict:
     if V.msg and time.time() < V.msg_until:       # toasts (connection, kicks) show here too: the panel covers the status line
         lines.append("> " + V.msg)
     if role == "host":
-        lines.append("E stop hosting   R rename   O settings   Y/N accept or decline   Esc close")
+        lines.append("E stop hosting   R rename   O settings")
+        lines.append("Y accept   N decline   Esc close")
     elif role == "member":
         lines.append("L leave   Enter join another   O settings   Esc close")
     else:
         lines.append("S host from this song   Enter join   O settings   Esc close")
-    return {"lines": lines, "sel": sel_line}
+    return jam_wrap(lines, sel_line)
 
 
 def cmd_jam(rest: list[str]) -> int:
@@ -4817,6 +4860,7 @@ def cmd_view(rest: list[str]) -> int:
                     d = dict(local_state(), local=True)
                     d["pos"], d["dur"], d["vol"] = d.get("position"), d.get("duration"), d.get("volume")
                     d["local"] = d.get("status") != "stopped"
+                d = jam_now_overlay(dict(d, local=d.get("local", False)))
                 if d["local"]:
                     try:
                         if not filt:
@@ -4935,6 +4979,8 @@ def cmd_view(rest: list[str]) -> int:
             prev = grid
             if V.jam_on and time.time() - V.jam_loaded_at > 3:
                 hooks["jam_load"]()          # the open Jam panel keeps its state and its connection line current
+            elif not V.jam_on and daemon_alive() and time.time() - V.jam_loaded_at > 3:
+                jam_quiet_refresh(V)         # the now-playing panel shows the jam's track while in a jam
             for key in keys.read(max(0.0, 1.0 / FPS - (time.time() - t0))):
                 try:
                     if view_key(V, key, act, hooks):
@@ -5309,7 +5355,43 @@ def show_title(full: str) -> tuple[str, str]:
     return clean_track(t, a) if a else (clean_track(t, "")[0], "")
 
 
+JAM_VIEW_CACHE: dict = {}    # the viewer's last jam state from the hub (role, name, state, queue); empty when not in a jam
+
+
+def jam_in_view() -> bool:
+    return JAM_VIEW_CACHE.get("role") in ("host", "member")
+
+
+def jam_now_overlay(d: dict) -> dict:
+    """While in a jam and nothing plays on this machine (the jam's track is elsewhere, or this player is between tracks),
+    show the jam's own track and position from the hub, marked 'in jam: <name>'. Local playback still wins when it plays."""
+    v = JAM_VIEW_CACHE
+    st = v.get("state") or {}
+    if not jam_in_view() or not (st.get("vid") or st.get("title")):
+        return d
+    if d.get("local") and d.get("status") in ("playing", "paused"):
+        return dict(d, note=f"in jam: {v.get('name') or 'a jam'}")
+    pos = ytm_jam.expected_pos(st, time.time() + JAM["offset"]) if st.get("state") == "playing" else float(st.get("pos") or 0)
+    return dict(d, local=True, status=st.get("state") if st.get("state") in ("playing", "paused") else "paused",
+                title=st.get("title") or st.get("vid") or "", position=pos, duration=st.get("duration") or 0,
+                pos=pos, dur=st.get("duration") or 0, note=f"in jam: {v.get('name') or 'a jam'}" + ("" if d.get("status") == "stopped" else ""))
+
+
+def jam_queue_rows() -> list[dict]:
+    """The jam's queue as queue rows (used when nothing is loaded here, so the queue panel still shows the jam)."""
+    v = JAM_VIEW_CACHE
+    st = v.get("state") or {}
+    idx = int(v.get("index") or 0)
+    rows = []
+    for i, q in enumerate(v.get("queue") or []):
+        rows.append({"n": i + 1, "id": q.get("id") or "", "title": q.get("title") or q.get("id") or "", "artist": "", "duration": "",
+                     "current": i == idx and bool(st.get("vid")), "radio": False, "mix": False, "source": "jam:" + str(q.get("by") or "")})
+    return rows
+
+
 def queue_rows() -> list[dict]:
+    if not daemon_alive() and jam_in_view():
+        return jam_queue_rows()
     meta = read_meta()
     radio, titles = set(meta.get("radio") or []), meta.get("titles") or {}
     mixset, srcs = set(meta.get("mix") or []), meta.get("src") if isinstance(meta.get("src"), dict) else {}
@@ -5323,6 +5405,8 @@ def queue_rows() -> list[dict]:
         t, a = (str(pair[0]), str(pair[1])) if isinstance(pair, list) and len(pair) == 2 else (show_title(full) if vid else (full, ""))
         rows.append({"n": i + 1, "id": vid, "title": t, "artist": a, "duration": durs.get(vid, ""), "current": bool(e.get("current")), "radio": vid in radio,
                      "mix": vid in mixset, "source": srcs.get(vid, "")})
+    if not rows and jam_in_view():
+        return jam_queue_rows()        # nothing loaded here: the queue panel shows the jam's queue
     return rows
 
 
