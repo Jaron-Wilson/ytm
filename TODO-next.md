@@ -31,3 +31,8 @@ Jam still open:
 - Cloudflare relay (jam-relay/) is not wired to Python yet (no WebSocket client). Nothing deployed; do not deploy without Jaron's go.
 
 Crossfade: not started (plan above in this file, section 1).
+
+## Update (2026-11-19, later): Jam panel done, relay NOT started
+- 900f221: `J` in ytm view opens the Jam panel from any panel (state at top, pending Y/N, open jams with Up/Down + Enter, S start, L leave, E end, R refresh, Esc/J close). Queue J no longer moves down; Shift+Down does. Tests: 215 OK (system python; 2 pyte tests skip there), and the 2 pyte tests pass in a scratch venv with pyte (`/tmp/pytevenv`, not in the repo).
+- Installs are now STALE for ytm.py: server, laptop and PC have 7b5c044-era code (no panel). Reinstall the three copies when next touching installs (server also restarts ytm-sync only if ytm_sync.py changed).
+- Relay for public guests (jam-relay, ytm_qr.py, guest flows, README deploy steps, tutorial "join from a friend's link"): NOT started. Needs: Python WebSocket client, host/guest flows tested against `wrangler dev --local`, guest page with no login, AI requests on the host returning suggestions only, QR encoder, deploy section for Jaron to approve. Do NOT deploy or log in to Cloudflare; the real Cloudflare path is untested until he says go.
