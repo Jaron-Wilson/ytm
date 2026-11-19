@@ -74,7 +74,7 @@ sys.exit(ytm.cmd_view([]))
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "needs a pty")
 class ViewPtyTests(unittest.TestCase):
-    def run_view(self, script, cols=110, rows=30):
+    def run_view(self, script, cols=110, rows=30, child=None):
         import fcntl
         import pty
         import struct
@@ -85,7 +85,7 @@ class ViewPtyTests(unittest.TestCase):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         before = termios.tcgetattr(slave)[3]
         env = dict(os.environ, TERM="xterm", COLUMNS=str(cols), LINES=str(rows), HOME=td, YTM_HOME=td, YTM_AUTH_DIR=td)
-        p = subprocess.Popen([sys.executable, "-c", CHILD % {"root": str(ROOT), "out": str(out)}], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+        p = subprocess.Popen([sys.executable, "-c", (child or CHILD) % {"root": str(ROOT), "out": str(out)}], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
         buf = b""
 
         def pump(sec):
@@ -132,8 +132,8 @@ class ViewPtyTests(unittest.TestCase):
 
     def test_jump_move_and_clear(self):
         v = lambda i: "%011d" % i
-        state, text, before, after = self.run_view(["\t", "j", "\r", "J", "q"])
-        self.assertEqual(state["q"].index(v(4)), 4)             # Enter jumped to item 3; the view followed, so the selection is the next song (4) and J moved it down
+        state, text, before, after = self.run_view(["\t", "j", "\r", "\x1b[1;2B", "q"])
+        self.assertEqual(state["q"].index(v(4)), 4)             # Enter jumped to item 3; the view followed, so the selection is the next song (4) and Shift+Down moved it down
         self.assertEqual(sorted(state["q"]), [v(i) for i in range(1, 6)])
         state, text, before, after = self.run_view(["\t", "c", "n", "c", "y", "q"])      # first c cancelled with n, second confirmed
         self.assertEqual(len(state["q"]), 1)
@@ -245,3 +245,53 @@ class ArtBrightnessReset(unittest.TestCase):
             self.assertTrue(any("now 1.25" in line for line in ytm.help_content(100, False)))
         finally:
             ytm.ART_ADJ["b"] = 1.0
+
+
+# the Jam panel: a fake sync service (no network), the real viewer in a pty, the screen read back through pyte
+JAM_STUBS = r'''
+JP = {"view": {"role": "host", "code": "ABC234", "host": "server", "members": ["laptop"], "pending": ["pc"], "locked": False,
+               "state": {"title": "Song 1 - Band", "state": "playing", "pos": 10.0, "duration": 200.0}, "queue": []},
+      "jams": [{"code": "ABC234", "host": "server", "members": 1, "title": "Song 1 - Band", "state": "playing", "locked": False},
+               {"code": "ZZZ999", "host": "laptop", "members": 0, "title": "", "state": "stopped", "locked": False}]}
+ytm.jam_get_view = lambda: ("server", JP["view"])
+ytm.jam_open_list = lambda: JP["jams"]
+def fake_post(op, body=None):
+    P.setdefault("posts", []).append([op, body]); dump()
+    if op == "accept": JP["view"]["pending"] = []
+    if op == "start": JP["view"] = dict(JP["view"], role="host", code="NEW123")
+    return dict(JP["view"])
+ytm.jam_post = fake_post
+ytm.daemon_alive = lambda: True
+'''
+JAM_CHILD = CHILD.replace("sys.exit(ytm.cmd_view([]))", JAM_STUBS + "sys.exit(ytm.cmd_view([]))")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs a pty")
+class JamPanelTests(unittest.TestCase):
+    def screen_after(self, script):
+        import pyte
+        state, buf, _b, _a = ViewPtyTests.run_view(self, script, child=JAM_CHILD)
+        screen = pyte.Screen(110, 30)
+        pyte.ByteStream(screen).feed(buf.encode("utf-8"))
+        return state, "\n".join(screen.display)
+
+    def test_j_opens_a_panel_that_shows_state_pending_and_jams(self):
+        try:
+            import pyte  # noqa: F401
+        except ImportError:
+            self.skipTest("pyte not installed")
+        state, text = self.screen_after(["J", "q"])
+        self.assertIn("State: hosting", text)
+        self.assertIn("pc wants to join", text)
+        self.assertIn("Open jams on your devices", text)
+        self.assertIn("ABC234", text)
+        self.assertIn("Y accept", text)
+
+    def test_keys_post_the_right_actions(self):
+        try:
+            import pyte  # noqa: F401
+        except ImportError:
+            self.skipTest("pyte not installed")
+        state, _text = self.screen_after(["J", "\x1b[B", "\r", "Y", "S", "E", "L", "\x1b", "q"])
+        self.assertEqual(state["posts"], [["join", {"code": "ZZZ999"}], ["accept", {"member": "pc"}], ["start", {"vote": 50}],
+                                          ["end", None], ["leave", None]])

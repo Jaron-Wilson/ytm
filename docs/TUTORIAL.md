@@ -54,11 +54,12 @@ Keys, by panel:
 - **Now playing:** `n` and `p` go to the next or previous track. `<` and `>` seek 10 s back or forward. `m` makes a mix from
   this track (`M` adds it to the end). `t` takes the session from another device.
 - **Queue:** Up and Down select (or `j` and `k`). Enter jumps to the track. `d` removes it. `.` or Home goes back to the
-  current track. `K` and `J` move a track up or down. `c` clears after, before, or all upcoming tracks.
+  current track. `K` moves a track up, Shift+Up and Shift+Down move it up or down. `c` clears after, before, or all upcoming tracks.
 - **Search:** Enter plays now, `a` adds to the queue, `n` plays next, `m` starts a mix. `P` plays all answers, `A` adds all.
 - **Devices:** Enter views that device. Esc goes back.
-- **Jam:** `J` opens a box with the jam and who is in it. Esc or `J` closes it. (In the queue panel `J` moves a track
-  down, as before.)
+- **Jam:** `J` opens the Jam panel from any panel. It shows your state at the top, join requests, and the open jams.
+  Up and Down choose a jam, Enter joins it, `S` starts a jam from what is playing here, `L` leaves, `E` ends a jam you host,
+  and `Y` or `N` accepts or declines the first request while you host. `R` refreshes, Esc or `J` closes it.
 
 ## 6. Ask the AI
 
@@ -89,6 +90,9 @@ Your machines can share one sync service. It runs on one machine, reachable over
 5. `ytm sync status` checks the connection. `ytm yield off` stops ytm from pausing when another device starts playing.
 
 ## 9. Jam: listen together
+
+Easiest way: press `J` in `ytm view` and use the keys shown in the panel (no typing needed for the common cases).
+The commands below do the same thing from a terminal.
 
 A jam lets several of your machines play the same track at the same position. One machine hosts it, the others follow.
 Members follow the host's track, its position, and its queue. A follower that drifts more than 1 s is moved back into

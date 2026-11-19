@@ -2296,11 +2296,146 @@ def jam_status_lines() -> list[str]:
     return jam_lines(sync_req("GET", "/v1/jam/status?device=" + quote(cfg["device"], safe=""), None, 4, cfg), cfg["device"])
 
 
-def jam_box_lines() -> list[str]:
+def jam_post(op: str, body: dict | None = None) -> dict:
+    cfg = sync_cfg()
+    if not cfg:
+        raise YtmError("jam needs the sync service (ytm sync setup)")
+    return sync_req("POST", f"/v1/jam/{op}", dict(body or {}, device=cfg["device"]), 6, cfg)
+
+
+def jam_get_view() -> tuple[str, dict]:
+    cfg = sync_cfg()
+    if not cfg:
+        raise YtmError("jam needs the sync service (ytm sync setup)")
+    return cfg["device"], sync_req("GET", "/v1/jam/status?device=" + quote(cfg["device"], safe=""), None, 4, cfg)
+
+
+def jam_open_list() -> list[dict]:
+    cfg = sync_cfg()
+    if not cfg:
+        return []
+    return sync_req("GET", "/v1/jam/list", None, 4, cfg).get("jams") or []
+
+
+def jam_load(V) -> None:
+    """Refresh what the Jam panel shows: this device's state and the open jams (a sync call, a few seconds at most)."""
     try:
-        return jam_status_lines()
+        V.jam_me, V.jam_view = jam_get_view()
+        V.jam_jams = jam_open_list()
+        V.jam_err = ""
     except YtmError as exc:
-        return [str(exc)]
+        V.jam_err = str(exc)
+    V.jam_sel = max(0, min(V.jam_sel, len(V.jam_jams) - 1))
+
+
+def jam_do(V, op: str, body: dict | None = None) -> None:
+    """One action from the Jam panel. The result (or the refusal) goes to the panel's message line."""
+    role = (V.jam_view or {}).get("role")
+    try:
+        if op == "start":
+            v = jam_post("start", {"vote": int(setting_value("jam.vote")[0] if setting_value("jam.vote")[0] is not None else 50)})
+            V.jam_msg = f"Started jam {v.get('code')}. The song playing here is shared; others press Enter on it to join."
+            if not daemon_alive():
+                V.jam_msg += " (ytm is not playing here yet: start something with ytm play)"
+        elif op == "join":
+            if not V.jam_jams:
+                raise YtmError("no open jam to join (press S to start one here)")
+            code = V.jam_jams[V.jam_sel]["code"]
+            v = jam_post("join", {"code": code})
+            V.jam_msg = f"Asked to join {code}. The host presses Y to accept."
+        elif op == "leave":
+            jam_post("leave")
+            V.jam_msg = "Left the jam. If you were following, your own queue comes back paused."
+        elif op == "end":
+            if role != "host":
+                raise YtmError("only the host can end the jam")
+            jam_post("end")
+            V.jam_msg = "Jam ended for everyone."
+        elif op in ("accept", "decline"):
+            jam_post(op, body)
+            V.jam_msg = f"{'Accepted' if op == 'accept' else 'Declined'} {body['member']}."
+    except YtmError as exc:
+        V.jam_msg = str(exc)
+    jam_load(V)
+
+
+def jam_panel_key(V, k: str, hooks: dict) -> bool:
+    """Keys while the Jam panel is open (it takes the keys; q still quits)."""
+    if k in ("ESC", "J"):
+        V.jam_on = False
+        return False
+    if k in ("q", "Q", "CTRL_C"):
+        V.jam_on = False
+        return True
+    n = len(V.jam_jams)
+    if k in ("UP", "k") and n:
+        V.jam_sel = max(0, V.jam_sel - 1)
+    elif k in ("DOWN", "j") and n:
+        V.jam_sel = min(n - 1, V.jam_sel + 1)
+    elif k == "ENTER":
+        hooks["jam_do"]("join")
+    elif k in ("s", "S"):
+        hooks["jam_do"]("start")
+    elif k in ("l", "L"):
+        hooks["jam_do"]("leave")
+    elif k in ("e", "E"):
+        hooks["jam_do"]("end")
+    elif k in ("y", "Y", "n", "N"):
+        waiting = (V.jam_view or {}).get("pending") or []
+        if (V.jam_view or {}).get("role") != "host" or not waiting:
+            V.jam_msg = "Nobody is waiting to join."
+        else:
+            hooks["jam_do"]("accept" if k in ("y", "Y") else "decline", {"member": waiting[0]})
+    elif k in ("r", "R"):
+        hooks["jam_load"]()
+    return False
+
+
+def jam_panel_lines(V, me: str) -> dict:
+    """The Jam panel: state at the top, pending requests, the open jams (the highlighted one selectable), the message, the keys.
+    Returns {"lines": [...], "sel": index of the highlighted line or None}."""
+    v = V.jam_view or {}
+    role = v.get("role") or "none"
+    lines = []
+    if V.jam_err:
+        lines.append("Sync service: " + V.jam_err)
+    members = list(v.get("members") or [])
+    if role == "none":
+        lines.append("State: not in a jam. Press S to start one from what plays here.")
+    elif role == "pending":
+        lines.append(f'State: waiting. Asked to join jam {v.get("code")} on "{v.get("host")}".')
+    elif role == "host":
+        lines.append(f'State: hosting as "{V.jam_me}", jam {v.get("code")}: ' + (f"{len(members)} other device(s) listening: " + ", ".join(members)
+                                                                              if members else "no one else listening yet"))
+    else:
+        lines.append(f'State: listening to "{v.get("host")}", jam {v.get("code")}: {len(members) + 1} device(s) in the jam')
+    if role in ("host", "member"):
+        st = v.get("state") or {}
+        if st.get("title") or st.get("vid"):
+            lines.append(f"Playing: {st.get('title') or st.get('vid')} ({st.get('state')}, {mmss(st.get('pos') or 0)}/{mmss(st.get('duration') or 0)})")
+        else:
+            lines.append("Playing: nothing yet")
+        lines.append(f"Queue: {len(v.get('queue') or [])} track(s), " + ("locked by the host" if v.get("locked") else "anyone may add"))
+    if role == "host" and v.get("pending"):
+        lines.append(f'{v["pending"][0]} wants to join.   Y accept   N decline' + (f"   (+{len(v['pending']) - 1} more)" if len(v["pending"]) > 1 else ""))
+    lines.append("")
+    lines.append("Open jams on your devices:")
+    sel_line = None
+    if not V.jam_jams:
+        lines.append("   none (press S to start one here)")
+    for i, j in enumerate(V.jam_jams):
+        mark = "(yours)" if j.get("host") == V.jam_me or j.get("code") == v.get("code") else ""
+        what = f"{j.get('title')} ({j.get('state')})" if j.get("title") else "nothing playing"
+        row = f"{'>' if i == V.jam_sel else ' '} {j['code']}  hosted by {j['host']}, {j['members'] + 1} device(s)  {what} {mark}".rstrip()
+        if i == V.jam_sel:
+            sel_line = len(lines)
+        lines.append(row)
+    lines.append("")
+    if V.jam_msg:
+        lines.append(V.jam_msg)
+    lines.append("Up/Down choose   Enter join   S start here   L leave   E end (host)")
+    lines.append("Y accept   N decline (host)   R refresh   Esc or J close")
+    return {"lines": lines, "sel": sel_line}
 
 
 def cmd_jam(rest: list[str]) -> int:
@@ -3200,7 +3335,7 @@ HELP_SECTIONS = [
     ("Everywhere", [("Space", "Play or pause"), ("+ -", "Volume up / down"), ("s", "Shuffle the upcoming tracks on / off"), ("Tab", "Next panel"), ("/", "Search"),
                     ("D F2", "Devices"), ("a", "Ask the AI for songs (Now playing and Queue panels)"), ("r Ctrl+L", "Redraw the screen"), ("[ ]", "Art darker / brighter (saved)"), ("0", "Art brightness back to the default"), ("?", "This help"), ("q", "Quit")]),
     ("Now playing", [("n p", "Next / previous track"), ("< >", "Seek 10 s back / forward"), ("Left Right", "Seek (this panel)"), ("m M", "Mix from this track (M: add it to the end)"), ("t", "Take from another device"), ("J", "Jam: who listens with you (not in the queue, where J moves down)")]),
-    ("Queue", [("Up Down", "Select (or j k)"), ("Enter", "Jump to it"), ("d Del", "Remove"), (". Home", "Jump back to the current track (the list follows it by itself)"), ("K J", "Move up / down (or Shift+Up/Down)"), ("c", "Clear after / before / all upcoming"), ("m M", "Mix from the highlighted track (M: add to the end)")]),
+    ("Queue", [("Up Down", "Select (or j k)"), ("Enter", "Jump to it"), ("d Del", "Remove"), (". Home", "Jump back to the current track (the list follows it by itself)"), ("K", "Move up (Shift+Up / Shift+Down move up and down)"), ("c", "Clear after / before / all upcoming"), ("m M", "Mix from the highlighted track (M: add to the end)")]),
     ("Search", [("/", "New search (Enter runs it, Esc cancels)"), ("Enter", "Play now"), ("a", "Add to the queue"), ("n", "Play next"), ("m", "Start a mix"), ("P A", "Ask answers: play all / add all to the queue"), ("Esc", "Close")]),
     ("Devices", [("Enter", "View that device (its keys then control it)"), ("Esc", "Back")]),
     ("Taken", [("v", "View the device that took it"), ("t", "Take it back")]),
@@ -3743,9 +3878,10 @@ def overlays(grid: list, d: dict, color: bool) -> None:
                  rounded=not d.get("mono_box"))
         return
     if d.get("jam") is not None:
-        w = min(cols - 4, 90)
-        lines = [fit(x, w - 4) for x in d["jam"]] + ["", "J or Esc to close"]
-        draw_box(grid, max(0, (rows - len(lines) - 2) // 2), max(0, (cols - w) // 2), w, "jam", lines, None, color, rounded=not d.get("mono_box"))
+        w = min(cols - 4, 92)
+        lines, sel = d["jam"]["lines"], d["jam"]["sel"]
+        lines = [fit(x, w - 4) for x in lines]
+        draw_box(grid, max(0, (rows - len(lines) - 2) // 2), max(0, (cols - w) // 2), w, "jam", lines, sel, color, rounded=not d.get("mono_box"))
         return
     if d.get("panel") == "devices":
         rowsd = d.get("devices") or []
@@ -3802,8 +3938,13 @@ class ViewState:
         self.pending: dict | None = None
         self.mix_n = 0
         self.help = False
-        self.jam_on = False             # the J box: the jam state and its members (J is move-down in the queue panel)
-        self.jam_lines: list[str] = []
+        self.jam_on = False             # the Jam panel (J opens it from any panel)
+        self.jam_sel = 0                # highlighted jam in the list
+        self.jam_view: dict = {}        # this device's jam state (hub view)
+        self.jam_jams: list[dict] = []  # open jams on the sync service
+        self.jam_msg = ""               # result of the last key in the panel
+        self.jam_err = ""               # the sync service could not be reached
+        self.jam_me = ""                # this device's name on the sync service
         self.hscroll = 0
         self.redraw = False
         self.note_until = 0.0
@@ -4009,14 +4150,10 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
             pass
         return False
     if V.jam_on:
-        if k in ("ESC", "J"):
-            V.jam_on = False
-            return False
-        if k not in ("q", "Q", "CTRL_C"):
-            return False
-        V.jam_on = False
-    if k == "J" and V.panel != "queue":
-        V.jam_on, V.jam_lines = True, hooks["jam"]()
+        return jam_panel_key(V, k, hooks)
+    if k == "J":
+        V.jam_on, V.jam_sel = True, 0
+        hooks["jam_load"]()
         return False
     if V.confirm:
         what, V.confirm = V.confirm, ""
@@ -4118,7 +4255,7 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
     if V.panel == "queue":
         rows = hooks["queue"]()
         n = len(rows)
-        if k in ("UP", "k", "DOWN", "j", "K", "SUP", "J", "SDOWN", "d", "DEL", "c") and n:
+        if k in ("UP", "k", "DOWN", "j", "K", "SUP", "SDOWN", "d", "DEL", "c") and n:
             V.qauto, V.qmanual_until = False, time.time() + QUEUE_HOLD
         if k in ("UP", "k"):
             V.qsel = max(0, V.qsel - 1)
@@ -4136,7 +4273,7 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
         elif k in ("K", "SUP") and n and V.qsel > 0:
             act("move", n=V.qsel, to=V.qsel - 1)
             V.qsel -= 1
-        elif k in ("J", "SDOWN") and n and V.qsel < n - 1:
+        elif k == "SDOWN" and n and V.qsel < n - 1:
             act("move", n=V.qsel, to=V.qsel + 2)
             V.qsel += 1
         elif k == "c" and n > 1:
@@ -4159,7 +4296,7 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
             return False
         elif k == "ESC":
             V.panel = "now"
-        if k in ("UP", "DOWN", "j", "k", "ENTER", "d", "DEL", "K", "J", "SUP", "SDOWN", "c", "ESC"):
+        if k in ("UP", "DOWN", "j", "k", "ENTER", "d", "DEL", "K", "SUP", "SDOWN", "c", "ESC"):
             return False
     # now-playing panel (and the global keys that queue shares)
     if k == " ":
@@ -4459,7 +4596,7 @@ def cmd_view(rest: list[str]) -> int:
     cur_rows: list[dict] = []
     hooks = {"art_reset": hook_art_reset, "search": start_search, "ask": start_ask, "playall": hook_playall, "take": hook_take, "taken_view": hook_taken_view, "view": hook_view, "mix": hook_mix, "mix_current": hook_mix_current, "play_account": hook_account,
              "queue": lambda: cur_rows, "dev_rows": lambda: device_rows(V), "refresh": refresh_all, "redraw": lambda: setattr(V, "redraw", True), "art": hook_art,
-             "jam": jam_box_lines}
+             "jam_load": lambda: jam_load(V), "jam_do": lambda op, body=None: jam_do(V, op, body)}
     try:
         while True:
             t0 = time.time()
@@ -4572,7 +4709,7 @@ def cmd_view(rest: list[str]) -> int:
             d["results"], d["query"], d["searching"], d["perr"] = V.results, V.query, V.searching, V.perr
             d["ask"], d["ask_title"], d["input_kind"] = V.is_ask, V.ask_title, V.input_kind
             d["input"], d["help"], d["confirm"], d["mix_n"] = V.input, V.help, V.confirm, V.mix_n
-            d["jam"] = V.jam_lines if V.jam_on else None
+            d["jam"] = jam_panel_lines(V, V.jam_me) if V.jam_on else None
             if V.confirm == "clear" and cur_rows:
                 cu = next((i for i, r in enumerate(cur_rows) if r.get("current")), 0)
                 n_ = len(cur_rows)
