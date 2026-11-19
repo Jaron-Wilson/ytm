@@ -16,7 +16,7 @@ import ytm_tunnel  # noqa: E402
 
 VID, VID2 = "aaaaaaaaaaa", "bbbbbbbbbbb"
 SECRET = "s3cret-" + "x" * 30
-NAMES = ("SYNC_FILE", "RUN", "LOG", "RELAY_STATUS", "RELAY_ASKS", "RELAY_CMD", "RELAY_GUEST_STATUS", "enqueue_item", "cfg_insert_mode")
+NAMES = ("SYNC_FILE", "RUN", "LOG", "RELAY_STATUS", "RELAY_ASKS", "RELAY_CMD", "RELAY_GUEST_STATUS", "enqueue_item", "cfg_insert_mode", "spawn", "vet_available")
 
 
 class AiAddFlow(unittest.TestCase):
@@ -28,7 +28,9 @@ class AiAddFlow(unittest.TestCase):
         ytm.LOG = ytm.RUN / "d.log"
         ytm.RELAY_STATUS, ytm.RELAY_ASKS, ytm.RELAY_CMD = ytm.RUN / "s.json", ytm.RUN / "a.json", ytm.RUN / "c.json"
         self.enq = []
-        ytm.enqueue_item = lambda item, how: self.enq.append((item["id"], how))
+        ytm.enqueue_item = lambda item, how, by="": self.enq.append((item["id"], how))
+        ytm.spawn = lambda fn, *a: fn(*a)
+        ytm.vet_available = lambda vid: True
         ytm.cfg_insert_mode = lambda: "end"
         code = ytm_tunnel.new_code()
         self.relay = ytm_tunnel.LocalRelay(code, SECRET, dict({"approval": False, "add": True, "listen": True, "vote": 50, "max": 10, "locked": False}, **settings))

@@ -17,6 +17,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import queue
+import select
 import os
 import platform
 import re
@@ -43,6 +45,130 @@ CTRL_RE = re.compile("[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
 # approval: new guests wait for the host to let them in. review: songs guests add (search or AI) wait in the host's requests list.
 XFER_TTL = 120.0
 DEFAULT_SETTINGS = {"listen": True, "add": True, "vote": 50, "approval": True, "review": False, "search": True, "ask": True, "max": 10, "locked": False}
+# radio mode (set by the host, shown to guests): a station name; guests only request songs; auto = requests go straight in
+RADIO_KEYS = ("radio", "auto")
+# background audio (public jams only): the relay encodes what the host plays into one MP3 stream for guests whose phones stop video
+# in the background. audio = on/off, audio_max = how many guests may listen at once. AUDIO_KBPS is what each listener costs the host.
+AUDIO_KBPS = 128
+AUDIO_URL_RE = re.compile(r"^https://[a-z0-9.-]+\.(googlevideo\.com|youtube\.com)/[^\s]{1,3900}$")
+MOVED_GRACE_S = 60.0          # after a host transfer the old room stays up this long, answering "moved" to late arrivals
+AUDIO_RESYNC_S = 5.0          # the encoder is restarted when it is this far from where the host is
+
+
+def find_ffmpeg() -> str | None:
+    """ffmpeg for the audio stream: YTM_FFMPEG, the ytm folder, or PATH. None when there is none."""
+    env = os.environ.get("YTM_FFMPEG")
+    if env and Path(env).is_file():
+        return env
+    here = Path(__file__).resolve().parent / ("ffmpeg.exe" if platform.system().lower().startswith("win") else "ffmpeg")
+    if here.is_file():
+        return str(here)
+    return shutil.which("ffmpeg")
+
+
+class AudioFeed:
+    """One ffmpeg process that turns the host's current song (a media URL, from where the host is) into MP3 chunks, and the set of
+    listeners that get them. Live only: a listener hears from the moment it connects. Everything is stopped by stop()."""
+
+    def __init__(self, ffmpeg: str | None, allow_any_url: bool = False) -> None:
+        self.ffmpeg = ffmpeg
+        self.allow_any_url = allow_any_url          # tests feed a local file; real rooms only take YouTube media URLs
+        self.lock = threading.Lock()
+        self.proc: subprocess.Popen | None = None
+        self.vid = ""
+        self.started_at = 0.0
+        self.start_pos = 0.0
+        self.listeners: set[queue.Queue] = set()
+        self.finished: tuple[str, float] | None = None      # (video id, when): the encoder reached the end of that song by itself
+
+    def url_ok(self, url) -> bool:
+        return isinstance(url, str) and (self.allow_any_url or bool(AUDIO_URL_RE.match(url)))
+
+    def running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def expected(self, now: float) -> float:
+        return self.start_pos + (now - self.started_at)
+
+    def start(self, vid: str, url: str, pos: float) -> bool:
+        if not self.ffmpeg or not self.url_ok(url):
+            return False
+        self.stop()
+        cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-ss", f"{max(0.0, pos):.2f}"]
+        if not self.allow_any_url:
+            cmd += ["-protocol_whitelist", "https,tls,tcp,crypto"]
+        cmd += ["-i", url, "-vn", "-c:a", "libmp3lame", "-b:a", f"{AUDIO_KBPS}k", "-ar", "44100", "-ac", "2", "-f", "mp3", "pipe:1"]
+        kw = {"creationflags": 0x08000000} if platform.system().lower().startswith("win") else {}
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, **kw)
+        except OSError:
+            return False
+        with self.lock:
+            self.proc, self.vid, self.started_at, self.start_pos, self.finished = proc, vid, time.time(), max(0.0, pos), None
+        threading.Thread(target=self._pump, args=(proc,), daemon=True, name="audio-pump").start()
+        return True
+
+    def _pump(self, proc: subprocess.Popen) -> None:
+        try:
+            while True:
+                data = proc.stdout.read(4096)
+                if not data:
+                    break
+                with self.lock:
+                    if self.proc is not proc:
+                        break
+                    for q in list(self.listeners):
+                        try:
+                            q.put_nowait(data)
+                        except queue.Full:            # a listener too slow to follow live audio is dropped by its own thread
+                            q.put_nowait(None) if q.empty() else None
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self.lock:
+                if self.proc is proc:
+                    self.finished = (self.vid, time.time())
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    def stop(self) -> None:
+        with self.lock:
+            proc, self.proc, self.vid = self.proc, None, ""
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def kick_all(self) -> None:
+        """Tell every listener thread to end (their streams close)."""
+        with self.lock:
+            for q in list(self.listeners):
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+
+    def add_listener(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=256)
+        with self.lock:
+            self.listeners.add(q)
+        return q
+
+    def drop_listener(self, q: queue.Queue) -> None:
+        with self.lock:
+            self.listeners.discard(q)
+
+    def count(self) -> int:
+        with self.lock:
+            return len(self.listeners)
 MODES = ("listen", "queue", "both")
 GUEST_FRAME_MAX = 8192
 HOST_FRAME_MAX = 65536
@@ -67,12 +193,16 @@ def sanitize_settings(inp, base: dict) -> dict | None:
         return out
     if not isinstance(inp, dict):
         return None
-    for k in ("listen", "add", "approval", "review", "search", "ask", "locked"):
+    if "station" in inp:
+        if not isinstance(inp["station"], str):
+            return None
+        out["station"] = clean_str(inp["station"], 40)
+    for k in ("listen", "add", "approval", "review", "search", "ask", "locked", "audio") + RADIO_KEYS:
         if k in inp:
             if not isinstance(inp[k], bool):
                 return None
             out[k] = inp[k]
-    for k, (lo, hi) in {"vote": (1, 100), "max": (1, 25)}.items():
+    for k, (lo, hi) in {"vote": (1, 100), "max": (1, 25), "audio_max": (1, 50)}.items():
         if k in inp:
             n = inp[k]
             if isinstance(n, bool) or not isinstance(n, int) or n < lo or n > hi:
@@ -230,7 +360,8 @@ class LocalRelay:
 
     def __init__(self, code: str, secret: str, settings: dict | None = None, host: str = "127.0.0.1", port: int = 0,
                  idle_s: float = 1800.0, host_grace_s: float = 120.0, member_grace_s: float = 120.0,
-                 page: Path | None = None, max_conns: int = MAX_CONNS, preapproved: dict | None = None) -> None:
+                 page: Path | None = None, max_conns: int = MAX_CONNS, preapproved: dict | None = None,
+                 ffmpeg: str | None = "auto", audio_any_url: bool = False) -> None:
         if not CODE_RE.match(code):
             raise ValueError("bad room code")
         if host not in ("127.0.0.1", "::1", "localhost"):
@@ -238,6 +369,12 @@ class LocalRelay:
         s = sanitize_settings(settings, DEFAULT_SETTINGS)
         if s is None:
             raise ValueError("bad settings")
+        self.audio = AudioFeed(find_ffmpeg() if ffmpeg == "auto" else ffmpeg, audio_any_url)
+        self.moved: dict | None = None       # set by a host transfer: {url, tickets}
+        self.audio_urls: dict[str, tuple[str, float]] = {}      # video id -> (media URL from the host, when)
+        self.audio_asked: dict[str, float] = {}
+        if not self.audio.ffmpeg:
+            s["audio"] = False
         self.code = code
         self.secret_hash = hashlib.sha256(secret.encode()).hexdigest()
         self.settings = s
@@ -325,6 +462,7 @@ class LocalRelay:
                 if c.role == "guest" and c.st is None and now - c.born > 30:
                     self.close_quiet(c, 1000, "no hello")
             self.win.sweep()
+            self.audio_sync(now)
             if changed:
                 self.push_all()
 
@@ -339,12 +477,56 @@ class LocalRelay:
                 c.st = "x"
                 c.close(1000, "ended")
             self.members, self.pending, self.votes, self.queue = {}, {}, [], []
+        self.audio.kick_all()
+        self.audio.stop()
+
+    def audio_on(self) -> bool:
+        return bool(self.settings.get("audio")) and bool(self.audio.ffmpeg)
+
+    def audio_info(self) -> dict:
+        n = self.audio.count()
+        return {"on": self.audio_on(), "listeners": n, "kbps": AUDIO_KBPS, "ffmpeg": bool(self.audio.ffmpeg)}
+
+    def audio_sync(self, now: float | None = None) -> None:
+        """Start, restart or stop the encoder to match the host's playback. It runs only while someone listens and the host plays."""
+        now = time.time() if now is None else now
+        with self.lock:
+            p = self.play
+            host_on = any(c.role == "host" and c.alive for c in self.conns)
+            if self.ended.is_set() or not self.audio_on() or not host_on or self.audio.count() == 0 or p["state"] != "playing" or not p["vid"]:
+                if not self.audio_on():
+                    self.audio.kick_all()
+                if self.audio.running() or self.audio.proc is not None:
+                    self.audio.stop()
+                return
+            expected = p["pos"] + max(0.0, now * 1000 - p["t"]) / 1000.0
+            vid = p["vid"]
+            if self.audio.running() and self.audio.vid == vid and abs(self.audio.expected(now) - expected) <= AUDIO_RESYNC_S:
+                return
+            if self.audio.finished and self.audio.finished[0] == vid and now - self.audio.finished[1] < 15 and not self.audio.running():
+                return                                      # it played to the end; the host moves on in a moment
+            ent = self.audio_urls.get(vid)
+            if ent and now - ent[1] < 1500:
+                self.audio.start(vid, ent[0], expected)
+            elif now - self.audio_asked.get(vid, 0) > 20:
+                self.audio_asked[vid] = now
+                if len(self.audio_asked) > 50:
+                    self.audio_asked.pop(next(iter(self.audio_asked)))
+                self.send_host({"t": "audio_need", "vid": vid})
+
+    def audio_changed(self) -> None:
+        """A listener came or went: the host's roster shows the count, and the encoder starts or stops."""
+        with self.lock:
+            if self.ended.is_set():
+                return
+            self.audio_sync()
+            self.roster()
 
     def stats(self) -> dict:
         with self.lock:
             return {"guests": len([c for c in self.conns if c.role == "guest" and c.st == "j" and c.alive]),
                     "host": any(c.role == "host" and c.alive for c in self.conns), "ended": self.ended.is_set(),
-                    "idle": time.time() - self.last_activity}
+                    "idle": time.time() - self.last_activity, "audio": self.audio.count()}
 
     # ---- helpers
     @staticmethod
@@ -393,7 +575,7 @@ class LocalRelay:
                               "mode": self.members.get(c.id, {}).get("mode", "both"),
                               "ytm": bool(self.members.get(c.id, {}).get("ytm"))} for c in g],
                  "pending": [{"id": i, "name": p["name"], "mode": p["mode"]} for i, p in self.pending.items()],
-                 "settings": self.settings,
+                 "settings": self.settings, "audio": self.audio_info(),
                  "votes": {"n": self.vote_count(g), "needed": needed_votes(len(g), self.settings["vote"])}}
         if to:
             to.send(frame)
@@ -403,7 +585,9 @@ class LocalRelay:
     def state_frame(self, g, host_online: bool, c: Conn) -> dict:
         s = self.settings
         return {"t": "state", "v": self.v, "now": int(time.time() * 1000), "host_online": host_online,
-                "settings": {"listen": s["listen"], "add": s["add"], "review": s["review"], "search": s["search"], "ask": s["ask"], "vote": s["vote"], "locked": s["locked"]},
+                "settings": dict({"listen": s["listen"], "add": s["add"], "review": s["review"], "search": s["search"], "ask": s["ask"], "vote": s["vote"], "locked": s["locked"]},
+                                 **({"radio": True, "station": s.get("station", ""), "auto": bool(s.get("auto"))} if s.get("radio") else {}),
+                                 **({"audio": True} if self.audio_on() else {})),
                 "members": [{"name": self.members.get(x.id, {}).get("name", ""), "mode": self.members.get(x.id, {}).get("mode", "both")} for x in g],
                 "play": self.play, "queue": self.queue,
                 "votes": {"n": self.vote_count(g), "needed": needed_votes(len(g), s["vote"]), "mine": c.id in self.votes},
@@ -542,7 +726,11 @@ class LocalRelay:
             r = sanitize_settings(m.get("settings"), self.settings)
             if r is None:
                 return c.send({"t": "error", "msg": "bad settings"})
+            if r.get("audio") and not self.audio.ffmpeg:
+                r["audio"] = False
+                c.send({"t": "error", "msg": "background audio needs ffmpeg on the host"})
             self.settings = r
+            self.audio_sync()
             self.push_all()
             return self.check_skip()
         if t == "results":
@@ -551,6 +739,31 @@ class LocalRelay:
             g = self.find_guest(gid)
             if g and g.st == "j":
                 g.send({"t": "results", "rid": rid, "items": sanitize_items(m.get("items")), "off": clean_str(m.get("off"), 80)})
+            return
+        if t == "audio_url":
+            vid = m.get("vid") if isinstance(m.get("vid"), str) and VID_RE.match(m["vid"]) else ""
+            if vid and self.audio.url_ok(m.get("url")):
+                self.audio_urls[vid] = (m["url"], time.time())
+                if len(self.audio_urls) > 20:
+                    self.audio_urls.pop(next(iter(self.audio_urls)))
+                self.audio_sync()
+            return
+        if t == "notify":
+            gid = m.get("to") if isinstance(m.get("to"), str) else ""
+            g = self.find_guest(gid)
+            if g and g.st == "j":
+                extra = {}
+                if m.get("status") in ("accepted", "declined") and isinstance(m.get("vid"), str) and VID_RE.match(m["vid"]):
+                    extra = {"status": m["status"], "vid": m["vid"]}
+                g.send(dict({"t": "notify", "msg": clean_str(m.get("msg"), 160)}, **extra))
+            return
+        if t == "remove_result":
+            gid = m.get("to") if isinstance(m.get("to"), str) else ""
+            g = self.find_guest(gid)
+            if g and g.st == "j":
+                st = m.get("status") if m.get("status") in ("removed", "asked", "declined", "stale", "refused") else "refused"
+                g.send({"t": "remove_result", "vid": clean_str(m.get("vid"), 11), "status": st, "title": clean_str(m.get("title"), 200),
+                        "msg": clean_str(m.get("msg"), 120)})
             return
         if t == "relay":
             # the host passes a note to one ytm guest (a host-transfer offer); only ytm clients take part, never browser guests
@@ -569,11 +782,16 @@ class LocalRelay:
             if not re.match(r"^https?://[A-Za-z0-9.:_/-]{4,200}$", url):
                 return c.send({"t": "error", "msg": "bad link"})
             tickets = m.get("tokens") if isinstance(m.get("tokens"), dict) else {}
+            self.moved = {"url": url, "tickets": {str(k)[:32]: str(v)[:32] for k, v in tickets.items()}}
             for gid in list(self.members):
                 g = self.find_guest(gid)
                 if g and g.st == "j":
                     g.send({"t": "moved", "url": url, "xt": str(tickets.get(gid) or "")[:32]})
-            threading.Timer(3.0, self.end_room).start()
+            # a fresh tunnel address can take a while to resolve for a browser: the old room stays up for a minute and tells anyone who
+            # (re)connects in that time where the jam went
+            t = threading.Timer(MOVED_GRACE_S, self.end_room)
+            t.daemon = True
+            t.start()
             return
         if t == "end":
             return self.end_room()
@@ -604,6 +822,7 @@ class LocalRelay:
             self.play = play
         if activity:
             self.touch()
+        self.audio_sync()
         if ident_changed or queue_changed or settings_changed:
             self.push_all()
             if settings_changed:
@@ -672,6 +891,26 @@ class LocalRelay:
                 return c.send({"t": "error", "msg": "host is offline"})
             self.touch()
             return c.send({"t": "ack", "what": "add"})
+        if t == "remove":
+            # a guest asks to remove the song at queue position idx (it must be video vid: a stale position never removes another).
+            # The host's player decides (own song: at once; someone else's: a request) and answers with remove_result.
+            vid = m.get("vid")
+            idx = m.get("idx")
+            if self.settings["locked"]:
+                return c.send({"t": "error", "msg": "the host locked the queue"})
+            if not self.settings["add"]:
+                return c.send({"t": "error", "msg": "only the host changes the queue here"})
+            if not isinstance(vid, str) or not VID_RE.match(vid) or isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                return c.send({"t": "error", "msg": "bad song"})
+            if not idx < len(self.queue) or self.queue[idx]["id"] != vid:
+                return c.send({"t": "remove_result", "vid": vid, "status": "stale", "msg": "the queue changed, look again and retry"})
+            if not self.win.hit("x:" + gid, 10, 60) or not self.win.hit("x:room", 40, 60):
+                return c.send({"t": "error", "msg": "slow down, too many remove requests"})
+            frame = {"t": "remove", "id": gid, "name": mem["name"], "idx": idx, "vid": vid, "title": self.queue[idx]["title"]}
+            if not self.send_host(frame):
+                return c.send({"t": "error", "msg": "host is offline"})
+            self.touch()
+            return c.send({"t": "ack", "what": "remove"})
         if t == "to_host":
             msg = m.get("msg")
             if (mem.get("ytm") and isinstance(msg, dict) and msg.get("t") in ("accept", "decline", "ready")
@@ -737,6 +976,15 @@ class LocalRelay:
         self.push_all()
 
     def guest_hello(self, c: Conn, m: dict) -> None:
+        if self.moved:
+            ticket = ""
+            tok = m.get("token")
+            if isinstance(tok, str) and len(tok) == 16:
+                for gid, mem in self.members.items():
+                    if hmac.compare_digest(mem["token"], tok):
+                        ticket = self.moved["tickets"].get(gid, "")
+            c.send({"t": "moved", "url": self.moved["url"], "xt": ticket})
+            return self.close_quiet(c, 1000, "moved")
         mode = m.get("mode") if m.get("mode") in MODES else "both"
         c.client = "ytm" if m.get("client") == "ytm" else ""
         xt = m.get("xt")
@@ -850,9 +1098,71 @@ class _Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/rooms/([^/]+)/ws$", path)
         if m and self.command == "GET":
             return self._ws(m.group(1), host)
+        m = re.match(r"^/api/rooms/([^/]+)/audio$", path)
+        if m and self.command == "GET":
+            return self._audio(m.group(1))
         return self._not_found()
 
     do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _any_method
+
+    def _audio(self, code: str) -> None:
+        """The background audio stream: MP3, live, only for a joined guest (their room token), at most audio_max listeners at once."""
+        rl = self.relay
+        ip = self.client_ip()
+        if not rl.win.hit(("audio", ip), 30, 600):
+            return self._err(429, "rate limited")
+        tok = ""
+        q = self.path.split("?", 1)[1] if "?" in self.path else ""
+        for part in q.split("&"):
+            if part.startswith("t="):
+                tok = part[2:][:32]
+        lst = None
+        with rl.lock:
+            joined = code == rl.code and not rl.ended.is_set() and any(hmac.compare_digest(mem["token"], tok) for mem in rl.members.values()) if len(tok) == 16 else False
+            if not joined or not rl.audio_on():
+                lst = "no"
+            elif rl.audio.count() >= int(rl.settings.get("audio_max") or 10):
+                lst = "full"
+            else:
+                lst = rl.audio.add_listener()
+        if lst == "no":
+            if not self._bad_request_guard():
+                return self._err(429, "rate limited")
+            return self._err(403, "forbidden")
+        if lst == "full":
+            return self._err(503, "the audio stream is full")
+        sock = self.connection
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+            rl.audio_changed()
+            while not rl.ended.is_set():
+                try:
+                    data = lst.get(timeout=1.0)
+                except queue.Empty:
+                    try:
+                        if select.select([sock], [], [], 0)[0] and not sock.recv(1, socket.MSG_PEEK):
+                            break                       # the guest went away while nothing was playing
+                    except (OSError, ValueError):
+                        break
+                    if not rl.audio_on():
+                        break
+                    continue
+                if data is None:
+                    break
+                self.wfile.write(data)
+                self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            rl.audio.drop_listener(lst)
+            rl.audio_changed()
+        self.close_connection = True
 
     def _not_found(self) -> None:
         if not self._bad_request_guard():
@@ -863,8 +1173,8 @@ class _Handler(BaseHTTPRequestHandler):
         if not self.relay.page:
             return self._err(500, "no guest page installed")
         csp = "; ".join(["default-src 'none'", "script-src 'self' 'unsafe-inline' https://www.youtube.com",
-                         "style-src 'self' 'unsafe-inline'", "img-src 'self' https://i.ytimg.com data:",
-                         "frame-src https://www.youtube.com https://www.youtube-nocookie.com", f"connect-src 'self' ws://{host} wss://{host}",
+                         "style-src 'self' 'unsafe-inline'", "media-src 'self'", "img-src 'self' https://i.ytimg.com data:",
+                         "frame-src https://www.youtube.com https://www.youtube-nocookie.com", f"connect-src 'self' ws://{host} wss://{host} https://*.trycloudflare.com",
                          "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"])
         self._reply(200, self.relay.page, "text/html; charset=utf-8",
                     {"Content-Security-Policy": csp, "Referrer-Policy": "strict-origin-when-cross-origin"})

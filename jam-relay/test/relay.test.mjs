@@ -347,6 +347,49 @@ describe("relay (default settings)", () => {
     a.g.close();
   });
 
+  test("remove: forwarded to the host with position and video id, stale answered by the room, host's answer and notify reach the guest", async () => {
+    const r = await A.create({ approval: false });
+    const h = await A.host(r);
+    const a = await A.joinNow(r, "Amy");
+    h.send({ t: "state", play: mkPlay(V1), queue: [{ id: V1, title: "One", artist: "a", by: "lappy" }, { id: V2, title: "Two", artist: "a", by: "Amy" }] });
+    const st2 = await a.g.wait((m) => m.t === "state" && !m.light && m.queue.length === 2);
+    assert.deepEqual(st2.queue.map((x) => x.by), ["lappy", "Amy"]);
+    a.g.send({ t: "remove", idx: 1, vid: V2 });
+    const rm = await h.type("remove");
+    assert.deepEqual([rm.name, rm.idx, rm.vid, rm.title], ["Amy", 1, V2, "Two"]);
+    assert.equal((await a.g.type("ack")).what, "remove");
+    h.send({ t: "remove_result", to: a.id, vid: V2, status: "removed", title: "Two" });
+    assert.equal((await a.g.type("remove_result")).status, "removed");
+    a.g.send({ t: "remove", idx: 0, vid: V2 });
+    assert.equal((await a.g.type("remove_result")).status, "stale");
+    h.send({ t: "notify", to: a.id, msg: "Two is not available, skipped" });
+    assert.equal((await a.g.type("notify")).msg, "Two is not available, skipped");
+    h.send({ t: "lock", on: true });
+    await sleep(200);
+    a.g.send({ t: "remove", idx: 1, vid: V2 });
+    assert.match((await a.g.type("error")).msg, /locked/);
+    h.close();
+    a.g.close();
+  });
+
+  test("radio mode: station and flags reach guests only while on; notify carries a request status", async () => {
+    const r = await A.create({ approval: false });
+    const h = await A.host(r);
+    const a = await A.joinNow(r, "Amy");
+    h.send({ t: "settings", settings: { radio: true, station: "Night <b>radio</b>", add: true, review: true, auto: true } });
+    const on = await a.g.wait((m) => m.t === "state" && !m.light && m.settings.radio === true);
+    assert.equal(on.settings.station, "Night <b>radio</b>");
+    assert.equal(on.settings.auto, true);
+    h.send({ t: "notify", to: a.id, msg: "Song was declined", vid: V2, status: "declined" });
+    const n = await a.g.type("notify");
+    assert.deepEqual([n.status, n.vid], ["declined", V2]);
+    h.send({ t: "settings", settings: { radio: false, station: "", auto: false } });
+    const off = await a.g.wait((m) => m.t === "state" && !m.light && !("radio" in m.settings));
+    assert.equal("station" in off.settings, false);
+    h.close();
+    a.g.close();
+  });
+
   test("add is refused when settings.add is false and for non members", async () => {
     const r = await A.create({ add: false, approval: false });
     const h = await A.host(r);

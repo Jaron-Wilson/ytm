@@ -34,7 +34,11 @@ export function sanitizeSettings(input, base) {
   const out = { ...base };
   if (input === undefined || input === null) return { ok: true, settings: out };
   if (typeof input !== "object" || Array.isArray(input)) return { ok: false };
-  for (const k of ["listen", "add", "approval", "review", "search", "ask", "locked"]) {
+  if ("station" in input) {
+    if (typeof input.station !== "string") return { ok: false };
+    out.station = cleanStr(input.station, 40);
+  }
+  for (const k of ["listen", "add", "approval", "review", "search", "ask", "locked", "radio", "auto"]) {
     if (k in input) {
       if (typeof input[k] !== "boolean") return { ok: false };
       out[k] = input[k];
@@ -353,7 +357,10 @@ export class Room {
       v: this.v,
       now: Date.now(),
       host_online: hostOnline,
-      settings: { listen: s.listen, add: s.add, review: !!s.review, search: s.search !== false, ask: s.ask !== false, vote: s.vote, locked: s.locked },
+      settings: {
+        listen: s.listen, add: s.add, review: !!s.review, search: s.search !== false, ask: s.ask !== false, vote: s.vote, locked: s.locked,
+        ...(s.radio ? { radio: true, station: s.station || "", auto: !!s.auto } : {}),
+      },
       members: g.map((x) => ({ name: c.members[x.att.id]?.name || "", mode: c.members[x.att.id]?.mode || "both" })),
       play: c.play,
       queue: c.queue,
@@ -529,6 +536,23 @@ export class Room {
         this.send(g.ws, { t: "results", rid, items: sanitizeItems(m.items), off: cleanStr(m.off, 80) });
         return;
       }
+      case "notify": {
+        const id = typeof m.to === "string" ? m.to : "";
+        const g = this.findGuest(id);
+        if (g && g.att.st === "j") {
+          const extra = ["accepted", "declined"].includes(m.status) && typeof m.vid === "string" && VID.test(m.vid) ? { status: m.status, vid: m.vid } : {};
+          this.send(g.ws, { t: "notify", msg: cleanStr(m.msg, 160), ...extra });
+        }
+        return;
+      }
+      case "remove_result": {
+        const id = typeof m.to === "string" ? m.to : "";
+        const g = this.findGuest(id);
+        if (!g || g.att.st !== "j") return;
+        const st = ["removed", "asked", "declined", "stale", "refused"].includes(m.status) ? m.status : "refused";
+        this.send(g.ws, { t: "remove_result", vid: cleanStr(m.vid, 11), status: st, title: cleanStr(m.title, 200), msg: cleanStr(m.msg, 120) });
+        return;
+      }
       case "end":
         return this.endRoom();
     }
@@ -662,6 +686,21 @@ export class Room {
         if (!this.sendHost(frame)) return this.send(ws, { t: "error", msg: "host is offline" });
         await this.touch();
         return this.send(ws, { t: "ack", what: "add" });
+      }
+      case "remove": {
+        // a guest asks to remove the song at queue position idx (it must be video vid: a stale position never removes another);
+        // the host's player decides (own song: at once; someone else's: a request) and answers with remove_result
+        if (meta.settings.locked) return this.send(ws, { t: "error", msg: "the host locked the queue" });
+        if (!meta.settings.add) return this.send(ws, { t: "error", msg: "only the host changes the queue here" });
+        if (typeof m.vid !== "string" || !VID.test(m.vid) || !Number.isInteger(m.idx) || m.idx < 0) return this.send(ws, { t: "error", msg: "bad song" });
+        const qi = c.queue[m.idx];
+        if (!qi || qi.id !== m.vid) return this.send(ws, { t: "remove_result", vid: m.vid, status: "stale", msg: "the queue changed, look again and retry" });
+        if (!this.win.hit("x:" + id, 10, 60000, now) || !this.win.hit("x:room", 40, 60000, now)) {
+          return this.send(ws, { t: "error", msg: "slow down, too many remove requests" });
+        }
+        if (!this.sendHost({ t: "remove", id, name: mem.name, idx: m.idx, vid: m.vid, title: qi.title })) return this.send(ws, { t: "error", msg: "host is offline" });
+        await this.touch();
+        return this.send(ws, { t: "ack", what: "remove" });
       }
       case "vote": {
         const i = c.votes.indexOf(id);

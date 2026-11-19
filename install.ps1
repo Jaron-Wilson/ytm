@@ -27,7 +27,10 @@ if (-not (Test-Path "$d\mpv\mpv.exe")) {
 }
 
 # 3. the program and the launcher
-foreach ($f in "ytm.py", "ytm_sync.py", "ytm_external.py", "ytm_jam.py", "ytm_relay.py", "ytm_qr.py", "ytm_tunnel.py", "ytm_jam_page.html") { Copy-Item "$src\$f" "$d\$f" -Force }
+foreach ($f in "ytm.py", "ytm_sync.py", "ytm_external.py", "ytm_jam.py", "ytm_relay.py", "ytm_qr.py", "ytm_lyrics.py", "ytm_tunnel.py", "ytm_jam_page.html") { Copy-Item "$src\$f" "$d\$f" -Force }
+
+# ffmpeg is only needed for the optional Background audio of public jams: say so, install nothing silently.
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -and -not (Test-Path "$d\ffmpeg.exe")) { Write-Host "note: ffmpeg is not installed; only the optional Background audio of public jams needs it (winget install Gyan.FFmpeg, or put ffmpeg.exe in $d)" }
 
 # 4. cloudflared for public jams: the official release, downloaded into %LOCALAPPDATA%\ytm (no winget, no admin, PATH untouched).
 #    Checked against the SHA-256 GitHub publishes and run with --version. A failure here never stops the install.

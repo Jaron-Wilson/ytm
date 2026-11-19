@@ -523,9 +523,20 @@ class TwoClients(unittest.TestCase):
         import ytm as ytm_mod
         self.ytm = ytm_mod
         self.saved = (ytm_mod.ipc, ytm_mod.jam_local, dict(ytm_mod.JAM), ytm_mod.jam_get_view)
+        # never read the real sync settings or run files (a live public jam there would change what the panel shows)
+        import shutil
+        import tempfile
+        self.iso = Path(tempfile.mkdtemp(prefix="ytm-twoclients-"))
+        self.addCleanup(shutil.rmtree, self.iso, True)
+        self.iso_saved = {k: getattr(ytm_mod, k) for k in ("SYNC_FILE", "RUN", "RELAY_STATUS", "RELAY_GUEST_STATUS", "RELAY_ASKS", "RELAY_WANT")}
+        ytm_mod.SYNC_FILE, ytm_mod.RUN = self.iso / "sync.json", self.iso
+        ytm_mod.RELAY_STATUS, ytm_mod.RELAY_GUEST_STATUS = self.iso / "rs.json", self.iso / "rg.json"
+        ytm_mod.RELAY_ASKS, ytm_mod.RELAY_WANT = self.iso / "ra.json", self.iso / "rw.json"
 
     def tearDown(self):
         ytm_mod = self.ytm
+        for k, v in self.iso_saved.items():
+            setattr(ytm_mod, k, v)
         ytm_mod.ipc, ytm_mod.jam_local, ytm_mod.jam_get_view = self.saved[0], self.saved[1], self.saved[3]
         ytm_mod.JAM.clear()
         ytm_mod.JAM.update(self.saved[2])

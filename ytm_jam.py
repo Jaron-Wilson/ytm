@@ -18,6 +18,8 @@ Hub API (ytm_sync.py does the HTTP; every body is JSON with "device" = the calle
     POST /v1/jam/publish  {vid, title, index, pos, state, duration}   host only, every ~2 s
     POST /v1/jam/queue    {queue, base}         host only: replace the queue; tracks members added past `base` are kept
     POST /v1/jam/add      {vid, title}          any member (not while locked)
+    POST /v1/jam/remove   {index, vid}          any member: own song goes at once, someone else's becomes a request for the host
+    POST /v1/jam/remove_decide {rid, on}        host only: accept or decline a remove request
     POST /v1/jam/skip                           host: skip now; member: a vote (skips when enough members voted)
     POST /v1/jam/leave                          members leave; the host leaving ends the jam
     POST /v1/jam/end                            host only
@@ -43,6 +45,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 STATES = ("playing", "paused", "stopped")
 ADD_MODES = ("everyone", "host", "approval")     # who may add songs
 INSERT_MODES = ("end", "next")                   # where an added song goes
+REMOVE_RATE = (10, 60.0)                         # remove requests per member: this many in this many seconds
 AI_MODES = ("host", "guest")                     # whose AI answers a guest's request
 
 
@@ -189,7 +192,9 @@ class Hub:
     def _new_jam(self, host: str, vote: int, now: float) -> dict:
         return {"host": host, "vote": vote, "locked": False, "created": now, "host_seen": now, "name": "",
                 "members": {}, "pending": {}, "state": {}, "index": 0, "queue": [], "asks": [],
-                "settings": {"add": "everyone", "insert": "end", "ai": "host", "search": True},
+                "rasks": [], "removals": [], "rtimes": {}, "rseq": 0,
+                "settings": {"add": "everyone", "insert": "end", "ai": "host", "search": True, "radio": False, "station": "", "auto": False},
+                "radio_prev": None,
                 "skip": {"seq": 0, "vid": "", "votes": set()}}
 
     def _end(self, code: str, note: str) -> None:
@@ -259,6 +264,8 @@ class Hub:
                        queue=[dict(q) for q in jam["queue"]], skip_seq=jam["skip"]["seq"], skip_vid=jam["skip"]["vid"],
                        created=jam["created"], settings=dict(jam["settings"], vote=jam["vote"], locked=jam["locked"]),
                        asks=[dict(a) for a in jam["asks"]])
+            if role == "host":
+                out.update(rasks=[dict(a) for a in jam["rasks"]], removals=[dict(a) for a in jam["removals"]])
             sk = jam["skip"]       # the open skip vote for the playing track (0 once it fired or the track changed)
             cur = jam["state"].get("vid") or ""
             out.update(skip_votes=len(sk["votes"]) if cur and sk["vid"] == cur else 0,
@@ -416,6 +423,21 @@ class Hub:
                 new["ai"] = body["ai"]
             if "search" in body:
                 new["search"] = bool(body["search"])
+            if "station" in body:
+                new["station"] = " ".join(str(body["station"] or "").split())[:40]
+            if "auto" in body:
+                new["auto"] = bool(body["auto"])
+            if "radio" in body:
+                on = bool(body["radio"])
+                if on and not new["radio"]:
+                    jam["radio_prev"] = {"add": jam["settings"]["add"], "insert": jam["settings"]["insert"], "auto": new["auto"]}
+                elif not on and new["radio"]:
+                    new.update(jam["radio_prev"] or {"auto": False})        # back to the settings that were in effect before the station
+                    jam["radio_prev"] = None
+                    new["station"] = ""
+                new["radio"] = on
+            if new["radio"]:        # a station: guests request, accepted songs go after the playing track
+                new["add"], new["insert"] = "approval", "next"
             changed = new != jam["settings"]
             jam["settings"] = new
             if "vote" in body:
@@ -456,6 +478,8 @@ class Hub:
             ask = jam["asks"].pop(idx)
             if on:
                 self._insert(jam, {"id": ask["id"], "title": ask["title"], "by": member})
+            self.notes[member] = "notice: " + (f"{ask['title'] or 'your song'} was accepted" + (", it plays next" if jam["settings"]["insert"] == "next" else "")
+                                              if on else f"{ask['title'] or 'your song'} was declined")
             self._bump()
             return self._view(device, now)
 
@@ -496,7 +520,7 @@ class Hub:
                 self._bump()
             return self._view(device, now)
 
-    def set_queue(self, device: str, queue, base: int) -> dict:
+    def set_queue(self, device: str, queue, base: int, done=None) -> dict:
         """The host's own queue replaces the jam's, but tracks members added after the host last saw the queue (past
         `base`) are kept at the end, so an add made during the host's change is not lost."""
         with self.cond:
@@ -509,8 +533,24 @@ class Hub:
                 base = 0
             extra = jam["queue"][base:]
             new = (mine + [dict(q) for q in extra])[:QUEUE_MAX]
-            if new != jam["queue"]:
-                jam["queue"] = new
+            changed = new != jam["queue"]
+            jam["queue"] = new
+            for r in (done if isinstance(done, list) else [])[:50]:      # removals the host's player has handled (or could not)
+                if not isinstance(r, dict):
+                    continue
+                hit = next((x for x in jam["removals"] if x["rid"] == r.get("rid")), None)
+                if hit:
+                    jam["removals"].remove(hit)
+                    changed = True
+                    if hit["by"] != device:
+                        self.notes[hit["by"]] = (f"remove: removed {hit['title']}" if r.get("ok") else
+                                                 f"remove: could not remove {hit['title']} (the queue changed, ask again)")
+            stale = [a for a in jam["rasks"] if not (0 <= a["index"] < len(new) and new[a["index"]]["id"] == a["vid"])]
+            for a in stale:
+                jam["rasks"].remove(a)
+                changed = True
+                self.notes[a["by"]] = f"remove: {a['title']} is not at that place any more (asked to remove it)"
+            if changed:
                 self._bump()
             jam["host_seen"] = now
             return self._view(device, now)
@@ -533,6 +573,11 @@ class Hub:
             if len(jam["queue"]) >= QUEUE_MAX:
                 raise JamError("the jam queue is full", 409)
             item = {"id": vid, "title": str(title or "")[:200], "by": device}
+            if (jam["settings"]["radio"] and jam["settings"]["auto"] and jam["host"] != device and mode == "approval"
+                    and not any(q.get("by") == device for q in jam["queue"][int(jam["index"]) + 1:])):
+                mode = "everyone"                  # radio with auto-accept: one queued request per guest at a time
+            elif jam["settings"]["radio"] and jam["settings"]["auto"] and jam["host"] != device:
+                raise JamError("you already have a request queued; wait until it has played", 409)
             if mode == "approval" and jam["host"] != device:
                 if len(jam["asks"]) >= 50:
                     raise JamError("too many songs wait for approval", 409)
@@ -542,6 +587,83 @@ class Hub:
                 out["waiting"] = True
                 return out
             self._insert(jam, item)
+            self._bump()
+            return self._view(device, now)
+
+    def remove(self, device: str, index, vid: str) -> dict:
+        """A member asks to remove the song at `index` (it must be `vid`: a stale index never removes another song). A song the
+        member added is removed at once (the host's player does it on its next step); the host's or someone else's becomes a
+        request in the host's list. Not while the queue is locked, and not when only the host adds songs. The host's queue stays
+        the truth: the hub only passes the removal on."""
+        with self.cond:
+            now = self.clock()
+            self._prune(now)
+            code = self.where.get(device)
+            jam = self.jams.get(code) if code else None
+            if not jam:
+                raise JamError("you are not in a jam", 403)
+            is_host = jam["host"] == device
+            if not is_host:
+                if jam["locked"]:
+                    raise JamError("the host has locked the queue", 423)
+                if jam["settings"]["add"] == "host":
+                    raise JamError("only the host changes the queue in this jam", 403)
+            try:
+                index = int(index)
+            except (TypeError, ValueError):
+                raise JamError("bad position", 400) from None
+            if not 0 <= index < len(jam["queue"]) or jam["queue"][index]["id"] != vid:
+                raise JamError("the queue changed, look again and retry", 409)
+            win = [t for t in jam["rtimes"].get(device, []) if t > now - REMOVE_RATE[1]]
+            if len(win) >= REMOVE_RATE[0]:
+                raise JamError("slow down, too many remove requests", 429)
+            jam["rtimes"][device] = win + [now]
+            item = jam["queue"][index]
+            if not is_host and jam["settings"]["radio"] and item.get("by") != device:
+                raise JamError("on the radio you can only take back your own requests", 403)
+            title = item["title"] or vid
+            jam["rseq"] += 1
+            rid = f"r{jam['rseq']}-{secrets.token_hex(3)}"
+            out_status = "removed"
+            if is_host or (item.get("by") == device and device != "radio"):
+                if any(x["vid"] == vid and x["index"] == index for x in jam["removals"]):
+                    raise JamError("that removal is already on its way", 409)
+                jam["removals"].append({"rid": rid, "index": index, "vid": vid, "title": title, "by": device})
+            else:
+                if len(jam["rasks"]) >= 50:
+                    raise JamError("too many remove requests wait for the host", 409)
+                if any(a["by"] == device and a["vid"] == vid for a in jam["rasks"]):
+                    raise JamError("you already asked to remove that song", 409)
+                jam["rasks"].append({"rid": rid, "index": index, "vid": vid, "title": title, "by": device, "owner": item.get("by") or ""})
+                out_status = "asked"
+            self._bump()
+            out = self._view(device, now)
+            out.update(remove=out_status, waiting=out_status == "asked")
+            return out
+
+    def notify(self, device: str, member: str, msg: str) -> dict:
+        """Host only: one short message for a member's next poll (e.g. that a song they added is not available)."""
+        with self.cond:
+            now = self.clock()
+            code, jam = self._host_jam(device)
+            if member in jam["members"]:
+                self.notes[member] = "notice: " + str(msg or "")[:160]
+                self._bump()
+            return self._view(device, now)
+
+    def remove_decide(self, device: str, rid: str, on: bool) -> dict:
+        """Host only: accept (the song leaves the host's queue) or decline a member's remove request."""
+        with self.cond:
+            now = self.clock()
+            code, jam = self._host_jam(device)
+            a = next((x for x in jam["rasks"] if x["rid"] == rid), None)
+            if a is None:
+                raise JamError("no such remove request", 404)
+            jam["rasks"].remove(a)
+            if on:
+                jam["removals"].append({k: a[k] for k in ("rid", "index", "vid", "title", "by")})
+            else:
+                self.notes[a["by"]] = f"remove: the host declined to remove {a['title']}"
             self._bump()
             return self._view(device, now)
 

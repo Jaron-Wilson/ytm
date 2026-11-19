@@ -17,7 +17,7 @@ import ytm_tunnel  # noqa: E402
 
 VID = "bbbbbbbbbbb"
 SECRET = "s3cret-" + "x" * 30
-NAMES = ("SYNC_FILE", "RUN", "LOG", "RELAY_STATUS", "RELAY_ASKS", "RELAY_CMD", "RELAY_WANT", "CONFIG_FILE", "enqueue_item", "relay_host_cfg", "cfg_insert_mode")
+NAMES = ("SYNC_FILE", "RUN", "LOG", "RELAY_STATUS", "RELAY_ASKS", "RELAY_CMD", "RELAY_WANT", "CONFIG_FILE", "enqueue_item", "relay_host_cfg", "cfg_insert_mode", "spawn", "vet_available")
 
 
 class SettingsApply(unittest.TestCase):
@@ -31,7 +31,9 @@ class SettingsApply(unittest.TestCase):
         ytm.RELAY_STATUS, ytm.RELAY_ASKS, ytm.RELAY_CMD = ytm.RUN / "s.json", ytm.RUN / "a.json", ytm.RUN / "c.json"
         ytm.RELAY_WANT = ytm.RUN / "w.json"
         self.enq = []
-        ytm.enqueue_item = lambda item, how: self.enq.append((item["id"], how))
+        ytm.enqueue_item = lambda item, how, by="": self.enq.append((item["id"], how))
+        ytm.spawn = lambda fn, *a: fn(*a)
+        ytm.vet_available = lambda vid: True
         ytm.cfg_insert_mode = lambda: str(ytm.setting_value("jam.insert")[0] or "end")     # the real reader (other tests stub it)
         ytm.relay_host_cfg = lambda: {"code": "X", "url": "http://127.0.0.1:1", "secret": SECRET}
         code = ytm_tunnel.new_code()

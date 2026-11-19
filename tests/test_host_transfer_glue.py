@@ -59,9 +59,13 @@ class Glue(unittest.TestCase):
         self.assertEqual(ytm.XFER["state"], "accepted")
         with mock.patch.object(ytm.threading, "Thread") as th:
             ytm.relay_xfer_from_guest(link, {"id": "a1", "msg": {"t": "ready", "url": "https://new-one.trycloudflare.com/r/abcdefghijkl"}})
-        self.assertEqual(link.sent[0]["t"], "move")
-        self.assertEqual(link.sent[0]["tokens"], tokens)
+        self.assertEqual(ytm.XFER["state"], "confirming")          # the move waits until the new link answers from outside
         self.assertTrue(th.called)
+        ytm.RELAY_OUT.clear()
+        with mock.patch.object(ytm, "relay_link_answers", return_value=True), mock.patch.object(ytm, "relay_xfer_finish"):
+            ytm.relay_xfer_move("https://new-one.trycloudflare.com", "abcdefghijkl", "x")
+        self.assertEqual(ytm.RELAY_OUT[0]["t"], "move")
+        self.assertEqual(ytm.RELAY_OUT[0]["tokens"], tokens)
         ytm.XFER.update(state="")
         ytm.relay_xfer_offer(link, "pc")
         ytm.relay_xfer_from_guest(link, {"id": "a1", "msg": {"t": "decline"}})

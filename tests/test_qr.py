@@ -59,7 +59,7 @@ class JoinLinkQrTests(unittest.TestCase):
     def test_join_link_qr_is_drawn_and_decodes_to_the_link(self):
         from unittest import mock
         import ytm
-        with mock.patch.object(ytm, "relay_base", return_value="https://relay.example/"):
+        with mock.patch.object(ytm, "relay_base", return_value="https://relay.example/"), mock.patch.object(ytm, "relay_host_cfg", return_value=None):
             text = ytm.relay_qr_text("ABCDEFGH")
             matrix = ytm_qr.encode("https://relay.example/r/ABCDEFGH")
         lines = text.split("\n")

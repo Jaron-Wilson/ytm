@@ -32,6 +32,7 @@ input[type=text]:focus{border-color:var(--ac)}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--mu)}
 .dot.on{background:var(--ac)}
 .dot.busy{background:#f5c26b}
+.bg{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:-8px 0 14px;font-size:14px}
 .controls{display:flex;align-items:center;gap:12px;margin:20px 0}
 .controls input[type=range]{flex:1;accent-color:var(--ac);min-width:0}
 .sbox{display:flex;gap:8px;margin-top:28px}
@@ -44,6 +45,8 @@ li.row .txt{flex:1;min-width:0}
 li.row .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 li.row .muted{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 li.row.wait{opacity:.6}
+li.row button.rm{width:44px;padding:0;font-size:18px;line-height:1;background:var(--s2);color:var(--bad)}
+li.row button.add.req{width:auto;padding:0 14px;font-size:14px}
 li.row button.add{width:44px;padding:0;font-size:22px;line-height:1;background:var(--s2);color:var(--ac)}
 .tag{font-size:12px;color:var(--mu);border:1px solid var(--s2);border-radius:999px;padding:2px 10px;white-space:nowrap}
 .chips{display:flex;flex-wrap:wrap;gap:8px}
@@ -92,6 +95,7 @@ body.term .head{display:none}
 <pre id="term" hidden></pre><input id="tin" type="text" autocomplete="off" autocapitalize="off" aria-hidden="true" tabindex="-1">
 <div id="simple">
   <div class="art"><img id="np-art" alt="" referrerpolicy="no-referrer" hidden><button id="tap" hidden>Tap to start</button></div>
+  <div class="tag" id="radio-badge" hidden></div>
   <div class="title" id="np-title"></div>
   <div class="artist" id="np-artist"></div>
   <div class="bar"><div class="fill" id="np-fill"></div></div>
@@ -104,6 +108,8 @@ body.term .head{display:none}
     <input type="range" id="vol" min="0" max="100" value="100" aria-label="Volume" hidden>
     <button id="b-vote">Skip</button>
   </div>
+
+  <label class="bg" id="bg-row" hidden><input type="checkbox" id="bg-sw"><span>Background audio</span><span class="muted">keeps playing when the screen is locked; uses the host's upload</span></label>
 
   <div class="sbox" id="search-card">
     <input type="text" id="q" maxlength="120" placeholder="Search songs" enterkeyhint="search" aria-label="Search or ask">
@@ -124,6 +130,7 @@ body.term .head{display:none}
 </section>
 </main>
 <div id="yt-wrap"><div id="yt"></div></div>
+<audio id="bga" preload="none"></audio>
 <div id="toast"></div>
 <script>
 function computeOffset(samples) {
@@ -208,8 +215,34 @@ function fmtTime(s) {
   function show(id) {
     ["v-join", "v-wait", "v-end", "v-main"].forEach(function (v) { $(v).hidden = v !== id; });
   }
-  function ended(msg) {
+  // The jam moved to a new host. A new tunnel address often does not resolve for 10 to 30 s, so the page does not jump blindly (that
+  // lands on a DNS error page that never retries): it shows a note, asks the new address until it answers, then goes there.
+  var moving = false, moveTimer = 0;
+  function startMove(url, xt) {
+    if (moving) return;
+    moving = true;
     wantOpen = false;
+    var target = url + (xt ? "#xt=" + encodeURIComponent(xt) : "");
+    var t0 = Date.now(), linkShown = false;
+    $("end-msg").textContent = "Moving to the new host...";
+    show("v-end");
+    function tryGo() {
+      if (!linkShown && Date.now() - t0 > 60000) {
+        linkShown = true;
+        var a = el("a", "", "Tap here to open the new link");
+        a.href = target;
+        a.style.display = "block";
+        a.style.marginTop = "12px";
+        $("end-msg").parentNode.appendChild(a);
+      }
+      fetch(url, { mode: "no-cors", cache: "no-store" }).then(function () { location.replace(target); }, function () { moveTimer = setTimeout(tryGo, 2000); });
+    }
+    tryGo();
+  }
+  function ended(msg) {
+    if (moving) return;
+    wantOpen = false;
+    try { bgSet(false, true); } catch (e) {}
     stopListening();
     $("end-msg").textContent = msg;
     show("v-end");
@@ -289,26 +322,29 @@ function fmtTime(s) {
       case "state": onState(m); break;
       case "moved":
         // the host handed the jam to someone else: go to the new link, already approved, and pick up at the same place
-        if (/^https?:\/\/[A-Za-z0-9.:_\/-]{4,200}$/.test(String(m.url || ""))) {
-          wantOpen = false;
-          toast("The jam moved to a new host. Following...");
-          location.replace(m.url + (m.xt ? "#xt=" + encodeURIComponent(String(m.xt).slice(0, 32)) : ""));
-        }
+        if (/^https?:\/\/[A-Za-z0-9.:_\/-]{4,200}$/.test(String(m.url || ""))) startMove(String(m.url), m.xt ? String(m.xt).slice(0, 32) : "");
         break;
       case "results": if (m.off) toast(String(m.off)); renderResults(m); break;
       case "ack":
         if (m.what === "add") {
           var b = addButtons.shift();
           if (b) {
-            b.textContent = "✓"; b.disabled = true;
+            b.textContent = isRadio() ? "Requested" : "✓"; b.disabled = true;
             if (S && S.settings && S.settings.review && b._song) { waiting.push(b._song); renderQueue(); }
           }
         }
         if (m.what === "ask") toast("Asking the host's AI...");
+        if (m.what === "remove") rmWait = 0;
         break;
+      case "notify":
+        if (m.status === "declined" && m.vid) { waiting = waiting.filter(function (w) { return w.id !== m.vid; }); renderQueue(); }
+        if (m.msg) toast(String(m.msg));
+        break;
+      case "remove_result": onRemoveResult(m); break;
       case "error":
+        if (rmWait) { rmWait = 0; toast(String(m.msg || "Could not remove that")); break; }
         var b2 = addButtons.shift();
-        if (b2) { b2.textContent = "+"; b2.disabled = false; }
+        if (b2) { b2.textContent = isRadio() ? "Request" : "+"; b2.disabled = false; }
         toast(String(m.msg || "Something went wrong"));
         break;
     }
@@ -362,6 +398,7 @@ function fmtTime(s) {
       if (!S) return;
       S.play = m.play; S.host_online = m.host_online;
       playId(S.play);
+      kick();
       noteCheck();
       renderNow();
       return;
@@ -369,6 +406,7 @@ function fmtTime(s) {
     if (S && typeof m.v === "number" && typeof S.v === "number" && m.v < S.v && m.v > S.v - 1e6) return;
     S = m;
     playId(S.play);
+    kick();
     noteCheck();
     if (!joined) { joined = true; show("v-main"); }
     renderAll();
@@ -383,7 +421,81 @@ function fmtTime(s) {
     return -1;
   }
 
+  // ---------- background audio: the host's MP3 stream in an <audio> element, for phones that stop video when locked ----------
+  var bgOn = false, bgTried = false, bgUserPaused = false, bgEl = $("bga");
+  function bgKey() { return "jam_bg_" + code; }
+  function bgUrl(bust) { return "/api/rooms/" + encodeURIComponent(code) + "/audio?t=" + encodeURIComponent(ss("jam_token_" + code) || "") + (bust ? "&r=" + Date.now() : ""); }
+  function bgUpdate() {                           // the switch is there only while the host has the stream turned on
+    var av = !!(S && S.settings && S.settings.audio);
+    $("bg-row").hidden = !av;
+    if (!av && bgOn) bgSet(false, true);
+    if (av && !bgOn && !bgTried && ss(bgKey()) === "1") { bgTried = true; bgSet(true, true); }      // this guest chose it before (this jam)
+    $("bg-sw").checked = bgOn;
+  }
+  function bgSet(on, quiet) {
+    if (on === bgOn) return;
+    if (on) {
+      if (!ss("jam_token_" + code)) { $("bg-sw").checked = false; return; }
+      bgOn = true; bgUserPaused = false; ss(bgKey(), "1");
+      try { if (player && playerReady) player.pauseVideo(); } catch (e) {}
+      bgEl.src = bgUrl(false);
+      var pr = bgEl.play();
+      if (pr && pr.catch) pr.catch(function () { if (bgOn) { toast("Tap the Background audio switch to start it"); bgOn = false; ss(bgKey(), ""); bgEl.removeAttribute("src"); $("bg-sw").checked = false; } });
+      setSync("background audio");
+    } else {
+      bgOn = false; ss(bgKey(), "");
+      try { bgEl.pause(); bgEl.removeAttribute("src"); bgEl.load(); } catch (e) {}
+      if (!quiet && listening && tapped) resumeLocal();      // the YouTube player is back, in sync with the host
+    }
+    $("bg-sw").checked = bgOn;
+    msKey = "";
+    updateMediaSession();
+  }
+  function bgRestart() {
+    if (!bgOn || bgUserPaused) return;
+    bgEl.src = bgUrl(true);
+    var pr = bgEl.play(); if (pr && pr.catch) pr.catch(function () {});
+  }
+  $("bg-sw").onchange = function () { bgSet($("bg-sw").checked); };
+  bgEl.onerror = function () { if (bgOn) { toast("Background audio is not available right now (full, or the host turned it off)"); bgSet(false); } };
+  bgEl.onended = function () { setTimeout(bgRestart, 1500); };            // the stream ends between songs when the host pauses: ask again
+  bgEl.onplaying = function () { if ("mediaSession" in navigator) { try { navigator.mediaSession.playbackState = "playing"; } catch (e) {} } };
+  bgEl.onpause = function () { if ("mediaSession" in navigator && bgOn) { try { navigator.mediaSession.playbackState = "paused"; } catch (e) {} } };
+
+  var rmAsked = {}, rmWait = 0;
+  function isRadio() { return !!(S && S.settings && S.settings.radio); }
+  function whoAdded(it) { return it.by === "radio" ? "radio (autoplay)" : it.by ? (isRadio() ? "requested by " : "added by ") + it.by : "from the host"; }
+  // Radio mode: the host runs a station, guests listen, vote to skip and request songs (the host accepts them).
+  function updateRadio() {
+    var b = $("radio-badge");
+    var on = isRadio();
+    b.hidden = !on;
+    if (on) b.textContent = "Radio: " + (S.settings.station || "the host's station");
+    $("q").placeholder = on ? "Search songs to request" : "Search songs";
+  }
+  function canRemove() { return !!(S && S.settings && S.settings.add && !S.settings.locked); }
+  // Ask to remove the song at queue position i (the video id travels with it, so a stale position removes nothing).
+  // The host's player decides: a song you added goes at once, anyone else's is a request the host answers.
+  function removeSong(i, it) {
+    if (!canRemove()) { toast("The queue is locked or only the host changes it"); return false; }
+    rmWait = 1;
+    send({ t: "remove", idx: i, vid: it.id });
+    return true;
+  }
+  function onRemoveResult(m) {
+    rmWait = 0;
+    var t = m.title || "the song";
+    if (m.status === "asked") { rmAsked[m.vid] = true; toast("Asked the host to remove: " + t); }
+    else {
+      delete rmAsked[m.vid];
+      if (m.status === "removed") toast("Removed: " + t);
+      else if (m.status === "declined") toast("The host kept: " + t);
+      else toast(String(m.msg || "Could not remove that"));
+    }
+    renderQueue(); renderTerm();
+  }
   function renderQueue() {
+    updateRadio();
     var q = $("queue");
     q.textContent = "";
     var cur = curIndex();
@@ -399,8 +511,16 @@ function fmtTime(s) {
       li.appendChild(thumb(it.id));
       var txt = el("div", "txt");
       txt.appendChild(el("div", "t", it.title || it.id));
-      txt.appendChild(el("div", "muted", (it.artist ? it.artist + " · " : "") + (it.by ? "added by " + it.by : "from the host")));
+      txt.appendChild(el("div", "muted", (it.artist ? it.artist + " · " : "") + whoAdded(it)));
       li.appendChild(txt);
+      if (rmAsked[it.id]) li.appendChild(el("span", "tag", "removal asked"));
+      else if (canRemove()) {
+        var rb = el("button", "rm", "\u2715");
+        rb.setAttribute("aria-label", "Remove from the queue (the host decides if it is not your song)");
+        rb.title = "Remove (the host decides if it is not your song)";
+        rb.onclick = function () { removeSong(i, it); };
+        li.appendChild(rb);
+      }
       q.appendChild(li);
     });
     waiting.forEach(function (w) {
@@ -411,7 +531,7 @@ function fmtTime(s) {
       txt.appendChild(el("div", "t", w.title || w.id));
       txt.appendChild(el("div", "muted", w.artist || ""));
       li.appendChild(txt);
-      li.appendChild(el("span", "tag", "waiting for host"));
+      li.appendChild(el("span", "tag", isRadio() ? "request waiting" : "waiting for host"));
       q.appendChild(li);
     });
     $("queue-empty").hidden = n > 0;
@@ -500,8 +620,8 @@ function fmtTime(s) {
       txt.appendChild(el("div", "t", String(it.title || it.id)));
       txt.appendChild(el("div", "muted", String(it.artist || "") + (it.duration ? (it.artist ? " · " : "") + fmtTime(it.duration) : "")));
       li.appendChild(txt);
-      var b = el("button", "add", "+");
-      b.setAttribute("aria-label", "Add " + String(it.title || it.id));
+      var b = el("button", isRadio() ? "add req" : "add", isRadio() ? "Request" : "+");
+      b.setAttribute("aria-label", (isRadio() ? "Request " : "Add ") + String(it.title || it.id));
       if (!canAdd) { b.disabled = true; b.title = "The host is not taking requests right now"; }
       b.onclick = function () {
         b.disabled = true; b.textContent = "…";
@@ -561,11 +681,12 @@ function fmtTime(s) {
 
   // ---------- listen along ----------
   var player = null, playerReady = false, listening = false, curVid = "", loadedAt = 0, seekedAt = 0, apiLoading = false;
+  var userPaused = false, resumeTimer = 0, msKey = "";      // userPaused: paused here with the media key or the lock screen (the jam goes on)
   var driftTimer = 0, curRate = 1, tapped = false, autoTried = false, wantAudio = true, userMuted = false, userVol = 100;
 
   function setPlayLabel() {
     var b = $("b-listen");
-    b.textContent = !listening ? "Play" : userMuted ? "Unmute" : "Mute";
+    b.textContent = !listening ? "Play" : userPaused ? "Resume" : userMuted ? "Unmute" : "Mute";
   }
 
   function stopListening() {
@@ -600,6 +721,7 @@ function fmtTime(s) {
   $("b-listen").onclick = function () {
     if (!listening) { userMuted = false; startListening(); return; }
     if (!tapped) { $("tap").click(); return; }
+    if (userPaused) { resumeLocal(); return; }
     userMuted = !userMuted;
     try { if (userMuted) player.mute(); else if (join.phase === "run") { player.unMute(); player.setVolume(userVol); } } catch (e) {}
     setPlayLabel();
@@ -611,6 +733,8 @@ function fmtTime(s) {
   // iOS (and in-app browsers) start audio only from a direct tap: playVideo() runs inside this click, then the sound comes in.
   $("tap").onclick = function () {
     $("tap").hidden = true;
+    $("tap").textContent = "Tap to start";
+    userPaused = false; setPlayLabel();
     tapped = true;
     join = { phase: "idle", since: 0, lead: 0.3, locked: false };
     try {
@@ -635,12 +759,75 @@ function fmtTime(s) {
       events: {
         onReady: function () { playerReady = true; curVid = vid || ""; loadedAt = Date.now(); },
         onAutoplayBlocked: function () { if (listening) $("tap").hidden = false; },
+        onStateChange: onPlayerState,
         onError: onPlayerError
       }
     });
     clearInterval(driftTimer);
     driftTimer = setInterval(driftTick, 250);
   }
+
+  // Song changes and resyncs do not wait for the timer (a hidden tab slows timers down): a new state frame and the end of a song
+  // run driftTick at once, and coming back to the page resyncs and reconnects.
+  function kick() {
+    try { driftTick(); } catch (e) {}
+    updateMediaSession();
+    bgUpdate();
+  }
+  function onPlayerState(e) {
+    var d = e && e.data;
+    if ("mediaSession" in navigator && (d === 1 || d === 2)) { try { navigator.mediaSession.playbackState = d === 1 ? "playing" : "paused"; } catch (x) {} }
+    if (d === 0) kick();           // ended: go on to the host's next song if its state already says so
+  }
+  function resyncNow() {
+    if (wantOpen && (!ws || ws.readyState > 1)) { clearTimeout(reconTimer); backoff = 1000; connect(); }
+    if (bgOn && bgEl.paused && !bgUserPaused) bgRestart();
+    if (!listening || !tapped || userPaused || !player || !playerReady) return;
+    kick();
+    clearTimeout(resumeTimer);
+    resumeTimer = setTimeout(function () {         // the browser paused us while hidden (phones do) and will not restart without a tap
+      if (!listening || !tapped || userPaused || !S || !S.play || S.play.state !== "playing" || blockedVid || !player) return;
+      var ps; try { ps = player.getPlayerState(); } catch (e) { return; }
+      if (ps !== 1 && ps !== 3) { $("tap").textContent = "Tap to resume"; $("tap").hidden = false; setSync("tap to resume"); }
+    }, 1500);
+  }
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) resyncNow(); });
+  window.addEventListener("pageshow", resyncNow);
+  window.addEventListener("focus", resyncNow);
+  window.addEventListener("online", resyncNow);
+
+  function resumeLocal() { userPaused = false; $("tap").click(); }
+  function updateMediaSession() {
+    if (!("mediaSession" in navigator) || !S || !S.play) return;
+    var p = S.play, v = p.vid || "", k = v + "|" + (p.title || "") + "|" + (p.artist || "");
+    if (k === msKey) return;
+    msKey = k;
+    try {
+      navigator.mediaSession.metadata = v ? new MediaMetadata({
+        title: p.title || "ytm jam", artist: p.artist || "", album: "ytm jam",
+        artwork: VID.test(v) ? [{ src: "https://i.ytimg.com/vi/" + v + "/hqdefault.jpg", sizes: "480x360", type: "image/jpeg" }] : []
+      }) : null;
+    } catch (e) {}
+  }
+  (function setupMediaSession() {
+    if (!("mediaSession" in navigator)) return;
+    function h(name, fn) { try { navigator.mediaSession.setActionHandler(name, fn); } catch (e) {} }
+    h("play", function () {
+      if (bgOn) { bgUserPaused = false; if (bgEl.paused) bgRestart(); return; }
+      if (!listening) { userMuted = false; startListening(); }
+      else if (userPaused || !tapped) resumeLocal();
+      else resyncNow();
+    });
+    h("pause", function () {          // pauses this page only: the jam goes on for everyone else
+      if (bgOn) { bgUserPaused = true; try { bgEl.pause(); } catch (e) {} return; }
+      if (!listening || !tapped) return;
+      userPaused = true;
+      try { player.pauseVideo(); } catch (e) {}
+      try { navigator.mediaSession.playbackState = "paused"; } catch (e) {}
+      setPlayLabel(); setSync("paused here");
+    });
+    h("nexttrack", function () { $("b-vote").click(); });
+  })();
 
   var blockedVid = "";     // a track the browser cannot play (embedding turned off by the owner): skipped until the host moves on
   function onPlayerError(e) {
@@ -694,10 +881,12 @@ function fmtTime(s) {
     var target = targetPos(p, relayNow());
     var ps;
     try { ps = player.getPlayerState(); } catch (e) { return; }
+    if (bgOn) { try { if (ps === 1 || ps === 3) player.pauseVideo(); } catch (e) {} $("tap").hidden = true; setSync("background audio"); return; }
     if (!tapped) {                               // nothing plays before a tap; say so
       if (VID.test(p.vid || "") && p.state !== "stopped") { $("tap").hidden = false; setSync("tap to start"); }
       return;
     }
+    if (userPaused) { try { if (ps === 1 || ps === 3) player.pauseVideo(); } catch (e) {} join.phase = "idle"; setSync("paused here"); return; }
     if (!VID.test(p.vid || "") || p.state === "stopped") {
       if (ps === 1 || ps === 3) player.pauseVideo();
       join.phase = "idle"; curVid = "";
@@ -835,24 +1024,24 @@ function fmtTime(s) {
         out.push([T(tfit((i === term.sel ? "> " : "  ") + (i + 1) + " " + (it.title || it.id) + (it.artist ? " - " + it.artist : ""), cols - 1), i === term.sel ? "sel" : "")]);
       });
     } else {
-      out.push([T("Up next: " + Math.max(0, q.length - cur - 1) + " track(s)", "b")]);
+      out.push([T("Up next: " + Math.max(0, q.length - cur - 1) + " track(s)" + (isRadio() ? "   RADIO: " + (S.settings.station || "station") : ""), "b")]);
       q.slice(cur + 1, cur + 1 + rows).forEach(function (it, i) {
-        out.push([T(tfit("  " + (cur + 2 + i) + " " + (it.title || it.id) + (it.artist ? " - " + it.artist : "") + "   " + (it.by ? "added by " + it.by : ""), cols - 1))]);
+        out.push([T(tfit("  " + (cur + 2 + i) + " " + (it.title || it.id) + (it.artist ? " - " + it.artist : "") + "   " + whoAdded(it), cols - 1))]);
       });
-      waiting.forEach(function (w) { out.push([T(tfit("    " + (w.title || w.id) + "   waiting for host", cols - 1), "d")]); });
+      waiting.forEach(function (w) { out.push([T(tfit("    " + (w.title || w.id) + (isRadio() ? "   request waiting" : "   waiting for host"), cols - 1), "d")]); });
     }
     if (term.help) {
-      var h = ["Keys", "  space   play / mute", "  n       vote to skip", "  /       search          a   ask the host's AI", "  j k     move in results; Enter adds", "  v       Simple look", "  ?       close this", "Only jam state is shown here, never a real terminal."];
+      var h = ["Keys", "  space   play / mute", "  n       vote to skip", "  /       search          a   ask the host's AI", "  x       remove a song: type its number (the host decides if it is not yours)", "  b       background audio on / off (when the host allows it)", "  j k     move in results; Enter adds", "  v       Simple look", "  ?       close this", "Only jam state is shown here, never a real terminal."];
       out.push([T("")]);
       out.push([T("+" + "-".repeat(56) + "+", "d")]);
       h.forEach(function (x) { out.push([T("| ", "d"), T(x.padEnd(55).slice(0, 55)), T("|", "d")]); });
       out.push([T("+" + "-".repeat(56) + "+", "d")]);
     }
     out.push([T("")]);
-    if (term.input !== null) out.push([T((term.kind === "ask" ? "ask> " : "search> "), "c"), T(term.input + "_")]);
+    if (term.input !== null) out.push([T((term.kind === "ask" ? "ask> " : term.kind === "remove" ? "remove #> " : "search> "), "c"), T(term.input + "_")]);
     else if (termNote) out.push([T(termNote, "y")]);
     else out.push([T("")]);
-    var keys = [["space", "play/mute"], ["n", "skip vote"], ["/", "search"], ["a", "ask"], ["?", "help"], ["v", "simple"]];
+    var keys = [["space", "play/mute"], ["n", "skip vote"], ["/", "search"], ["a", "ask"], ["x", "remove"], ["b", "bg audio"], ["?", "help"], ["v", "simple"]];
     var foot = [];
     keys.forEach(function (k) { var sp = T(cols < 60 ? k[0] + " " + k[1].split("/")[0].slice(0, 4) + " " : k[0] + " " + k[1] + "  ", "d k"); sp.push(k[0]); foot.push(sp); });
     out.push(foot);
@@ -887,6 +1076,11 @@ function fmtTime(s) {
     else if (k === "n") $("b-vote").click();
     else if (k === "/" || k === "a") {
       term.input = ""; term.kind = k === "a" ? "ask" : "search"; $("tin").value = ""; $("tin").focus();
+    } else if (k === "b") {
+      if (S && S.settings && S.settings.audio) { bgSet(!bgOn); termNote = bgOn ? "background audio on (the YouTube player is paused)" : "background audio off"; }
+      else termNote = "the host has not turned background audio on";
+    } else if (k === "x") {
+      term.input = ""; term.kind = "remove"; $("tin").value = ""; $("tin").focus();
     } else if (k === "?") term.help = !term.help;
     else if (k === "v") { look = "simple"; ls("ytm_jam_look", look); applyLook(); return; }
     else if (k === "Escape") { term.help = false; term.showResults = false; }
@@ -902,7 +1096,11 @@ function fmtTime(s) {
   function termInputKey(e) {
     if (e.key === "Enter") {
       var text = term.input.trim(); term.input = null; $("tin").blur();
-      if (text) { mode = term.kind; $("q").value = text; go(); termNote = mode === "ask" ? "asking the host's AI..." : "searching..."; }
+      if (text && term.kind === "remove") {
+        var rn = parseInt(text, 10), rq = (S && S.queue) || [];
+        if (rn >= 1 && rn <= rq.length) { if (removeSong(rn - 1, rq[rn - 1])) termNote = "asking to remove entry " + rn + "..."; }
+        else termNote = "no queue entry " + text;
+      } else if (text) { mode = term.kind; $("q").value = text; go(); termNote = mode === "ask" ? "asking the host's AI..." : "searching..."; }
       e.preventDefault();
     } else if (e.key === "Escape") { term.input = null; $("tin").blur(); e.preventDefault(); }
     renderTerm();
@@ -914,7 +1112,7 @@ function fmtTime(s) {
     if (look !== "terminal" || $("v-main").hidden || term.input !== null || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.target && e.target.tagName === "INPUT") return;
     var k = e.key;
-    if ([" ", "n", "/", "a", "?", "v", "Escape", "j", "k", "ArrowDown", "ArrowUp", "Enter"].indexOf(k) >= 0) { e.preventDefault(); termKey(k); }
+    if ([" ", "n", "/", "a", "x", "b", "?", "v", "Escape", "j", "k", "ArrowDown", "ArrowUp", "Enter"].indexOf(k) >= 0) { e.preventDefault(); termKey(k); }
   });
   applyLook();
 

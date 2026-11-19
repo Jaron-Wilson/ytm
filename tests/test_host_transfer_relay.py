@@ -77,6 +77,10 @@ class Transfer(unittest.TestCase):
         new.start()
         self.news.append(new)
         url = f"http://127.0.0.1:{new.port}/r/{new.code}"
+        from unittest import mock
+        grace = mock.patch.object(ytm_tunnel, "MOVED_GRACE_S", 2.0)       # the old room stays up a minute after a move; shortened here
+        grace.start()
+        self.addCleanup(grace.stop)
         self.host.send({"t": "move", "url": url, "tokens": tickets})
         mv_pc, mv_web = frames(self.ytm_guest, "moved"), frames(self.web, "moved")
         self.assertEqual((mv_pc["url"], mv_pc["xt"]), (url, "T" * 16))
@@ -91,7 +95,7 @@ class Transfer(unittest.TestCase):
             again.hello(name, xt=tok)                      # used: now it has to ask like anybody
             self.assertEqual(again.wait_joined(1.5)["t"], "timeout")
             again.close()
-        # the old room ends a few seconds after the move
+        # the old room ends after its grace period
         end = time.time() + 6
         while time.time() < end and not self.old.ended.is_set():
             time.sleep(0.2)

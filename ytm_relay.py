@@ -62,8 +62,11 @@ class WS:
         if u.scheme not in ("ws", "wss"):
             raise RelayError("the relay address must start with http:// or https://")
         port = u.port or (443 if u.scheme == "wss" else 80)
-        raw = socket.create_connection((u.hostname, port), timeout=timeout)
-        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=u.hostname) if u.scheme == "wss" else raw
+        try:
+            raw = socket.create_connection((u.hostname, port), timeout=timeout)
+            self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=u.hostname) if u.scheme == "wss" else raw
+        except OSError as exc:        # refused (the room is gone), no DNS yet, TLS trouble: one kind of error for the callers
+            raise RelayError(f"cannot reach the relay ({exc.__class__.__name__})") from None
         self.sock.settimeout(timeout)
         key = base64.b64encode(os.urandom(16)).decode()
         path = (u.path or "/") + (("?" + u.query) if u.query else "")
@@ -269,6 +272,9 @@ class GuestLink:
 
     def add(self, vid: str, title: str = "", artist: str = "") -> None:
         self.ws.send_json({"t": "add", "vid": vid, "title": title, "artist": artist})
+
+    def remove(self, idx: int, vid: str) -> None:
+        self.ws.send_json({"t": "remove", "idx": int(idx), "vid": vid})
 
     def search(self, q: str, rid: str) -> None:
         self.ws.send_json({"t": "search", "q": q, "rid": rid})

@@ -41,7 +41,9 @@ class BridgeEndToEnd(unittest.TestCase):
         ytm.jam_local = lambda props: {"queue": cls.played["queue"], "index": cls.played["index"], "state": cls.played["state"],
                                        "pos": cls.played["pos"], "dur": cls.played["dur"], "title": cls.played["title"], "vid": cls.played["vid"]}
         ytm.search = lambda q, n=5: [{"id": VID2, "title": "Found: " + q, "artist": "Act", "duration": "2:30"}]
-        ytm.enqueue_item = lambda item, how: cls.enqueued.append((item["id"], how))
+        ytm.enqueue_item = lambda item, how, by="": cls.enqueued.append((item["id"], how))
+        ytm.spawn = lambda fn, *a: fn(*a)
+        ytm.vet_available = lambda vid: True
         ytm.relay_base = lambda: cls.base
         ytm.cfg_insert_mode = lambda: "end"
         room = ytm.relay_start()

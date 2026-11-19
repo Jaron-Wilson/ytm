@@ -109,6 +109,7 @@ function pageResponse(url) {
     "default-src 'none'",
     "script-src 'self' 'unsafe-inline' https://www.youtube.com",
     "style-src 'self' 'unsafe-inline'",
+    "media-src 'self'",
     "img-src 'self' https://i.ytimg.com data:",
     "frame-src https://www.youtube.com https://www.youtube-nocookie.com",
     `connect-src 'self' ws://${host} wss://${host}`,

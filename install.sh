@@ -5,12 +5,13 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 DEST="${YTM_HOME:-$HOME/.local/share/ytm}"
 BIN="$HOME/.local/bin"
 command -v python3 >/dev/null || { echo "python3 is required"; exit 1; }
+command -v ffmpeg >/dev/null || [ -x "$HOME/.local/share/ytm/ffmpeg" ] || echo "note: ffmpeg is not installed; only the optional Background audio of public jams needs it (apt install ffmpeg, dnf install ffmpeg, pacman -S ffmpeg)"
 command -v mpv >/dev/null || echo "note: mpv is not installed; install it with your package manager (apt install mpv, dnf install mpv, pacman -S mpv)"
 mkdir -p "$DEST" "$BIN"
 [ -x "$DEST/venv/bin/python" ] || python3 -m venv "$DEST/venv"
 "$DEST/venv/bin/pip" install -q --upgrade pip
 "$DEST/venv/bin/pip" install -q -r "$SRC/requirements.txt"
-for f in ytm.py ytm_sync.py ytm_external.py ytm_jam.py ytm_relay.py ytm_qr.py ytm_tunnel.py ytm_jam_page.html; do
+for f in ytm.py ytm_sync.py ytm_external.py ytm_jam.py ytm_relay.py ytm_qr.py ytm_lyrics.py ytm_tunnel.py ytm_jam_page.html; do
   [ -f "$DEST/$f" ] && cp "$DEST/$f" "$DEST/$f.bak-install"
   cp "$SRC/$f" "$DEST/$f"
 done

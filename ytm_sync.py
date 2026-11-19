@@ -705,7 +705,7 @@ class H(BaseHTTPRequestHandler):
             return self.js({"error": "bad device"}, 400)
         member = str(b.get("member") or "")
         try:
-            if op in ("accept", "decline", "kick", "approve") and not NAME_RE.match(member):
+            if op in ("accept", "decline", "kick", "approve", "notify") and not NAME_RE.match(member):
                 return self.js({"error": "bad member"}, 400)
             if op == "start":
                 out = HUB.start(dev, int(b.get("vote", 50)))
@@ -728,9 +728,15 @@ class H(BaseHTTPRequestHandler):
             elif op == "publish":
                 out = HUB.publish(dev, b)
             elif op == "queue":
-                out = HUB.set_queue(dev, b.get("queue") or [], b.get("base", 0))
+                out = HUB.set_queue(dev, b.get("queue") or [], b.get("base", 0), b.get("done"))
             elif op == "add":
                 out = HUB.add(dev, str(b.get("vid") or ""), str(b.get("title") or ""))
+            elif op == "remove":
+                out = HUB.remove(dev, b.get("index"), str(b.get("vid") or ""))
+            elif op == "notify":
+                out = HUB.notify(dev, member, str(b.get("msg") or ""))
+            elif op == "remove_decide":
+                out = HUB.remove_decide(dev, str(b.get("rid") or "")[:16], bool(b.get("on", True)))
             elif op == "skip":
                 out = HUB.skip(dev)
             elif op == "unskip":
