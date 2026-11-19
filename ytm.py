@@ -897,6 +897,12 @@ def write_meta(items: list[dict], mode: str, plist: str, shuffle: bool, autoplay
         if vid and (it.get("src") or src):
             srcs[vid] = it.get("src") or src
     m["info"], m["src"] = dict(list(info.items())[-3000:]), dict(list(srcs.items())[-3000:])
+    durs = m.get("durs") if isinstance(m.get("durs"), dict) else {}
+    for it in items:
+        vid = it.get("id") or vid_of(it.get("url", ""))
+        if vid and it.get("duration"):
+            durs[vid] = it["duration"]
+    m["durs"] = dict(list(durs.items())[-3000:])
     if mode == "replace":
         m["list"], m["shuffle"] = plist, shuffle
         m["seen"], m["radio"], m["mix"] = [], [], []          # a new session: radio may repeat nothing played from here on
@@ -1121,7 +1127,7 @@ async def daemon_main() -> None:
     logger = HistoryLogger()
     side = [asyncio.create_task(sync_publisher(props)), asyncio.create_task(sync_commands()),
             asyncio.create_task(yield_watcher(props)), asyncio.create_task(autoplay_loop(props)),
-            asyncio.create_task(title_loop()),
+            asyncio.create_task(title_loop()), asyncio.create_task(levels_loop(props)),
             asyncio.create_task(history_loop(props, logger))]
     await proc.wait()
     pt.cancel()
@@ -1825,6 +1831,8 @@ def run_remote(c: dict) -> None:
         queue, plist, _hit = resolve_track(c.get("vid") or "", c.get("list") or "", c.get("title") or "", c.get("artist") or "",
                                            float(c.get("duration") or 0))
         start_session(queue, 0, float(c.get("position") or 0), plist, False)
+    elif c.get("action") == "ctl":
+        run_ctl(c)
     elif c.get("action") == "play" and c.get("queue"):
         if not has_audio_output():
             dlog("refused play: no audio output")
@@ -1832,6 +1840,87 @@ def run_remote(c: dict) -> None:
         handoff_set("play from " + str(c.get("from") or "?"), False)
         start_session(c["queue"], int(c.get("index") or 0), float(c.get("position") or 0), c.get("list") or "", bool(c.get("shuffle")),
                       c.get("autoplay", True) is not False)
+
+
+WATCH = {"until": 0.0}
+
+
+def run_ctl(c: dict) -> None:
+    """A remote-control command from `ytm view <device>` on another machine."""
+    op, by = c.get("op"), ("ytm view" if c.get("local") else f"remote view on {c.get('by') or '?'}")
+    n, to, val = int(c.get("n") or 0), int(c.get("to") or 0), float(c.get("value") or 0)
+    if op in ("pause", "toggle"):
+        if op == "pause" or not ipc(["get_property", "pause"]):
+            mark_pause("remote: " + by)
+        ipc(["set_property", "pause", True] if op == "pause" else ["cycle", "pause"])
+    elif op == "resume":
+        ipc(["set_property", "pause", False])
+    elif op == "next":
+        go_next()
+    elif op == "prev":
+        go_previous()
+    elif op == "seek":
+        ipc(["seek", val])
+    elif op == "vol":
+        ipc(["add", "volume", val])
+    elif op == "jump":
+        ipc(["playlist-play-index", n])
+        ipc(["set_property", "pause", False])
+    elif op == "remove":
+        ipc(["playlist-remove", n])
+    elif op == "move":
+        ipc(["playlist-move", n, to])
+    elif op == "clear":
+        ipc(["playlist-clear"])
+    elif op == "watch":
+        WATCH["until"] = time.time() + 15
+    elif op in ("add", "playnext", "playnow"):
+        enqueue_item({"id": c["vid"], "url": watch_url(c["vid"]), "title": c.get("title") or "", "artist": c.get("artist") or ""}, op)
+
+
+def enqueue_item(item: dict, how: str) -> None:
+    """Put one track in this player's queue: at the end (add), right after the current one (playnext), or play it now."""
+    idle = bool(ipc(["get_property", "idle-active"]))
+    count = int(ipc(["get_property", "playlist-count"]) or 0)
+    if idle or not count:
+        load([item], "replace", src="search")
+        ipc(["set_property", "pause", False])
+        return
+    cur = ipc(["get_property", "playlist-pos"])
+    cur = cur if isinstance(cur, int) and cur >= 0 else 0
+    load([item], "append", src="search")
+    if how in ("playnext", "playnow"):
+        ipc(["playlist-move", count, cur + 1])
+    if how == "playnow":
+        ipc(["playlist-play-index", cur + 1])
+        ipc(["set_property", "pause", False])
+
+
+async def levels_loop(props: dict) -> None:
+    """While another machine's viewer is watching (it sends a `watch` command every few seconds), publish the measured levels
+    4 times a second; otherwise do nothing at all (no polling, no network)."""
+    filt = False
+    while True:
+        await asyncio.sleep(0.25 if time.time() < WATCH["until"] else 1.0)
+        if time.time() >= WATCH["until"]:
+            if filt:
+                filt = False
+                try:
+                    await asyncio.to_thread(ipc, ["af", "remove", "@ytmviz"])
+                except (OSError, RuntimeError):
+                    pass
+            continue
+        cfg = sync_cfg()
+        if not cfg or props.get("idle-active", True) or props.get("pause"):
+            continue
+        try:
+            if not filt:
+                await asyncio.to_thread(ipc, ["af", "add", VIZ_AF])
+                filt = True
+            lv = read_levels(await asyncio.to_thread(ipc, ["get_property", "af-metadata/ytmviz"]))
+            await asyncio.to_thread(sync_req, "PUT", "/v1/levels/" + cfg["device"], {"v": [round(x, 3) for x in lv]}, 2, cfg)
+        except (OSError, RuntimeError, YtmError):
+            continue
 
 
 async def sync_commands() -> None:
@@ -2465,22 +2554,224 @@ def fit(s: str, w: int) -> str:
     return "".join(out) + "~"
 
 
+HINTS = {
+    "now": "space pause  n/p next prev  +/- vol  </> or arrows seek  Tab panels  / search  D devices  t take  ? help  q quit",
+    "queue": "up/down select  Enter jump  d remove  K/J move  c clear  / search  Tab panels  D devices  ? help  q quit",
+    "search": "up/down select  Enter play now  a add  n play next  m mix  / new search  Esc close  ? help",
+    "devices": "up/down select  Enter view that device  Esc back",
+    "input": "type your search  Enter search  Esc cancel  Ctrl+U clear",
+}
+HELP_LINES = [
+    "ytm view: keys", "",
+    "All panels   space pause/resume   + / - volume   Tab next panel   / search   D or F2 devices   ? this help   q quit",
+    "Now playing  n next   p previous   left/right (or < >) seek 10 s   t take from the most recent other device",
+    "Queue        up/down or j/k select   Enter jump to it   d or Delete remove   K/J or Shift+up/down move   c clear upcoming (y/n)",
+    "Search       / opens the prompt (Enter searches, Esc cancels, Ctrl+U clears), then in the results:",
+    "             Enter play now   a add to the queue   n play next   m start a mix   Esc close",
+    "Devices      Enter views that device from here; space, n, p, +/-, seek, queue keys then control it",
+    "Taken        when another device took the session: v views that device, t takes it back",
+    "", "Press any key to close.",
+]
+
+
+def parse_keys(data: bytes, dec=None) -> list[str]:
+    """Key names out of raw terminal bytes: UP DOWN LEFT RIGHT SUP SDOWN DEL ENTER BACK TAB STAB ESC F2 CTRL_U CTRL_C, or one character each.
+    A paste arrives as many characters and stays text. `dec` is an incremental UTF-8 decoder (a character may be split across reads)."""
+    import codecs
+    dec = dec or codecs.getincrementaldecoder("utf-8")("ignore")
+    keys: list[str] = []
+    i, n = 0, len(data)
+    while i < n:
+        b = data[i:i + 1]
+        if b == b"\x1b":
+            if i + 1 >= n:
+                keys.append("ESC")
+                break
+            if data[i + 1:i + 2] in (b"[", b"O"):
+                j = i + 2
+                while j < n and not (0x40 <= data[j] <= 0x7e):
+                    j += 1
+                if j >= n:
+                    break
+                params, final = data[i + 2:j].decode("ascii", "ignore"), chr(data[j])
+                shift = params.endswith(";2") or params == "2"
+                name = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "Z": "STAB"}.get(final, "")
+                if final == "~":
+                    name = {"3": "DEL", "12": "F2"}.get(params.split(";")[0], "")
+                elif data[i + 1:i + 2] == b"O" and final == "Q":
+                    name = "F2"
+                if shift and name in ("UP", "DOWN"):
+                    name = "S" + name
+                if name:
+                    keys.append(name)
+                i = j + 1
+                continue
+            keys.append("ESC")
+            i += 1
+            continue
+        txt = dec.decode(data[i:i + 1])
+        i += 1
+        for ch in txt:
+            if ch in "\r\n":
+                keys.append("ENTER")
+            elif ch in "\x7f\x08":
+                keys.append("BACK")
+            elif ch == "\t":
+                keys.append("TAB")
+            elif ch == "\x15":
+                keys.append("CTRL_U")
+            elif ch == "\x03":
+                keys.append("CTRL_C")
+            elif ch >= " ":
+                keys.append(ch)
+    return keys
+
+
+class KeyReader:
+    def __init__(self) -> None:
+        import codecs
+        self.dec = codecs.getincrementaldecoder("utf-8")("ignore")
+
+    def read(self, timeout: float) -> list[str]:
+        if WIN:
+            import msvcrt
+            end, keys = time.time() + timeout, []
+            while time.time() < end or msvcrt.kbhit():
+                if not msvcrt.kbhit():
+                    time.sleep(0.01)
+                    continue
+                c = msvcrt.getwch()
+                if c in ("\x00", "\xe0"):
+                    code = msvcrt.getwch()
+                    name = {"K": "LEFT", "M": "RIGHT", "H": "UP", "P": "DOWN", "S": "DEL", "<": "F2"}.get(code, "")
+                    if name:
+                        keys.append(name)
+                else:
+                    keys += parse_keys(c.encode("utf-8"), self.dec)
+                if not msvcrt.kbhit():
+                    break
+            return keys
+        import select
+        if not select.select([sys.stdin], [], [], timeout)[0]:
+            return []
+        return parse_keys(os.read(sys.stdin.fileno(), 4096), self.dec)
+
+
+def q_total(rows: list[dict], cur_left: float = 0.0) -> tuple[int, str]:
+    """(tracks after the current one, 'about m:ss left' or '') from the durations that are known."""
+    cur = next((i for i, r in enumerate(rows) if r.get("current")), 0)
+    after = rows[cur + 1:]
+    sec, unknown = cur_left, 0
+    for r in after:
+        v = hit_seconds(r.get("duration") or "")
+        if v is None:
+            unknown += 1
+        else:
+            sec += v
+    txt = (f"about {mmss(sec)}" + ("+" if unknown else "") + " left") if (sec or after) else ""
+    return len(after), txt
+
+
+def list_window(n: int, sel: int, start: int, visible: int) -> int:
+    """First visible index so that `sel` stays on screen."""
+    visible = max(1, visible)
+    if sel < start:
+        start = sel
+    if sel >= start + visible:
+        start = sel - visible + 1
+    return max(0, min(start, max(0, n - visible)))
+
+
+def row_line(text: str, tail: str, rw: int, selected: bool, color: bool) -> str:
+    tail_w = swidth(tail)
+    main = fit(text, max(1, rw - tail_w - (1 if tail else 0)))
+    pad = max(0, rw - swidth(main) - tail_w)
+    line = main + " " * pad + tail
+    if selected:
+        return ("\x1b[7m" + line + "\x1b[0m") if color else ">" + line[1:]
+    return line
+
+
+def panel_lines(d: dict, rw: int, room: int, color: bool) -> list[str]:
+    """The queue, search or device list, exactly `room` lines (or fewer when there is nothing more)."""
+    B, R, DIM = ("\x1b[1m", "\x1b[0m", "\x1b[2m") if color else ("", "", "")
+    out: list[str] = []
+    panel = d.get("panel")
+    if room <= 0:
+        return out
+    if panel == "search":
+        head = "Search: " + (d.get("input") if d.get("input") is not None else d.get("query") or "")
+        if d.get("searching"):
+            head += "   (searching...)"
+        out.append(B + fit(head, rw) + R)
+        res = d.get("results") or []
+        if d.get("perr"):
+            out.append(fit(str(d["perr"]), rw))
+        elif not res and not d.get("searching"):
+            out.append(DIM + fit("press / and type something to search" if not d.get("query") else "(no results)", rw) + R)
+        vis = room - len(out)
+        st = list_window(len(res), d.get("rsel", 0), d.get("rstart", 0), vis)
+        d["rstart"] = st
+        for i in range(st, min(len(res), st + vis)):
+            r = res[i]
+            out.append(row_line(f"  {i + 1:>2}. {r['title']}" + (f" - {r['artist']}" if r.get("artist") else ""), r.get("duration") or "", rw,
+                                i == d.get("rsel", 0), color))
+        return out[:room]
+    if panel == "devices":
+        out.append(B + fit("Devices (Enter views one)", rw) + R)
+        devs = d.get("devices") or []
+        st = list_window(len(devs), d.get("dsel", 0), 0, room - 1)
+        for i in range(st, min(len(devs), st + room - 1)):
+            out.append(row_line("  " + devs[i]["line"], "", rw, i == d.get("dsel", 0), color))
+        return out[:room]
+    rows = d.get("queue") or []
+    after, left = q_total(rows, d.get("cur_left") or 0.0)
+    out.append(B + fit(f"Queue: {len(rows)} tracks, {after} after the current one" + (f", {left}" if left else ""), rw) + R)
+    if d.get("confirm") == "clear":
+        out.append("\x1b[33m" + fit("Clear every upcoming track? y / n", rw) + R if color else fit("Clear every upcoming track? y / n", rw))
+    if d.get("noqueue"):
+        out.append(DIM + fit(d["noqueue"], rw) + R)
+        return out[:room]
+    if not rows:
+        out.append(DIM + fit("(the queue is empty)", rw) + R)
+        return out[:room]
+    vis = room - len(out)
+    cur = next((i for i, r in enumerate(rows) if r.get("current")), 0)
+    sel = d.get("qsel")
+    st = list_window(len(rows), cur if sel is None else sel, d.get("qstart", cur), vis)
+    d["qstart"] = st
+    for i in range(st, min(len(rows), st + vis)):
+        r = rows[i]
+        flags = (" [mix]" if r.get("mix") else "") + (" [radio]" if r.get("radio") else "") + (" [ask]" if r.get("source") == "ask" else "")
+        mark = "*" if r.get("current") else " "
+        out.append(row_line(f" {mark}{r['n']:>3} {r['title'] or '(loading title)'}" + (f" - {r['artist']}" if r.get("artist") else ""),
+                            (r.get("duration") or "") + flags, rw, sel is not None and i == sel, color))
+    return out[:room]
+
+
 def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list[float] | None, color: bool = True) -> list[str]:
     """The whole screen as `rows` strings (each may carry ANSI codes). d holds the player state:
-    local, status, title, pos, dur, vol, index, count, next, others (list of strings), msg, vid."""
+    local, status, title, pos, dur, vol, index, count, next, others (list of strings), msg, vid, and for the panels
+    panel (now|queue|search|devices), queue, qsel, results, rsel, input, header, disabled."""
     B, R, DIM = ("\x1b[1m", "\x1b[0m", "\x1b[2m") if color else ("", "", "")
     cols = max(20, cols)
+    panel = d.get("panel") or "now"
+    wide = cols >= 90 and rows >= 24
+    show_now = wide or panel == "now"
+    show_list = (wide and True) or panel != "now"
     out: list[str] = []
-    big = cols >= 64 and rows >= 16
+    big = cols >= 64 and rows >= 16 and show_now
     aw = ah = 0
     if big:
-        ah = min(rows - 4, 20)
+        ah = min(rows - 4, 20 if wide else 20)
         aw = ah * 2
         if aw > cols // 2:
             aw, ah = (cols // 2) // 2 * 2, (cols // 2) // 4 * 2
     rw = max(1, cols - (aw + 3 if aw else 0) - 1)     # never the last column: some terminals wrap there
     right: list[str] = []
-    if d.get("local"):
+    if d.get("header"):
+        right.append(("\x1b[36m" if color else "") + fit(d["header"], rw) + R)
+    if show_now and (d.get("local") or d.get("remote")):
         t, a = split_title(d.get("title") or "")
         right.append(B + fit(t or "(loading)", rw) + R)
         right.append(fit(a, rw))
@@ -2495,21 +2786,26 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
             right.append(fit(f"{tm} / {td}", rw))
         state = (d.get("status") or "stopped").upper()
         if d.get("kind") == "taken":
-            state = ("\x1b[33m" if color else "") + f"TAKEN by {d.get('by')}  (t to take it back)" + R
+            state = ("\x1b[33m" if color else "") + f"TAKEN by {d.get('by')}  (t to take it back, v to view it)" + R
         elif d.get("kind") == "yielded":
             state = ("\x1b[36m" if color else "") + f"YIELDED to {d.get('by')}" + R
         elif d.get("fail"):
             state = ("\x1b[31m" if color else "") + "STOPPED: " + fit(str(d["fail"]), max(10, rw - 12)) + R
         src = d.get("source") or ("radio" if d.get("radio") else "")
         tag = f"   [{src}]" if src in ("radio", "mix", "ask", "device", "playlist") else ""
-        right.append(fit(f"{state}   vol {int(d.get('vol') or 0)}   track {(d.get('index') or 0) + 1}/{d.get('count') or 0}{tag}", rw))
+        right.append(fit(f"{state}   vol {'-' if d.get('vol') is None and d.get('remote') else int(d.get('vol') or 0)}   track {(d.get('index') or 0) + 1}/{d.get('count') or 0}{tag}", rw))
         right.append(DIM + fit("next: " + (d.get("next") or "(end of queue)"), rw) + R)
+        if d.get("note"):
+            right.append(DIM + fit(d["note"], rw) + R)
         right.append("")
         if bars is not None and d.get("kind") != "taken":
-            room = max(0, min(10, rows - 3 - len(right) - 1))
+            reserve = (8 if show_list and wide else 0)
+            room = max(0, min(10 if not show_list else 4, rows - 3 - len(right) - 1 - reserve))
             for lv in range(room, 0, -1):
                 right.append("".join("#" if b * room >= lv - 0.5 else " " for b in bars)[:rw])
-    else:
+            if d.get("synthetic") and room:
+                right.append(DIM + fit("(simulated levels)", rw) + R)
+    elif show_now:
         right.append(B + fit("Nothing is playing on this machine", rw) + R)
         if d.get("fail"):
             right.append(("\x1b[31m" if color else "") + fit("stopped: " + str(d["fail"]), rw) + R)
@@ -2520,11 +2816,24 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
             if d.get("hint"):
                 right += ["", fit(d["hint"], rw)]
         else:
-            right.append(fit("Start something with: ytm play <query>", rw))
-    if d.get("msg"):
-        right.append("")
-        right.append(fit(d["msg"], rw))
+            right.append(fit("Start something with: ytm play <query>   (or press / to search)", rw))
+    elif d.get("title"):       # a list panel on a small screen: keep one line of what plays
+        t, a = split_title(d.get("title") or "")
+        right.append(B + fit(t + (f" - {a}" if a else "") + f"  {mmss(d.get('pos') or 0)}/{mmss(d.get('dur') or 0)}", rw) + R)
     body_h = rows - 2
+    if d.get("msg"):
+        right.append(fit(d["msg"], rw))
+    if show_list:
+        room = body_h - len(right) - (1 if right and right[-1] != "" else 0)
+        lines = panel_lines(d if d.get("panel") != "now" else dict(d, panel="queue"), rw, room, color)
+        if right and right[-1] != "":
+            right.append("")
+        right += lines
+    elif d.get("help"):
+        pass
+    if d.get("help"):
+        right = [fit(x, cols - 1) for x in HELP_LINES]
+        aw = 0
     for i in range(body_h):
         r = right[i] if i < len(right) else ""
         if aw:
@@ -2534,8 +2843,15 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
             out.append(left + R + "\x00" + r)   # left | right: painted separately, so bars never repaint the art
         else:
             out.append(r)
-    out.append("")
-    out.append(DIM + fit("space pause  n next  p prev  +/- volume  left/right seek 10s  t take  q quit", cols - 1) + R)
+    hint = HINTS["input" if d.get("input") is not None else panel]
+    for k in d.get("disabled") or ():
+        hint = hint.replace(k, "")
+    if d.get("input") is not None:
+        out.append(DIM + fit(hint, cols - 1) + R)
+        out.append(fit("/ " + d["input"] + "_", cols - 1))
+    else:
+        out.append("")
+        out.append(DIM + fit(hint if not d.get("hint_override") else d["hint_override"], cols - 1) + R)
     return out
 
 
@@ -2559,38 +2875,272 @@ def paint(prev: list[str] | None, lines: list[str], rcol: int = 0) -> str:
     return "".join(buf)
 
 
-def read_key(timeout: float) -> str:
-    """One key ('' when none within timeout): ' ', letters, 'LEFT', 'RIGHT', 'UP', 'DOWN'."""
-    if WIN:
-        import msvcrt
-        end = time.time() + timeout
-        while time.time() < end:
-            if msvcrt.kbhit():
-                c = msvcrt.getwch()
-                if c in ("\x00", "\xe0"):
-                    return {"K": "LEFT", "M": "RIGHT", "H": "UP", "P": "DOWN"}.get(msvcrt.getwch(), "")
-                return c
-            time.sleep(0.02)
-        return ""
-    import select
-    if not select.select([sys.stdin], [], [], timeout)[0]:
-        return ""
-    data = os.read(sys.stdin.fileno(), 32).decode("utf-8", "ignore")
-    if data.startswith("\x1b["):
-        return {"C": "RIGHT", "D": "LEFT", "A": "UP", "B": "DOWN"}.get(data[2:3], "")
-    return data[:1]
+def local_state() -> dict:
+    d = load_json(STATE)
+    return d if isinstance(d, dict) else {"status": "stopped"}
+
+
+EXT_KEYS_OFF = ("n/p next prev  ", "+/- vol  ", "</> or arrows seek  ", "Enter jump  ", "d remove  ", "K/J move  ", "c clear  ", "m mix  ")
+
+
+class ViewState:
+    """What the viewer remembers between frames. Plain data, so a test can drive it without a terminal."""
+
+    def __init__(self, target: str | None = None) -> None:
+        self.target = target          # None = this machine
+        self.panel = "now"
+        self.prev_panel = "now"
+        self.qsel = 0
+        self.qstart = 0
+        self.rsel = 0
+        self.rstart = 0
+        self.dsel = 0
+        self.input: str | None = None
+        self.query = ""
+        self.results: list[dict] = []
+        self.searching = False
+        self.perr = ""
+        self.confirm = ""
+        self.help = False
+        self.msg, self.msg_until = "", 0.0
+        self.busy = False
+        self.all: tuple | None = None       # (now, devs, me, ext list, fetched local time)
+        self.neterr = ""
+        self.levels: tuple[list[float], float] = ([], 0.0)
+        self.ov: dict = {}                  # optimistic overrides for a remote session
+        self.vid_times: list[float] = []
+
+    def say(self, msg: str) -> None:
+        self.msg, self.msg_until = msg, time.time() + 6
+
+
+def remote_display(V: ViewState, now_t: float) -> dict:
+    """The display dict for a remote device or external session out of the last sync fetch (position interpolated)."""
+    d: dict = {"local": False, "remote": True, "panel": V.panel, "header": f"viewing: {V.target} (remote)"}
+    if V.all is None:
+        d.update(title="", status="stopped", note=V.neterr or "connecting ...")
+        return d
+    svc_now, devs, me, ext, fetched = V.all
+    est = svc_now + (now_t - fetched)         # the service's clock right now
+    name = next((n for n in devs if n.lower() == (V.target or "").lower()), None)
+    if name is not None:
+        ds = dict(devs[name])
+        ov = V.ov if V.ov and fetched < V.ov.get("t", 0) + 1.0 else {}
+        q = list(ds.get("queue") or [])
+        idx = min(ds.get("index") or 0, max(0, len(q) - 1))
+        if ov.get("remove") is not None and 0 <= ov["remove"] < len(q) and ov.get("t", 0) > fetched - 1:
+            q.pop(ov["remove"])
+        idx = min(ov.get("index", idx), max(0, len(q) - 1))
+        state = ov.get("state") or ds.get("state") or "stopped"
+        pos = ov["pos"] if "pos" in ov else (ds.get("position") or 0) + (max(0, est - ds.get("updated", est)) if ds.get("state") == "playing" and ds.get("daemon_up") else 0)
+        if "pos" in ov and state == "playing":
+            pos += max(0, now_t - ov["t"])
+        elif "pos" not in ov and ov.get("state") == "playing" and ds.get("state") != "playing":
+            pos = ds.get("position") or 0
+        rows = []
+        for i, it in enumerate(q):
+            t, a = split_title(it.get("title") or "") if it.get("title") else ("", "")
+            rows.append({"n": i + 1, "id": it["id"], "title": t or it.get("title") or "", "artist": a, "duration": "", "current": i == idx,
+                         "mix": False, "radio": False, "source": ""})
+        cur = q[idx] if q else None
+        nxt = q[idx + 1] if cur and idx + 1 < len(q) else None
+        t, a = split_title((cur or {}).get("title") or ds.get("title") or "")
+        d.update(title=(f"{t} - {a}" if a else t) if cur else "", status=state, pos=pos, dur=ds.get("duration") or 0, vol=None, index=idx,
+                 count=len(q), next=split_title(nxt["title"])[0] + (f" - {split_title(nxt['title'])[1]}" if split_title(nxt["title"])[1] else "")
+                 if nxt and nxt.get("title") else ("(loading title)" if nxt else ""), queue=rows, vid=cur["id"] if cur else "",
+                 cur_left=max(0.0, (ds.get("duration") or 0) - pos))
+        if ds.get("taken_by") and state == "paused":
+            d.update(kind="taken", by=ds["taken_by"])
+        if ds.get("fail"):
+            d["fail"] = ds["fail"]
+        if not ds.get("daemon_up"):
+            d["note"] = "no player is running there (cannot be controlled)"
+            d["disabled"] = EXT_KEYS_OFF
+        return d
+    x = next((e for e in ext if e["device"].lower() == (V.target or "").lower() and e.get("state") != "stopped"), None)
+    if x is not None:
+        pos = (x.get("position") or 0) + (max(0, est - x.get("updated", est)) if x.get("state") == "playing" else 0)
+        d.update(title=ext_title(x), status=x["state"], pos=pos, dur=x.get("duration") or 0, vol=None, index=0, count=1, next="", vid=x.get("vid") or "",
+                 queue=[], noqueue="queue data is not available for sessions outside ytm", note="outside ytm: only pause is possible"
+                 + ("" if x.get("pausable", True) else " (and not even that for this one)"), disabled=EXT_KEYS_OFF)
+        return d
+    d.update(title="", status="stopped", note=f"{V.target}: no session right now", queue=[], disabled=EXT_KEYS_OFF)
+    return d
+
+
+def device_rows(V: ViewState) -> list[dict]:
+    rows = [{"line": "this machine (local)", "target": None}]
+    if V.all:
+        svc_now, devs, me, ext, fetched = V.all
+        for n, ds in devs.items():
+            if n == me:
+                continue
+            q = ds.get("queue") or []
+            cur = q[min(ds.get("index") or 0, len(q) - 1)]["title"] if q else ""
+            rows.append({"line": f"{n}: {ds.get('state')}" + (f"  {cur}" if cur else ""), "target": n})
+        for x in ext:
+            if x.get("state") != "stopped":
+                rows.append({"line": f"{x['label']}: {x['state']}  {ext_title(x)}", "target": x["device"]})
+    return rows
+
+
+def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
+    """Handle one key. Returns True to quit. `act(op, **kw)` controls the viewed session; hooks: search(q), take(), view(target),
+    mix(item), play_account(q), queue(), results(), dev_rows()."""
+    remote = V.target is not None
+    if V.input is not None:
+        if k == "ENTER":
+            q, V.input = V.input.strip(), None
+            if q:
+                V.query, V.panel, V.rsel, V.rstart, V.perr = q, "search", 0, 0, ""
+                hooks["search"](q)
+            elif not V.results:
+                V.panel = V.prev_panel
+        elif k in ("ESC", "CTRL_C"):
+            V.input = None
+        elif k == "BACK":
+            V.input = V.input[:-1]
+        elif k == "CTRL_U":
+            V.input = ""
+        elif len(k) == 1:
+            V.input += k
+        return False
+    if V.help:
+        V.help = False
+        return False
+    if V.confirm == "clear":
+        V.confirm = ""
+        if k in ("y", "Y"):
+            act("clear")
+            V.say("cleared the upcoming queue")
+        return False
+    if k in ("q", "Q", "CTRL_C"):
+        return True
+    if k == "?":
+        V.help = True
+        return False
+    if k == "/":
+        V.prev_panel = V.panel if V.panel != "search" else V.prev_panel
+        V.input = ""
+        return False
+    if k == "TAB":
+        order = ["now", "queue", "search"]
+        V.panel = order[(order.index(V.panel) + 1) % 3] if V.panel in order else "now"
+        rows = hooks["queue"]()
+        V.qsel = max(0, min(V.qsel, len(rows) - 1)) if V.panel == "queue" and rows else V.qsel
+        if V.panel == "queue":
+            V.qsel = next((i for i, r in enumerate(rows) if r.get("current")), 0)
+        return False
+    if k in ("D", "F2"):
+        V.panel, V.dsel = "devices", 0
+        hooks["refresh"]()
+        return False
+    if V.panel == "devices":
+        rows = hooks["dev_rows"]()
+        if k in ("UP", "k"):
+            V.dsel = max(0, V.dsel - 1)
+        elif k in ("DOWN", "j"):
+            V.dsel = min(len(rows) - 1, V.dsel + 1)
+        elif k == "ENTER" and rows:
+            hooks["view"](rows[V.dsel]["target"])
+            V.panel = "now"
+        elif k == "ESC":
+            V.panel = "now"
+        return False
+    if V.panel == "search":
+        res = V.results
+        if k in ("UP", "k"):
+            V.rsel = max(0, V.rsel - 1)
+        elif k in ("DOWN", "j"):
+            V.rsel = min(len(res) - 1, V.rsel + 1)
+        elif k == "ESC":
+            V.panel = "now"
+        elif res and k in ("ENTER", "a", "n", "m"):
+            r = res[min(V.rsel, len(res) - 1)]
+            if r.get("action") == "account":
+                if k == "ENTER" and not remote:
+                    hooks["play_account"](r["q"])
+                else:
+                    V.say("a playlist of yours can only be played from the Enter key, on this machine")
+            elif k == "m":
+                if remote:
+                    V.say("mix starts on this machine only; view this machine to use it")
+                else:
+                    hooks["mix"](r)
+            else:
+                op = {"ENTER": "playnow", "a": "add", "n": "playnext"}[k]
+                act(op, vid=r["id"], title=r["title"], artist=r.get("artist") or "")
+                V.say({"playnow": "playing: ", "add": "added: ", "playnext": "plays next: "}[op] + r["title"])
+        return False
+    if V.panel == "queue":
+        rows = hooks["queue"]()
+        n = len(rows)
+        if k in ("UP", "k"):
+            V.qsel = max(0, V.qsel - 1)
+        elif k in ("DOWN", "j"):
+            V.qsel = min(n - 1, V.qsel + 1)
+        elif k == "ENTER" and n:
+            act("jump", n=V.qsel)
+        elif k in ("d", "DEL") and n:
+            act("remove", n=V.qsel)
+            V.qsel = max(0, min(V.qsel, n - 2))
+        elif k in ("K", "SUP") and n and V.qsel > 0:
+            act("move", n=V.qsel, to=V.qsel - 1)
+            V.qsel -= 1
+        elif k in ("J", "SDOWN") and n and V.qsel < n - 1:
+            act("move", n=V.qsel, to=V.qsel + 2)
+            V.qsel += 1
+        elif k == "c" and n > 1:
+            V.confirm = "clear"
+            return False
+        elif k == "ESC":
+            V.panel = "now"
+        if k in ("UP", "DOWN", "j", "k", "ENTER", "d", "DEL", "K", "J", "SUP", "SDOWN", "c", "ESC"):
+            return False
+    # now-playing panel (and the global keys that queue shares)
+    if k == " ":
+        act("toggle")
+    elif k == "n":
+        act("next")
+    elif k == "p":
+        act("prev")
+    elif k in ("+", "="):
+        act("vol", value=5)
+    elif k in ("-", "_"):
+        act("vol", value=-5)
+    elif k in ("RIGHT", ">") and (V.panel == "now" or k == ">"):
+        act("seek", value=10)
+    elif k in ("LEFT", "<") and (V.panel == "now" or k == "<"):
+        act("seek", value=-10)
+    elif k in ("t", "T"):
+        hooks["take"]()
+    elif k in ("v", "V"):
+        hooks["taken_view"]()
+    return False
 
 
 def cmd_view(rest: list[str]) -> int:
     mono = "--mono" in rest
+    rest = [a for a in rest if a != "--mono"]
+    target = rest[0] if rest else None
     if not (sys.stdout.isatty() and sys.stdin.isatty()) or os.environ.get("TERM", "") == "dumb":
+        if target:
+            V0 = ViewState(target)
+            try:
+                now, devs, me = fetch_sessions(3)
+            except YtmError as exc:
+                raise YtmError(str(exc)) from None
+            V0.all = (now, devs, me, list(EXT["list"]), time.time())
+            d0 = remote_display(V0, time.time())
+            print(f"{target}: {d0.get('status')}: {d0.get('title') or d0.get('note') or ''}")
+            return 0
         print(status_text())
         return 0
     vt = enable_vt()
     mode = term_color_mode(mono) if vt else "mono"
     color = vt
     import threading
-    st = {"others": [], "hint": "", "msg": "", "msg_until": 0.0, "busy": False}
+    V = ViewState(target)
     bars_state = Bars()
     out = sys.stdout
     old_term = None
@@ -2604,30 +3154,96 @@ def cmd_view(rest: list[str]) -> int:
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(0)))
     out.write("\x1b[?1049h\x1b[?25l\x1b[2J")
     out.flush()
+    keys = KeyReader()
     filt = False
     prev: list[str] | None = None
     size = (0, 0)
-    q_info = {"t": 0.0, "pl": [], "vid": "", "next": ""}
+    q_info = {"t": 0.0, "rows": [], "vid": "", "next": "", "stable": "", "stable_since": 0.0}
     levels = (0.0, 0.0, 0.0)
+    fetch = {"busy": False, "t": 0.0, "lv": 0.0, "watch": 0.0}
+    me_name = (sync_cfg() or {}).get("device", "?")
 
-    def say(msg: str) -> None:
-        st["msg"], st["msg_until"] = msg, time.time() + 6
-
-    def refresh_others() -> None:
-        try:
-            now, devs, me = fetch_sessions(3)
-        except YtmError:
+    def refresh_all() -> None:
+        if fetch["busy"]:
             return
-        rows_, best = [], None
-        for n, dd in devs.items():
-            if n != me and dd.get("queue"):
-                rows_.append(f'{n}: {dd["state"]} "{cur_title(dd)}" {mmss(live_pos(dd, now))}')
-                if best is None or (dd.get("played_at") or 0) > (devs[best].get("played_at") or 0):
-                    best = n
-        for x in EXT["list"]:
-            if x.get("state") != "stopped":
-                rows_.append(f'{x["label"]}: {x["state"]} "{ext_title(x)}"')
-        st["others"], st["hint"] = rows_[:8], (f"Run: ytm take {best}   (or press t)" if best else "")
+        fetch["busy"] = True
+
+        def work() -> None:
+            try:
+                now, devs, me = fetch_sessions(3)
+                V.all, V.neterr = (now, devs, me, list(EXT["list"]), time.time()), ""
+            except YtmError as exc:
+                V.neterr = str(exc)
+            finally:
+                fetch["busy"] = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def bg(fn, *a) -> None:
+        def work() -> None:
+            try:
+                fn(*a)
+            except (YtmError, SystemExit, OSError, RuntimeError) as exc:
+                V.say(str(exc) if isinstance(exc, YtmError) else f"failed ({exc.__class__.__name__})")
+            except Exception as exc:  # noqa: BLE001 - the viewer never dies on a command
+                V.say(f"failed ({exc.__class__.__name__})")
+        threading.Thread(target=work, daemon=True).start()
+
+    def act(op: str, **kw) -> None:
+        if V.target is None:
+            bg(run_ctl, dict(kw, op=op, local=True))
+            return
+        d = remote_display(V, time.time())
+        if d.get("disabled") and op not in ("toggle", "pause", "resume", "add", "playnext", "playnow"):
+            V.say("that key is not available for this session")
+            return
+        name = next((n for n in (V.all[1] if V.all else {}) if n.lower() == V.target.lower()), None)
+        if name is None:     # external: only pause
+            x = next((e for e in (V.all[3] if V.all else []) if e["device"].lower() == V.target.lower() and e.get("state") == "playing"), None)
+            if op in ("toggle", "pause") and x is not None:
+                qn, cmd = (f"{x['host']}.ext", {"action": "pause_player", "player": x["player"]}) if x.get("remote") else (f"{x['device']}.ext", {"action": "pause"})
+                bg(sync_req, "POST", "/v1/cmd/" + qn, cmd)
+                V.say("pause sent")
+            else:
+                V.say("outside ytm only pause is possible")
+            return
+        bg(sync_req, "POST", "/v1/cmd/" + name, dict(kw, action="ctl", op=op, by=me_name))
+        t = time.time()
+        if op in ("toggle", "pause", "resume"):
+            V.ov = {"t": t, "state": "paused" if (op == "pause" or (op == "toggle" and d.get("status") == "playing")) else "playing", "pos": d.get("pos") or 0}
+        elif op == "next":
+            V.ov = {"t": t, "index": min(d.get("index", 0) + 1, max(0, d.get("count", 1) - 1)), "pos": 0, "state": "playing"}
+        elif op == "prev":
+            V.ov = {"t": t, "index": max(0, d.get("index", 0) - 1), "pos": 0, "state": "playing"}
+        elif op == "jump":
+            V.ov = {"t": t, "index": kw.get("n", 0), "pos": 0, "state": "playing"}
+        elif op == "remove":
+            V.ov = {"t": t, "remove": kw.get("n", 0)}
+        elif op == "seek":
+            V.ov = {"t": t, "pos": max(0, (d.get("pos") or 0) + kw.get("value", 0)), "state": d.get("status")}
+
+    def start_search(q: str) -> None:
+        V.searching, V.results, V.perr = True, [], ""
+
+        def work() -> None:
+            try:
+                rows: list[dict] = []
+                try:
+                    tgt = account_target(q, None) if V.target is None else None
+                except (YtmError, SystemExit):
+                    tgt = None
+                if tgt:
+                    rows.append({"id": "", "title": "your liked songs" if tgt[0] == "liked" else f"your playlist: {tgt[1]['title']}", "artist": "press Enter to play it",
+                                 "duration": "", "action": "account", "q": q})
+                rows += [dict(h, url=watch_url(h["id"])) for h in search(q, 10)]
+                if V.query == q:
+                    V.results = rows
+                    remember_search(q, [r for r in rows if r.get("id")])
+            except Exception as exc:  # noqa: BLE001
+                V.perr = "search failed: " + (str(exc) if isinstance(exc, YtmError) else exc.__class__.__name__ + " (network?)")
+            finally:
+                if V.query == q:
+                    V.searching = False
+        threading.Thread(target=work, daemon=True).start()
 
     def do_take() -> None:
         import contextlib
@@ -2635,101 +3251,189 @@ def cmd_view(rest: list[str]) -> int:
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                cmd_take([])
-            say((buf.getvalue().strip().splitlines() or ["took"])[0])
+                cmd_take([V.target] if V.target else [])
+            V.say((buf.getvalue().strip().splitlines() or ["took"])[0])
+            V.target = None
         except YtmError as exc:
-            say(str(exc))
+            V.say(str(exc))
         except Exception as exc:  # noqa: BLE001
-            say(f"take failed ({exc.__class__.__name__})")
+            V.say(f"take failed ({exc.__class__.__name__})")
         finally:
-            st["busy"] = False
+            V.busy = False
 
+    def hook_take() -> None:
+        if not has_audio_output():
+            V.say("no audio output here: t is off (use D to view another device)")
+        elif not V.busy:
+            V.busy = True
+            V.say("taking ...")
+            threading.Thread(target=do_take, daemon=True).start()
+
+    def hook_taken_view() -> None:
+        d = local_state() if V.target is None else {}
+        if d.get("kind") == "taken" and d.get("by"):
+            V.target, V.all = d["by"], None
+            refresh_all()
+        else:
+            V.say("nothing to follow: this session was not taken by another device")
+
+    def hook_view(t) -> None:
+        V.target, V.ov, V.qsel, V.panel = t, {}, 0, "now"
+        V.say("viewing this machine" if t is None else f"viewing {t}")
+        refresh_all()
+
+    def hook_mix(r: dict) -> None:
+        import contextlib
+        import io
+
+        def work() -> None:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_mix([r["id"]])
+            V.say("mix started from: " + r["title"])
+        V.say("starting the mix ...")
+        bg(work)
+
+    def hook_account(q: str) -> None:
+        import contextlib
+        import io
+
+        def work() -> None:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_play_queue("play", [q])
+            V.say("playing: " + q)
+        bg(work)
+
+    cur_rows: list[dict] = []
+    hooks = {"search": start_search, "take": hook_take, "taken_view": hook_taken_view, "view": hook_view, "mix": hook_mix, "play_account": hook_account,
+             "queue": lambda: cur_rows, "dev_rows": lambda: device_rows(V), "refresh": refresh_all}
     try:
-        last_other = 0.0
         while True:
             t0 = time.time()
             cols, rws = shutil.get_terminal_size((80, 24))
             if (cols, rws) != size:
                 size, prev = (cols, rws), None
                 out.write("\x1b[2J")
-            local = daemon_alive()
+            remote = V.target is not None
+            if remote and t0 - fetch["t"] > 1.2:
+                fetch["t"] = t0
+                refresh_all()
+            elif not remote and V.panel == "devices" and t0 - fetch["t"] > 3:
+                fetch["t"] = t0
+                refresh_all()
             d: dict = {"local": False}
-            if local:
-                try:
-                    d = dict(json.loads(STATE.read_text()), local=True)
-                except (OSError, ValueError):
-                    d = {"local": True, "status": "stopped"}
-                d["pos"], d["dur"], d["vol"] = d.get("position"), d.get("duration"), d.get("volume")
-                d["local"] = d.get("status") != "stopped"
-            if d["local"]:
-                try:
-                    if not filt:
-                        ipc(["af", "add", VIZ_AF])
-                        filt = True
-                    if t0 - q_info["t"] > 1.5:
-                        q_info["t"] = t0
-                        pl = ipc(["get_property", "playlist"]) or []
-                        q_info["pl"] = pl
-                        cur = next((i for i, e in enumerate(pl) if e.get("current")), 0)
-                        q_info["vid"] = vid_of(pl[cur].get("filename") or "") if pl else ""
-                        nxt = pl[cur + 1] if cur + 1 < len(pl) else None
-                        ttl = read_meta().get("titles") or {}
-                        nv = vid_of(nxt.get("filename") or "") if nxt else ""
-                        q_info["next"] = (ttl.get(nv) or nxt.get("title") or "(loading title)") if nxt else ""
-                    levels = read_levels(ipc(["get_property", "af-metadata/ytmviz"])) if d.get("status") == "playing" else (0.0, 0.0, 0.0)
-                except (OSError, RuntimeError):
-                    levels = (0.0, 0.0, 0.0)
-                d["next"] = q_info["next"]
+            synthetic = False
+            if not remote:
+                local = daemon_alive()
+                if local:
+                    d = dict(local_state(), local=True)
+                    d["pos"], d["dur"], d["vol"] = d.get("position"), d.get("duration"), d.get("volume")
+                    d["local"] = d.get("status") != "stopped"
+                if d["local"]:
+                    try:
+                        if not filt:
+                            ipc(["af", "add", VIZ_AF])
+                            filt = True
+                        if t0 - q_info["t"] > (0.5 if V.panel == "queue" else 1.5):
+                            q_info["t"] = t0
+                            cur_rows = queue_rows()
+                            cur = next((i for i, r in enumerate(cur_rows) if r.get("current")), 0)
+                            vid = cur_rows[cur]["id"] if cur_rows else ""
+                            if vid != q_info["vid"]:
+                                V.vid_times = [x for x in V.vid_times if t0 - x < 1.0] + [t0]
+                                q_info["stable_since"] = t0
+                            q_info["vid"] = vid
+                            nxt = cur_rows[cur + 1] if cur + 1 < len(cur_rows) else None
+                            q_info["next"] = ((nxt["title"] + (f" - {nxt['artist']}" if nxt["artist"] else "")) if nxt["title"] else "(loading title)") if nxt else ""
+                        levels = read_levels(ipc(["get_property", "af-metadata/ytmviz"])) if d.get("status") == "playing" else (0.0, 0.0, 0.0)
+                    except (OSError, RuntimeError):
+                        levels = (0.0, 0.0, 0.0)
+                    d["next"] = q_info["next"]
+                    d["queue"], d["cur_left"] = cur_rows, max(0.0, (d.get("dur") or 0) - (d.get("pos") or 0))
+                    vid_now = q_info["vid"]
+                else:
+                    filt = False
+                    cur_rows, vid_now = [], ""
+                    if t0 - fetch["t"] > 5:
+                        fetch["t"] = t0
+                        refresh_all()
+                    others = []
+                    if V.all:
+                        svc_now, devs, me, ext, _f = V.all
+                        for n, dd in devs.items():
+                            if n != me and dd.get("queue"):
+                                others.append(f'{n}: {dd["state"]} "{cur_title(dd)}" {mmss(live_pos(dd, svc_now))}')
+                        others += [f'{x["label"]}: {x["state"]} "{ext_title(x)}"' for x in ext if x.get("state") != "stopped"]
+                    d["others"] = others[:8]
+                    d["hint"] = "press D to view another device, / to search"
+                    d["queue"] = []
             else:
-                filt = False
-                if t0 - last_other > 5:
-                    last_other = t0
-                    threading.Thread(target=refresh_others, daemon=True).start()
-                d["others"], d["hint"] = st["others"], st["hint"]
-            d["msg"] = st["msg"] if t0 < st["msg_until"] else ""
-            big = cols >= 64 and rws >= 16
+                d = remote_display(V, t0)
+                cur_rows = d.get("queue") or []
+                vid_now = d.get("vid") or ""
+                if d.get("status") == "playing" and V.all and V.all[1].get(next((n for n in V.all[1] if n.lower() == V.target.lower()), ""), {}).get("daemon_up"):
+                    if t0 - fetch["watch"] > 8:
+                        fetch["watch"] = t0
+                        nm = next((n for n in V.all[1] if n.lower() == V.target.lower()), V.target)
+                        bg(sync_req, "POST", "/v1/cmd/" + nm, {"action": "ctl", "op": "watch", "by": me_name})
+                    if t0 - fetch["lv"] > 0.3:
+                        fetch["lv"] = t0
+
+                        def get_levels(nm=next((n for n in V.all[1] if n.lower() == V.target.lower()), V.target)) -> None:
+                            r = sync_req("GET", "/v1/levels/" + nm, None, 2)
+                            if r.get("v"):
+                                V.levels = (list(r["v"]), time.time())
+                        bg(get_levels)
+                if d.get("status") == "playing":
+                    if t0 - V.levels[1] < 2.0 and len(V.levels[0]) >= 3:
+                        levels = tuple(V.levels[0][:3])
+                    else:
+                        synthetic = True
+                        levels = (0.45 + 0.2 * math.sin(t0 * 1.7), 0.5 + 0.25 * math.sin(t0 * 3.1), 0.5 + 0.25 * math.sin(t0 * 2.3 + 1))
+                else:
+                    levels = (0.0, 0.0, 0.0)
+                d["synthetic"] = synthetic
+                if V.neterr:
+                    d["msg"] = "sync service: " + V.neterr + " (retrying)"
+            d["panel"] = V.panel
+            d["qsel"] = V.qsel if V.panel == "queue" else None
+            d["qstart"], d["rstart"], d["rsel"], d["dsel"] = V.qstart, V.rstart, V.rsel, V.dsel
+            d["results"], d["query"], d["searching"], d["perr"] = V.results, V.query, V.searching, V.perr
+            d["input"], d["help"], d["confirm"] = V.input, V.help, V.confirm
+            if V.panel == "devices":
+                d["devices"] = device_rows(V)
+            if remote and V.neterr and not d.get("msg"):
+                d["msg"] = "sync service: " + V.neterr
+            if t0 < V.msg_until and not d.get("msg"):
+                d["msg"] = V.msg
+            if len([x for x in V.vid_times if t0 - x < 1.0]) > 3:
+                d["msg"] = "skipping ..."
+            if remote and not d.get("disabled") and d.get("header") and False:
+                pass
+            # art: only for a track that has stayed put for a moment (never a fetch per rapid change)
+            wide = cols >= 90 and rws >= 24
+            big = cols >= 64 and rws >= 16 and (wide or V.panel == "now")
             ah = min(rws - 4, 20) if big else 0
             aw = ah * 2
             if aw > cols // 2:
                 aw, ah = (cols // 2) // 2 * 2, (cols // 2) // 4 * 2
-            art = start_art(q_info["vid"], aw, ah, mode) if (d["local"] and aw) else None
+            stable = vid_now if (t0 - q_info["stable_since"] > 0.4 or remote) else q_info.get("stable", "")
+            q_info["stable"] = stable
+            art = start_art(stable, aw, ah, mode) if (aw and (d.get("local") or d.get("remote")) and stable) else None
             nb = max(4, min(60, cols - (aw + 3 if aw else 0) - 1))
-            bars = bars_state.step(nb, *levels, t0) if d["local"] else None
+            bars = bars_state.step(nb, *levels, t0) if (d.get("local") or d.get("remote")) and d.get("status") == "playing" else (bars_state.step(nb, 0, 0, 0, t0) if d.get("local") else None)
             frame = build_frame(cols, rws, d, art, bars, color)
-            buf = paint(prev, frame, aw + 4 if aw else 0)
+            buf = paint(prev, frame, aw + 4 if aw and not d.get("help") else 0)
             if buf:
                 out.write(buf)
                 out.flush()
             prev = frame
-            key = read_key(max(0.0, 1.0 / FPS - (time.time() - t0)))
-            if key in ("q", "Q", "\x03"):
-                break
-            if not key:
-                continue
-            try:
-                if key == " " and daemon_alive():
-                    ipc(["cycle", "pause"])
-                elif key == "n" and daemon_alive():
-                    ipc(["playlist-next", "force"])
-                elif key == "p" and daemon_alive():
-                    ipc(["playlist-prev", "force"])
-                elif key in ("+", "="):
-                    ipc(["add", "volume", 5.0])
-                elif key in ("-", "_"):
-                    ipc(["add", "volume", -5.0])
-                elif key == "RIGHT":
-                    ipc(["seek", 10.0])
-                elif key == "LEFT":
-                    ipc(["seek", -10.0])
-                elif key in ("t", "T") and not has_audio_output():
-                    say("no audio output here: t is off (view another device instead)")
-                elif key in ("t", "T") and not st["busy"]:
-                    st["busy"] = True
-                    say("taking from the most recent other device ...")
-                    threading.Thread(target=do_take, daemon=True).start()
-            except (OSError, RuntimeError):
-                pass
-    except KeyboardInterrupt:
+            for key in keys.read(max(0.0, 1.0 / FPS - (time.time() - t0))):
+                try:
+                    if view_key(V, key, act, hooks):
+                        raise StopIteration
+                except (OSError, RuntimeError):
+                    pass
+    except (KeyboardInterrupt, StopIteration):
         pass
     finally:
         if filt and daemon_alive():
@@ -3093,12 +3797,13 @@ def queue_rows() -> list[dict]:
     meta = read_meta()
     radio, titles = set(meta.get("radio") or []), meta.get("titles") or {}
     mixset, srcs = set(meta.get("mix") or []), meta.get("src") if isinstance(meta.get("src"), dict) else {}
+    durs = meta.get("durs") if isinstance(meta.get("durs"), dict) else {}
     rows = []
     for i, e in enumerate(ipc(["get_property", "playlist"]) or []):
         vid = vid_of(e.get("filename") or "")
-        full = e.get("title") or titles.get(vid) or e.get("filename") or ""
+        full = titles.get(vid) or e.get("title") or ("" if vid else e.get("filename") or "")
         t, a = split_title(full) if vid else (full, "")
-        rows.append({"n": i + 1, "id": vid, "title": t, "artist": a, "duration": "", "current": bool(e.get("current")), "radio": vid in radio,
+        rows.append({"n": i + 1, "id": vid, "title": t, "artist": a, "duration": durs.get(vid, ""), "current": bool(e.get("current")), "radio": vid in radio,
                      "mix": vid in mixset, "source": srcs.get(vid, "")})
     return rows
 
@@ -4246,7 +4951,8 @@ DEVICES
   ytm devices [--forget <name>]        ytm take [device]      ytm send <device>      ytm resume --from <device>
 
 VIEWER
-  ytm view [--mono]                    full-screen ASCII album art, progress and level bars (alias: viz)
+  ytm view [--mono]                    full-screen ASCII art, progress, level bars, queue, search (alias: viz); ? shows the keys
+  ytm view <device>                    watch and control another device's session (D switches devices inside the viewer)
 
 SETTINGS
   ytm doctor            self-check of this machine (tools, audio output, player, sync service, publisher, yield)

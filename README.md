@@ -263,23 +263,47 @@ is excluded by its bus name. This feature needs flowlink's `mediactl.py` (set `Y
 
 ## The ASCII viewer
 `ytm view` draws a full screen: album art as characters (truecolor or 256 colours when available, `--mono` for plain ASCII; needs Pillow,
-otherwise a framed logo), title, artist, progress bar, volume, state, queue position, the next track, and level bars. The bars are driven
-by real measured levels (an mpv `astats` filter attached only while the viewer is open), but they are level driven bars, not a true
-FFT spectrum: each bar is the measured level shaped by a fixed curve and smoothed. Keys: space pause, n next, p previous, plus and minus
-volume, left and right seek 10 s, t take from the most recent other device, q quit. Not a terminal: it prints one status line.
+otherwise a framed logo), title, artist, progress bar, volume, state, queue position, the next track (with its title), level bars, and
+the queue. The bars are driven by real measured levels (an mpv `astats` filter attached only while the viewer is open), but they are
+level driven bars, not a true FFT spectrum. Lines are cut to the real width of the terminal (wide characters count two columns) and the
+last column is never written, so nothing wraps. Not a terminal: it prints one status line.
 
 ```
 +------------------------------------+   Example Song
 |          ...::--==++**##           |   Example Artist
 |        ..::--==++**##%%@@          |
 |       ::--==++**##%%@@@@@          |   1:23 [=============>--------------] 3:20
-|        ..::--==++**##%%@@          |   PLAYING   vol 80   track 3/27
+|        ..::--==++**##%%@@          |   PLAYING   vol 80   track 3/27   [mix]
 |          ...::--==++**##           |   next: Next Track - Other Band
 +------------------------------------+   #  # ##    #
                                          ####### ##### #### # ##
-                                         ############################
-space pause  n next  p prev  +/- volume  left/right seek 10s  t take  q quit
+                                         Queue: 27 tracks, 24 after the current one, about 1:20:05 left
+                                          *  3 Example Song - Example Artist       3:20
+                                             4 Next Track - Other Band             4:01 [mix]
+                                          >  5 Another Track - Some Act            2:48 [mix]
+space pause  n/p next prev  +/- vol  </> or arrows seek  Tab panels  / search  D devices  t take  ? help  q quit
 ```
+
+Panels (Tab cycles now playing, queue, search; on a wide terminal the queue sits under the player, on a small one each panel gets the
+screen). `?` shows every key.
+- Now playing: space pause, n next, p previous, plus and minus volume, left and right (or `<` `>`) seek 10 s, `t` take from the most recent other device.
+- Queue: up and down (or j and k) select, Enter jumps, `d` or Delete removes, `K` and `J` (or Shift+up and down) move the item, `c` clears the upcoming tracks after a y/n.
+- Search: `/` opens a prompt at the bottom (backspace, paste, UTF-8 and Ctrl+U work), Enter searches in the background while the player and bars keep running. In the results Enter plays now, `a` adds, `n` plays next, `m` starts a mix, Esc closes. Signed in, typing `liked` or one of your playlist names offers it as the first result.
+- Devices: `D` or F2 lists every device and what it plays; Enter views that one.
+
+State words: a session that another device took shows `TAKEN by <device>` (and `v` follows it there, `t` takes it back); one the yield
+rule paused shows `YIELDED to <device>`; `PAUSED` is only a pause you made. `ytm status` and `ytm devices` use the same words, and
+`ytm status --json` has `state: "taken"` with `taken_by` and `taken_at`.
+
+### Viewing another device
+`ytm view <device>` (for example `ytm view pc`) shows that device's session in the same screen, headed `viewing: pc (remote)`: art
+by video id, title, artist, a progress bar that advances smoothly between sync updates, queue position, next track and that device's
+queue. Keys control it through the sync service: space, n, p, plus and minus, seek, Enter to jump, d to remove, and search results
+sent to it (play now, add, play next). Key presses update the screen at once and are reconciled with the next sync update. `t` takes
+the viewed session here and switches the view back to this machine. If the service is unreachable a banner says so and the viewer keeps retrying.
+For music outside ytm (a browser tab, the phone) the viewer shows title, artist, position and state, with no queue, and only pause is
+possible where the publisher can do it. The bars use real levels while the target daemon is watched (the viewer asks it every 8 s; it
+then sends about 4 small level updates a second for 15 s and nothing otherwise); without levels they are labelled simulated.
 
 ## Scripting and pipes
 When stdout is not a terminal there are no colours and no redraws, one result per line, tab separated, errors on stderr, data on stdout.
@@ -312,8 +336,10 @@ argument is given): lines may be video ids, YouTube or YouTube Music URLs, ytm's
 - Windows: processes started from a remote or job controlled shell can be killed when that shell exits; start ytm from a normal terminal.
 
 ## Tests
-`python3 -m unittest discover tests` covers the yield rule with scripted timelines, pipes, numbering, seek parsing and "no traceback for
-bad arguments". Search is stubbed, so no network or player is needed.
+`python3 -m unittest discover tests` covers the yield rule with scripted timelines, pipes, numbering, seek parsing, "no traceback for
+bad arguments", ask, mix, history, recap, the runaway guard and radio seeding, title cleaning, remote viewing logic, the publisher, and
+the viewer driven under a pseudo terminal (Linux only) with a fake player. Search, accounts and the AI endpoint are stubbed, so no
+network or player is needed.
 
 ## Files
 `ytm.py` the player and CLI, `ytm_sync.py` the sync service and phone page, `ytm_external.py` the publisher, `install.sh`, `install.ps1`,

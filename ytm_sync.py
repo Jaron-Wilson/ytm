@@ -85,12 +85,13 @@ def put_session(name: str, s: dict) -> None:
         new.update(state=state, queue=queue, index=max(0, min(int(s.get("index") or 0), len(queue) - 1)),
                    position=float(s.get("position") or 0), duration=float(s.get("duration") or 0),
                    shuffle=bool(s.get("shuffle")), autoplay=s.get("autoplay", True) is not False, list=str(s.get("list") or "")[:64], title=str(s.get("title") or "")[:200],
-                   updated=now)
+                   updated=now, taken_by=str(s.get("taken_by") or "")[:40], fail=str(s.get("fail") or "")[:200])
     elif old.get("queue"):
         # idle daemon (queue finished or just started): keep what was playing, only say it is stopped
         new.update({k: old[k] for k in ("queue", "index", "position", "duration", "shuffle", "autoplay", "list", "title") if k in old})
         new["state"] = "stopped"
         new["updated"] = now
+        new["fail"] = str(s.get("fail") or "")[:200]
     else:
         new.update(state="stopped", queue=[], index=0, position=0, duration=0, shuffle=False, list="", title="", updated=now)
     new["played_at"] = now if new["state"] == "playing" else old.get("played_at", 0)
@@ -218,6 +219,35 @@ def clean_ext_cmd(c: dict) -> dict:
     if c["action"] == "open":
         return out if out["vid"] else {}
     return out if out["vid"] or out["title"] else {}
+
+
+CTL_OPS = ("pause", "resume", "toggle", "next", "prev", "seek", "vol", "jump", "remove", "move", "clear", "watch", "add", "playnext", "playnow")
+
+
+def clean_ctl(c: dict) -> dict:
+    """A remote-control command for a ytm daemon (from `ytm view <device>`): a fixed list of ops with numeric or video id arguments."""
+    op = str(c.get("op") or "")
+    if op not in CTL_OPS:
+        return {}
+    out = {"action": "ctl", "op": op, "by": str(c.get("by") or "")[:60], "n": 0, "to": 0, "value": 0.0, "vid": "", "title": "", "artist": ""}
+    for k in ("n", "to"):
+        try:
+            out[k] = int(c.get(k) or 0)
+        except (TypeError, ValueError):
+            return {}
+    try:
+        out["value"] = max(-1000.0, min(1000.0, float(c.get("value") or 0)))
+    except (TypeError, ValueError):
+        return {}
+    if op in ("add", "playnext", "playnow"):
+        vid = str(c.get("vid") or "")
+        if not ID_RE.match(vid):
+            return {}
+        out.update(vid=vid, title=str(c.get("title") or "")[:200], artist=str(c.get("artist") or "")[:200])
+    return out
+
+
+LEVELS: dict[str, dict] = {}     # device -> {"v": [0..1 floats], "t": time}; only written while someone watches
 
 
 def fmt_time(sec: float) -> str:
@@ -377,7 +407,7 @@ def card_items(snap: dict) -> list[dict]:
     for n in sorted((n for n, d in devs.items() if d.get("queue")), key=lambda n: -devs[n].get("updated", 0)):
         d = devs[n]
         cur = d["queue"][min(d.get("index", 0), len(d["queue"]) - 1)]
-        items.append({"k": "d:" + n, "kind": "ytm", "name": n, "state": d["state"], "title": cur["title"] or cur["id"], "artist": "",
+        items.append({"k": "d:" + n, "kind": "ytm", "name": n, "state": d["state"], "taken_by": d.get("taken_by") or "", "title": cur["title"] or cur["id"], "artist": "",
                       "pos": d.get("position") or 0, "dur": d.get("duration") or 0, "upd": d.get("updated", now),
                       "ticking": d["state"] == "playing" and d["daemon_up"], "q": f"track {d.get('index', 0) + 1} of {len(d['queue'])}",
                       "link": watch_link(d, now), "pause": d["state"] == "playing" and d["daemon_up"],
@@ -404,8 +434,7 @@ def cards_html(tok: str, snap: dict, items: list[dict]) -> str:
     targets = [n for n, d in devs.items() if d["daemon_up"]]
     out = []
     for it in items:
-        state = "playing now" if it["state"] == "playing" else it["state"]
-        head = f"{it['name']}: {state}"
+        head = f"{it['name']}: {state_word(it)}"
         art = f" - {e(it['artist'])}" if it["artist"] else ""
         out.append(f"<div class=card data-k='{e(it['k'])}'><h2><span class=st>{e(head)}</span></h2>"
                    f"<p class=sub><span class=ti>{e(it['title'])}{art}</span><br>"
@@ -437,10 +466,18 @@ def cards_html(tok: str, snap: dict, items: list[dict]) -> str:
     return "".join(out)
 
 
+def state_word(it: dict) -> str:
+    if it["state"] == "playing":
+        return "playing now"
+    if it.get("taken_by") and it["state"] == "paused":
+        return "taken by " + it["taken_by"]
+    return it["state"]
+
+
 def state_json(snap: dict) -> dict:
     items = card_items(snap)
     return {"now": snap["now"], "layout": layout_key(snap, items),
-            "items": {i["k"]: {"state": i["state"], "head": f"{i['name']}: " + ("playing now" if i["state"] == "playing" else i["state"]),
+            "items": {i["k"]: {"state": i["state"], "head": f"{i['name']}: " + state_word(i),
                                "title": i["title"] + (f" - {i['artist']}" if i["artist"] else ""), "pos": i["pos"], "dur": i["dur"],
                                "upd": i["upd"], "ticking": i["ticking"], "q": i["q"], "link": i["link"]} for i in items}}
 
@@ -549,6 +586,10 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/v1/sessions":
             with LOCK:
                 return self.js(snapshot())
+        if u.path.startswith("/v1/levels/") and NAME_RE.match(u.path[11:]):
+            with LOCK:
+                lv = LEVELS.get(u.path[11:])
+                return self.js({"v": lv["v"], "t": lv["t"], "now": time.time()} if lv and time.time() - lv["t"] < 5 else {"v": [], "now": time.time()})
         if u.path.startswith("/v1/cmd/"):
             name = u.path[8:]
             try:
@@ -569,6 +610,12 @@ class H(BaseHTTPRequestHandler):
             b = self.body()
             with LOCK:
                 put_external(u.path[13:], b)
+            return self.js({"ok": True})
+        if u.path.startswith("/v1/levels/") and NAME_RE.match(u.path[11:]):
+            v = self.body().get("v")
+            if isinstance(v, list):
+                with LOCK:
+                    LEVELS[u.path[11:]] = {"v": [max(0.0, min(1.0, float(x))) for x in v[:24] if isinstance(x, (int, float))], "t": time.time()}
             return self.js({"ok": True})
         if u.path.startswith("/v1/session/") and NAME_RE.match(u.path[12:]):
             s = self.body()
@@ -609,8 +656,12 @@ class H(BaseHTTPRequestHandler):
             return self.js({"error": "unauthorized"}, 401)
         if u.path.startswith("/v1/cmd/") and NAME_RE.match(u.path[8:]):
             c = self.body()
-            if c.get("action") not in ("pause", "play", "play_ext", "open", "pause_player"):
+            if c.get("action") not in ("pause", "play", "play_ext", "open", "pause_player", "ctl"):
                 return self.js({"error": "bad action"}, 400)
+            if c["action"] == "ctl":
+                c = clean_ctl(c)
+                if not c:
+                    return self.js({"error": "bad command"}, 400)
             if c["action"] in ("play_ext", "open", "pause_player"):
                 c = clean_ext_cmd(c)
                 if not c:
