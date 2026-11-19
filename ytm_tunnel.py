@@ -98,7 +98,8 @@ def sanitize_play(p, now_ms: int, qlen: int):
     t = t if isinstance(t, (int, float)) and not isinstance(t, bool) and abs(t - now_ms) <= 60000 else now_ms
     return {"vid": vid, "title": clean_str(p.get("title"), 200), "artist": clean_str(p.get("artist"), 200),
             "pos": _num(p.get("pos"), 0, 1e5, 0), "t": t, "state": state, "dur": _num(p.get("dur"), 0, 1e5, 0),
-            "idx": int(_num(p.get("idx"), -1, max(qlen - 1, -1), -1)), "qv": int(_num(p.get("qv"), 0, 2 ** 31, 0))}
+            "idx": int(_num(p.get("idx"), -1, max(qlen - 1, -1), -1)), "qv": int(_num(p.get("qv"), 0, 2 ** 31, 0)),
+            "note": clean_str(p.get("note"), 120)}
 
 
 def sanitize_queue(arr):
@@ -348,7 +349,7 @@ class LocalRelay:
     @staticmethod
     def _empty_play() -> dict:
         return {"vid": "", "title": "", "artist": "", "pos": 0, "t": int(time.time() * 1000), "state": "stopped", "dur": 0,
-                "idx": -1, "qv": 0}
+                "idx": -1, "qv": 0, "note": ""}
 
     def touch(self) -> None:
         self.last_activity = time.time()
@@ -548,7 +549,7 @@ class LocalRelay:
             rid = m.get("rid")[:16] if isinstance(m.get("rid"), str) else ""
             g = self.find_guest(gid)
             if g and g.st == "j":
-                g.send({"t": "results", "rid": rid, "items": sanitize_items(m.get("items"))})
+                g.send({"t": "results", "rid": rid, "items": sanitize_items(m.get("items")), "off": clean_str(m.get("off"), 80)})
             return
         if t == "relay":
             # the host passes a note to one ytm guest (a host-transfer offer); only ytm clients take part, never browser guests
@@ -688,7 +689,7 @@ class LocalRelay:
             q = clean_str(m.get("q"), 100)
             rid = clean_str(m.get("rid"), 16) if isinstance(m.get("rid"), str) else ""
             if not self.settings["search"]:
-                return c.send({"t": "error", "msg": "search is turned off"})
+                return c.send({"t": "error", "msg": "the host turned search off"})
             if not q or not rid:
                 return c.send({"t": "error", "msg": "bad search"})
             if not self.win.hit("s:" + gid, 6, 60) or not self.win.hit("s:room", 30, 60):
@@ -700,7 +701,7 @@ class LocalRelay:
             q = clean_str(m.get("text"), 120)
             rid = clean_str(m.get("rid"), 16) if isinstance(m.get("rid"), str) else ""
             if not self.settings["add"] or not self.settings["ask"]:
-                return c.send({"t": "error", "msg": "the host is not taking requests"})
+                return c.send({"t": "error", "msg": "the host is not taking requests (or turned off asking the AI)"})
             if not q:
                 return c.send({"t": "error", "msg": "say what you want to hear"})
             if not self.win.hit("k:" + gid, 3, 600) or not self.win.hit("k:room", 20, 3600):

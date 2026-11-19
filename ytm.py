@@ -79,6 +79,7 @@ else:
 PIDF = RUN / "daemon.pid"
 STATE = RUN / "state.json"   # now-playing info the daemon keeps for `ytm status`
 LOG = RUN / "daemon.log"
+MPVLOG = RUN / "mpv.log"       # mpv's own messages (yt-dlp errors), emptied at each daemon start
 META = RUN / "meta.json"     # titles + playlist id of what was loaded (for the sync snapshot)
 
 
@@ -1311,10 +1312,12 @@ def _has_audio() -> bool:
 
 
 class PlayGuard:
-    """Stops the runaway: a file that fails to start (mpv error, or ends within 2 s without playing) counts as a failure, and 2 in a
-    row stop playback; more than 6 track starts in 10 s stop it too. Pure logic, the clock is passed in."""
+    """Stops the runaway, but not for one bad track: a file that fails to start (mpv error, or ends within 2 s without playing)
+    counts as a failure; FAIL_LIMIT in a row stop playback (each failure before that is skipped, after a growing backoff);
+    more than 6 track starts in 10 s stop it too. A skip (reason "stop") neither counts nor clears the count; a real play
+    clears it. Pure logic, the clock is passed in."""
 
-    FAIL_LIMIT, START_LIMIT, START_WINDOW = 2, 6, 10.0
+    FAIL_LIMIT, START_LIMIT, START_WINDOW = 5, 6, 10.0
 
     def __init__(self) -> None:
         self.fails = 0
@@ -1326,15 +1329,33 @@ class PlayGuard:
             return "tracks are starting too fast (more than 6 in 10 s)"
         return ""
 
+    @staticmethod
+    def failed(reason: str, played: float) -> bool:
+        return reason == "error" or (reason == "eof" and played < 2.0)
+
+    def backoff(self) -> float:
+        """Seconds to wait before the next track after the failures so far: 1, 2, 4, 8 ..."""
+        return min(8.0, 2.0 ** max(0, self.fails - 1)) if self.fails else 0.0
+
     def end(self, reason: str, played: float) -> str:
         """Called at each file end; returns a stop reason or ''."""
-        if reason == "error" or (reason == "eof" and played < 2.0):
+        if self.failed(reason, played):
             self.fails += 1
         elif reason in ("eof", "stop") and played >= 2.0:
             self.fails = 0
         if self.fails >= self.FAIL_LIMIT:
-            return "playback failed to start twice in a row (no audio output, or the track cannot be played)"
+            return f"{self.fails} tracks in a row failed to start (no audio output, or the tracks cannot be played)"
         return ""
+
+
+def mpv_error_tail(limit: int = 3) -> str:
+    """The last few error lines of mpv's own log (yt-dlp's complaint lives there), one line, for the daemon log."""
+    try:
+        lines = [x.strip() for x in MPVLOG.read_text(errors="replace").splitlines()[-200:]]
+    except OSError:
+        return ""
+    hits = [x for x in lines if "ERROR" in x or "error" in x.lower() and "ytdl" in x.lower()]
+    return " | ".join(re.sub(r"\s+", " ", x)[:200] for x in hits[-limit:])
 
 
 # ---------------------------------------------------------------- daemon (mpv + MPRIS)
@@ -1350,7 +1371,7 @@ async def daemon_main() -> None:
     args = mpv_cmd() + ["--idle=yes", "--no-video", "--no-terminal", "--force-window=no",
                         f"--input-ipc-server={PIPE if WIN else SOCK}", f"--script-opts=ytdl_hook-ytdl_path={ytdlp_path()}",
                         "--ytdl-format=bestaudio/best", "--audio-display=no", "--volume=80",
-                        "--keep-open=no"]
+                        "--keep-open=no", f"--log-file={MPVLOG}", "--msg-level=all=error,ytdl_hook=warn"]
     if ao:
         args.append(f"--ao={ao}")
     if WIN:
@@ -1399,18 +1420,31 @@ async def daemon_main() -> None:
                 props["started_at"], props["pos_at_end"] = now, 0.0
                 props["taken_at"] = 0.0           # a new track played here clears "taken"
                 why = guard.start(now)
-                dlog("start " + vid_of(str(props.get("path") or "")))
+                dlog("start")
+                writer.write((json.dumps({"command": ["get_property", "path"], "request_id": PATH_REQ}) + "\n").encode())
                 if why and not props.get("fail"):
                     stop_playback(writer, props, why)
             elif ev == "end-file":
                 played = float(props.get("time-pos") or 0) if props.get("started_at") else 0.0
                 reason = str(msg.get("reason") or "")
-                dlog(f"end reason={reason}" + (f" error={msg.get('file_error')}" if msg.get("file_error") else "") + f" played={played:.0f}s")
+                vid = str(props.get("cur_vid") or "")
+                dlog(f"end reason={reason}" + (f" error={msg.get('file_error')}" if msg.get("file_error") else "") + f" played={played:.0f}s"
+                     + (f" vid={vid}" if vid else ""))
+                bad = PlayGuard.failed(reason, played)
                 why = guard.end(reason, played)
+                if bad:
+                    dlog(f"FAIL vid={vid or '?'} error={msg.get('file_error') or reason} ytdl={mpv_error_tail() or '-'} ({guard.fails} in a row)")
+                    props["note"], props["note_at"] = f"skipped: can't play {track_title(vid) or 'a track'}", time.time()
                 if why and not props.get("fail"):
                     stop_playback(writer, props, why)
+                elif bad and int(props.get("playlist-pos") or 0) + 1 < int(props.get("playlist-count") or 0):
+                    asyncio.create_task(retry_pause(writer, props, guard.backoff()))
+            elif msg.get("request_id") == PATH_REQ and msg.get("error") == "success":
+                props["cur_vid"] = vid_of(str(msg.get("data") or ""))
             if ev == "property-change":
-                if msg["name"] == "pause" and msg.get("data") is True and not props.get("idle-active"):
+                if msg["name"] == "pause" and msg.get("data") is True and props.get("_backoff"):
+                    props["why"] = "retrying after a track that would not play"
+                elif msg["name"] == "pause" and msg.get("data") is True and not props.get("idle-active"):
                     props["why"] = pause_reason()
                     if why_kind(props["why"])[0] == "taken":
                         props["taken_at"] = time.time()
@@ -1437,7 +1471,8 @@ async def daemon_main() -> None:
             asyncio.create_task(yield_watcher(props)), asyncio.create_task(autoplay_loop(props)), asyncio.create_task(jam_loop(props)),
             asyncio.create_task(title_loop()), asyncio.create_task(levels_loop(props)),
             asyncio.create_task(history_loop(props, logger))]
-    await proc.wait()
+    code = await proc.wait()
+    dlog(f"mpv exited (code {code}); the daemon ends" + ("; the public jam loses its host and ends after the relay's grace period" if jam_active() else ""))
     pt.cancel()
     for t in side:
         t.cancel()
@@ -1447,11 +1482,39 @@ async def daemon_main() -> None:
         f.unlink(missing_ok=True)
 
 
+PATH_REQ = 4711
+
+
+def track_title(vid: str) -> str:
+    """The title of a track id from what this player has loaded (the daemon's meta file), or ''."""
+    try:
+        t = (read_meta().get("titles") or {}).get(vid)
+    except Exception:  # noqa: BLE001 - a missing title only makes the note shorter
+        return ""
+    return (t[0] if isinstance(t, list) and t else str(t or ""))[:80]
+
+
+async def retry_pause(writer, props: dict, secs: float) -> None:
+    """After a failed track the next one waits a growing moment (the playlist already moved on), so a bad run is slow, not a burst."""
+    if secs <= 0:
+        return
+    props["_backoff"] = True
+    writer.write((json.dumps({"command": ["set_property", "pause", True]}) + "\n").encode())
+    await asyncio.sleep(secs)
+    props["_backoff"] = False
+    writer.write((json.dumps({"command": ["set_property", "pause", False]}) + "\n").encode())
+
+
 def stop_playback(writer, props: dict, why: str) -> None:
-    """Halt a runaway: empty the queue, stop, and keep the reason where status, the viewer and devices can show it."""
+    """Halt a runaway and keep the reason where status, the viewer and devices can show it. In a jam the queue stays (the room
+    is the host's, and a stop must not end it): only playback stops, and the guests are told."""
     props["fail"], props["fail_at"] = why, time.time()
-    dlog("STOP " + why)
-    for cmd in (["playlist-clear"], ["stop"]):
+    jam = jam_active()
+    dlog("STOP " + why + (" (jam: queue kept, room stays up)" if jam else ""))
+    if jam:
+        props["note"], props["note_at"] = "host player stopped: " + why, time.time()
+    cmds = [["stop", "keep-playlist"]] if jam else [["playlist-clear"], ["stop"]]
+    for cmd in cmds:
         writer.write((json.dumps({"command": cmd}) + "\n").encode())
 
 
@@ -1513,7 +1576,8 @@ def write_state(props: dict) -> None:
          "radio": vid_of(str(props.get("path") or "")) in RADIO["ids"], "mix": vid_of(str(props.get("path") or "")) in RADIO["mix"],
          "source": RADIO["src"].get(vid_of(str(props.get("path") or "")), ""),
          "why": props.get("why") or "" if status == "paused" else "",
-         "fail": props.get("fail") or "", "taken_at": props.get("taken_at") or 0, "mpris": bool(props.get("_mpris")),
+         "fail": props.get("fail") or "",
+         "note": props.get("note") or "" if time.time() - props.get("note_at", 0) < 20 else "", "taken_at": props.get("taken_at") or 0, "mpris": bool(props.get("_mpris")),
          "shuffle": bool(RADIO.get("shuffle"))}
     kind, who = why_kind(d["why"]) if status == "paused" else ("", "")
     d["kind"], d["by"] = kind, who
@@ -2483,6 +2547,7 @@ def jam_skip_try() -> str | None:
 def relay_push_settings(changes: dict, wait: float = 5.0) -> None:
     """Send settings to the running public jam through the bridge and wait until the room reports them back (its roster); an
     error when it does not, so nothing says "applied" that is not."""
+    relay_want_set(changes)
     save_json(RELAY_CMD, {"op": "settings", "settings": changes})
     end = time.time() + wait
     while time.time() < end:
@@ -3404,6 +3469,7 @@ def cmd_jam(rest: list[str]) -> int:
 
 RELAY_STATUS = RUN / "relay-status.json"   # pending guests and the room's members, for the viewer and `ytm jam status`
 RELAY_ASKS = RUN / "relay-asks.json"       # songs guests asked to add, waiting for the host (approval mode)
+RELAY_WANT = RUN / "relay-want.json"       # what the host chose for the room's rules ({"code", "settings"}): the bridge enforces it and re-sends it until the room confirms
 RELAY_CMD = RUN / "relay-cmd.json"         # host decisions for the bridge: {"op": "accept"|"decline"|"kick"|"lock"|"unlock", "id": ...}
 
 
@@ -3640,11 +3706,19 @@ def relay_handle(link, f: dict) -> None:
         save_json(RELAY_ASKS, asks[-50:])
         dlog("relay: a guest asked to add a song (waiting for the host)")
     elif t == "askai":
+        if not relay_rule("ask") or not relay_rule("add"):
+            dlog("relay: refused a guest's AI request (the host turned it off)")
+            RELAY_OUT.append({"t": "results", "to": f.get("id"), "rid": str(f.get("rid") or "")[:16], "items": [], "off": "the host turned off asking the AI"})
+            return
         # the host's own gateway makes the suggestions; the token never leaves this machine and nothing is queued until the host approves
         threading.Thread(target=relay_suggest, args=(str(f.get("name") or "guest")[:24], str(f.get("text") or "")[:120],
                                                      str(f.get("id") or ""), str(f.get("rid") or "")[:16]),
                          daemon=True, name="relay-ask").start()
     elif t == "search":
+        if not relay_rule("search"):
+            dlog("relay: refused a guest's search (the host turned it off)")
+            link.send({"t": "results", "to": f.get("from"), "rid": f.get("rid"), "items": [], "off": "the host turned search off"})
+            return
         try:
             hits = search(str(f.get("q") or "")[:100], 5)
         except (OSError, RuntimeError, YtmError):
@@ -3652,6 +3726,41 @@ def relay_handle(link, f: dict) -> None:
         items = [{"id": h.get("id") or "", "title": h.get("title") or "", "artist": h.get("artist") or "",
                   "duration": int(parse_time(str(h.get("duration") or "")))} for h in hits if h.get("id")]
         link.send({"t": "results", "to": f.get("from"), "rid": f.get("rid"), "items": items})
+
+
+def relay_want_set(changes: dict) -> None:
+    """Remember the host's choice for this room, so it holds even when the room has not confirmed it yet."""
+    cfg = relay_host_cfg()
+    if not cfg:
+        return
+    w = load_json(RELAY_WANT)
+    s = dict(w.get("settings") or {}) if isinstance(w, dict) and w.get("code") == cfg["code"] else {}
+    s.update(changes)
+    save_json(RELAY_WANT, {"code": cfg["code"], "settings": s})
+
+
+def relay_rule(key: str, default=True):
+    """The host's rule for this room: what the host chose (kept here), else what the room reports back, else the default."""
+    cfg = relay_host_cfg()
+    w = load_json(RELAY_WANT)
+    if cfg and isinstance(w, dict) and w.get("code") == cfg["code"] and key in (w.get("settings") or {}):
+        return w["settings"][key]
+    rs = (load_json(RELAY_STATUS) or {}).get("settings")
+    return rs.get(key, default) if isinstance(rs, dict) else default
+
+
+def relay_resync(link, state: dict) -> None:
+    """When the room reports different rules than the host chose, say them again (at most every 5 s) until it agrees."""
+    w = load_json(RELAY_WANT)
+    cfg = relay_host_cfg()
+    rs = (load_json(RELAY_STATUS) or {}).get("settings")
+    if not (cfg and isinstance(w, dict) and w.get("code") == cfg["code"] and isinstance(rs, dict) and rs):
+        return
+    diff = {k: v for k, v in (w.get("settings") or {}).items() if rs.get(k) != v}
+    if diff and time.time() - state.get("at", 0) >= 5:
+        state["at"] = time.time()
+        dlog(f"relay: the room's rules differ from the host's choice ({', '.join(sorted(diff))}); sending them again")
+        link.send({"t": "settings", "settings": diff})
 
 
 RELAY_OUT: list[dict] = []        # frames for the room made by helper threads; the bridge's loop sends them
@@ -4037,7 +4146,7 @@ def relay_thread(props: dict) -> None:
             continue
         fails = 0
         dlog(f"relay: hosting public room {cfg['code']}")
-        last = 0.0
+        last, resync = 0.0, {}
         try:
             while True:
                 cur = relay_host_cfg()
@@ -4048,11 +4157,13 @@ def relay_thread(props: dict) -> None:
                     loc = jam_local(props)
                     if loc:
                         link.publish({"vid": loc["vid"], "title": loc["title"], "pos": loc["pos"], "dur": loc["dur"],
-                                      "state": loc["state"], "idx": loc["index"], "t": int(time.time() * 1000)}, loc["queue"])
+                                      "state": loc["state"], "idx": loc["index"], "t": int(time.time() * 1000),
+                                      "note": props.get("note") or "" if time.time() - props.get("note_at", 0) < 8 else ""}, loc["queue"])
                 relay_apply_cmd(link)
                 while RELAY_OUT:
                     link.send(RELAY_OUT.pop(0))
                 relay_xfer_tick(link)
+                relay_resync(link, resync)
                 f = link.next_frame(0.5)
                 if f:
                     relay_handle(link, f)

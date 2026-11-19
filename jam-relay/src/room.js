@@ -72,6 +72,7 @@ export function sanitizePlay(p, now, queueLen) {
     dur: num(p.dur, 0, 1e5, 0),
     idx: Math.trunc(num(p.idx, -1, Math.max(queueLen - 1, -1), -1)),
     qv: Math.trunc(num(p.qv, 0, 2 ** 31, 0)),
+    note: cleanStr(p.note, 120),
   };
 }
 
@@ -524,7 +525,7 @@ export class Room {
         const rid = typeof m.rid === "string" ? m.rid.slice(0, 16) : "";
         const g = this.findGuest(id);
         if (!g || g.att.st !== "j") return;
-        this.send(g.ws, { t: "results", rid, items: sanitizeItems(m.items) });
+        this.send(g.ws, { t: "results", rid, items: sanitizeItems(m.items), off: cleanStr(m.off, 80) });
         return;
       }
       case "end":
@@ -674,7 +675,7 @@ export class Room {
       case "search": {
         const q = cleanStr(m.q, 100);
         const rid = typeof m.rid === "string" ? cleanStr(m.rid, 16) : "";
-        if (c.meta.settings.search === false) return this.send(ws, { t: "error", msg: "search is turned off" });
+        if (c.meta.settings.search === false) return this.send(ws, { t: "error", msg: "the host turned search off" });
         if (!q || !rid) return this.send(ws, { t: "error", msg: "bad search" });
         if (!this.win.hit("s:" + id, 6, 60000, now) || !this.win.hit("s:room", 30, 60000, now)) {
           return this.send(ws, { t: "error", msg: "slow down, too many searches" });

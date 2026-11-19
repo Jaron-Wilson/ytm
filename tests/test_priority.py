@@ -67,11 +67,30 @@ class SeedTests(unittest.TestCase):
 
 
 class GuardTests(unittest.TestCase):
-    def test_two_failures_stop(self):
+    def test_five_failures_stop_not_two(self):
         g = ytm.PlayGuard()
-        self.assertEqual(g.end("error", 0), "") if False else None
-        self.assertEqual(g.end("eof", 0.2), "")
-        self.assertIn("failed to start", g.end("error", 0))
+        out = [g.end("error" if i % 2 else "eof", 0.2) for i in range(4)]
+        self.assertEqual(out, [""] * 4)
+        self.assertIn("5 tracks in a row", g.end("error", 0))
+
+    def test_skips_between_failures_do_not_clear_or_count(self):
+        g = ytm.PlayGuard()
+        for _ in range(4):
+            self.assertEqual(g.end("error", 0), "")
+            self.assertEqual(g.end("stop", 1.0), "")        # a skip: neither counted nor a reset
+        self.assertEqual(g.fails, 4)
+        self.assertTrue(g.end("error", 0))
+
+    def test_a_good_play_resets_and_backoff_grows(self):
+        g = ytm.PlayGuard()
+        self.assertEqual(g.backoff(), 0)
+        steps = []
+        for _ in range(4):
+            g.end("error", 0)
+            steps.append(g.backoff())
+        self.assertEqual(steps, [1.0, 2.0, 4.0, 8.0])
+        g.end("eof", 120)
+        self.assertEqual((g.fails, g.backoff()), (0, 0))
 
     def test_real_plays_reset(self):
         g = ytm.PlayGuard()

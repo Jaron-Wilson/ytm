@@ -17,7 +17,7 @@ import ytm_tunnel  # noqa: E402
 
 VID = "bbbbbbbbbbb"
 SECRET = "s3cret-" + "x" * 30
-NAMES = ("SYNC_FILE", "RUN", "LOG", "RELAY_STATUS", "RELAY_ASKS", "RELAY_CMD", "CONFIG_FILE", "enqueue_item", "relay_host_cfg", "cfg_insert_mode")
+NAMES = ("SYNC_FILE", "RUN", "LOG", "RELAY_STATUS", "RELAY_ASKS", "RELAY_CMD", "RELAY_WANT", "CONFIG_FILE", "enqueue_item", "relay_host_cfg", "cfg_insert_mode")
 
 
 class SettingsApply(unittest.TestCase):
@@ -29,6 +29,7 @@ class SettingsApply(unittest.TestCase):
         ytm.LOG = ytm.RUN / "d.log"
         ytm.CONFIG_FILE = self.tmp / "config.json"
         ytm.RELAY_STATUS, ytm.RELAY_ASKS, ytm.RELAY_CMD = ytm.RUN / "s.json", ytm.RUN / "a.json", ytm.RUN / "c.json"
+        ytm.RELAY_WANT = ytm.RUN / "w.json"
         self.enq = []
         ytm.enqueue_item = lambda item, how: self.enq.append((item["id"], how))
         ytm.cfg_insert_mode = lambda: str(ytm.setting_value("jam.insert")[0] or "end")     # the real reader (other tests stub it)
@@ -45,6 +46,8 @@ class SettingsApply(unittest.TestCase):
         def bridge():                       # what the player's bridge thread does
             while not self.stop.is_set():
                 ytm.relay_apply_cmd(self.host)
+                while ytm.RELAY_OUT:
+                    self.host.send(ytm.RELAY_OUT.pop(0))
                 f = self.host.next_frame(0.1)
                 if f:
                     ytm.relay_handle(self.host, f)
@@ -119,6 +122,21 @@ class SettingsApply(unittest.TestCase):
         self.assertTrue(self._wait(lambda: self.enq))
         self.assertEqual(self.enq[-1], (VID, "add"))
 
+    def test_bridge_refuses_search_and_ask_when_the_host_turned_them_off_even_if_the_room_was_never_told(self):
+        ytm.relay_want_set({"search": False, "ask": False})        # the host chose it; the room still allows both
+        self.guest.search("calm", "r1")
+        f = self.frame("results")
+        self.assertEqual(f["items"], [])
+        self.assertIn("host turned search off", f["off"])
+        self.guest.ws.send_json({"t": "ask", "text": "calm", "rid": "r2"})
+        f = self.frame("results")
+        self.assertEqual(f["items"], [])
+        self.assertIn("asking the AI", f["off"])
+        # and the bridge says the rules again until the room agrees (needs the room's own report to compare with)
+        ytm.save_json(ytm.RELAY_STATUS, {"settings": dict(self.relay.settings), "members": [], "pending": []})
+        ytm.relay_resync(self.host, {})
+        self.assertTrue(self._wait(lambda: self.relay.settings["search"] is False and self.relay.settings["ask"] is False))
+
     def test_vote_lock_search_and_ai_reach_the_guest_and_change_behaviour(self):
         ytm.jam_apply_settings({"vote": 75, "locked": True})
         st = self.state(lambda f: f["settings"]["vote"] == 75 and f["settings"]["locked"])
@@ -126,7 +144,7 @@ class SettingsApply(unittest.TestCase):
         ytm.jam_apply_settings({"search": False})
         self.state(lambda f: f["settings"]["search"] is False)
         self.guest.search("calm", "r1")
-        self.assertIn("search is turned off", self.frame("error")["msg"])
+        self.assertIn("the host turned search off", self.frame("error")["msg"])
         ytm.jam_apply_settings({"ai": "guest"})
         st = self.state(lambda f: f["settings"]["ask"] is False)
         self.assertIs(st["settings"]["ask"], False)

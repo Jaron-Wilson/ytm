@@ -295,7 +295,7 @@ function fmtTime(s) {
           location.replace(m.url + (m.xt ? "#xt=" + encodeURIComponent(String(m.xt).slice(0, 32)) : ""));
         }
         break;
-      case "results": renderResults(m); break;
+      case "results": if (m.off) toast(String(m.off)); renderResults(m); break;
       case "ack":
         if (m.what === "add") {
           var b = addButtons.shift();
@@ -334,15 +334,24 @@ function fmtTime(s) {
   function relayNow() { return Date.now() + offset; }
 
   // ---------- rendering ----------
+  var lastNote = "";
+  function noteCheck() {            // the host's player skipped or stopped: say it once
+    var n = (S && S.play && S.play.note) || "";
+    if (n && n !== lastNote) toast(n);
+    lastNote = n;
+  }
+
   function onState(m) {
     if (m.light) {
       if (!S) return;
       S.play = m.play; S.host_online = m.host_online;
+      noteCheck();
       renderNow();
       return;
     }
     if (S && typeof m.v === "number" && typeof S.v === "number" && m.v < S.v && m.v > S.v - 1e6) return;
     S = m;
+    noteCheck();
     if (!joined) { joined = true; show("v-main"); }
     renderAll();
   }

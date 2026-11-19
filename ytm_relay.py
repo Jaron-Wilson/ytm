@@ -202,7 +202,8 @@ class HostLink:
         frame = {"t": "state", "play": {"vid": play.get("vid") or "", "title": str(play.get("title") or "")[:200],
                                         "artist": str(play.get("artist") or "")[:200], "pos": float(play.get("pos") or 0),
                                         "dur": float(play.get("dur") or 0), "state": play.get("state") or "stopped",
-                                        "idx": int(play.get("idx", -1)), "t": int(play.get("t") or 0)},
+                                        "idx": int(play.get("idx", -1)), "t": int(play.get("t") or 0),
+                                        "note": str(play.get("note") or "")[:120]},
                  "queue": q}
         if settings is not None:
             frame["settings"] = settings

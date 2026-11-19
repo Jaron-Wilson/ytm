@@ -223,8 +223,10 @@ explains why it cannot be enabled. Use it knowing it changes your account's reco
 ## Playback safety
 
 - Without an audio output (a server), `ytm take` and sends refuse with one line, and the viewer's `t` is off. Setting `YTM_AO` skips the check.
-- If tracks fail to start twice in a row (for example the audio device cannot be opened), or more than 6 start within 10 seconds, the
-  player stops, empties the queue, does not refill autoplay and shows the reason in `ytm status`, the viewer and `ytm devices`.
+- A track that cannot play (yt-dlp error, unrecognised file) is skipped after a short, growing wait (1, 2, 4, 8 s); the viewer and the
+  jam guests are told "skipped: can't play <title>", and the daemon log names the video id and yt-dlp's error (`FAIL vid=...`). Only
+  5 failures in a row, or more than 6 starts within 10 seconds, stop the player and show the reason in `ytm status`, the viewer and
+  `ytm devices`. Alone, that also empties the queue; in a jam the queue stays, the room stays up and the guests see "host player stopped".
 - A take sets a short handoff lease on both devices: the yield rule is suspended during it and the device that was just taken from
   refuses to take straight back (`ytm take --force` overrides). Taking what already plays here does nothing.
 - The daemon log (`daemon.log`, emptied above 1 MB) has a line per track start (video id), per end with its reason, per remote command
