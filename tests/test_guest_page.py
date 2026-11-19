@@ -20,6 +20,17 @@ class GuestPage(unittest.TestCase):
             self.assertIn(needle, HTML, needle)
             self.assertIn(needle.replace("'", "'"), WORKER, needle)
 
+    def test_ios_safe_player_and_no_youtube_links(self):
+        import re
+        for needle in ("youtube-nocookie.com", "playsinline: 1", "fs: 0", "disablekb: 1", "modestbranding: 1", "origin: location.origin", "controls: 0", "rel: 0"):
+            self.assertIn(needle, HTML, needle)
+        for text in (HTML, WORKER):
+            self.assertIsNone(re.search(r"href\s*=\s*[\"'][^\"']*(youtube\.com|youtu\.be)", text))
+            self.assertNotIn("music.youtube.com", text)                       # a link there opens the app on an iPhone
+            self.assertNotIn("youtu.be/", text)
+        self.assertNotIn("display:none", HTML.split("#yt-wrap{")[1].split("}")[0])    # the player stays visible (small), iOS refuses hidden ones
+        self.assertIn("player.playVideo();", HTML.split('$("tap").onclick')[1].split("function makePlayer")[0])   # inside the tap handler
+
     def test_safe_by_construction(self):
         for bad in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write", "eval("):
             self.assertNotIn(bad, HTML, bad)

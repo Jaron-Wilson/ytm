@@ -855,7 +855,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._err(500, "no guest page installed")
         csp = "; ".join(["default-src 'none'", "script-src 'self' 'unsafe-inline' https://www.youtube.com",
                          "style-src 'self' 'unsafe-inline'", "img-src 'self' https://i.ytimg.com data:",
-                         "frame-src https://www.youtube.com", f"connect-src 'self' ws://{host} wss://{host}",
+                         "frame-src https://www.youtube.com https://www.youtube-nocookie.com", f"connect-src 'self' ws://{host} wss://{host}",
                          "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"])
         self._reply(200, self.relay.page, "text/html; charset=utf-8",
                     {"Content-Security-Policy": csp, "Referrer-Policy": "no-referrer"})

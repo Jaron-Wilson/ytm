@@ -32,7 +32,7 @@ function driftAction(err) {
   if (a < 2) return { kind: "rate", rate: err > 0 ? 0.95 : 1.05 };
   return { kind: "seek", rate: 1 };
 }
-// Joining (and every track change): load muted, let it buffer, pause, ONE seek to the host position plus a lead for the time the
+// Joining (and every track change): load muted (silent), ONE seek to the host position plus a lead for the time the
 // seek and the start take, play, fade in. Nothing is audible until the fade. Afterwards only rate nudges (see driftAction).
 // s = {phase, since, lead, locked}; i = {now (ms), ps (YT player state), cur (player seconds), target (host seconds), hostPaused}.
 // Returns the new s plus acts: [{a: "load", pos} | {a: "pause"} | {a: "seek", pos} | {a: "play"} | {a: "fade"} | {a: "unmute"} | {a: "rate", rate}].
@@ -43,24 +43,14 @@ function joinStep(s, i) {
     n.acts.push({ a: "load", pos: i.target });
     n.phase = "load"; n.since = i.now; n.locked = false;
   } else if (n.phase === "load") {
-    if (i.ps === 1) {                       // buffered enough to play (muted): hold it
-      n.acts.push({ a: "pause" });
-      n.lead = Math.min(0.6, 0.3 + (i.now - s.since) / 10000);     // a slower load means a slower seek and start
-      n.phase = "buffer";
-    }
-  } else if (n.phase === "buffer") {
-    if (i.ps === 1) n.acts.push({ a: "pause" });
-    else if (i.ps === 2) {
-      if (i.hostPaused) {
-        n.acts.push({ a: "seek", pos: i.target }, { a: "unmute" });
-        n.phase = "run"; n.locked = true;
-      } else {
-        n.acts.push({ a: "seek", pos: i.target + n.lead }, { a: "play" });
-        n.phase = "settle"; n.since = i.now;
-      }
+    if (i.ps === 1) {                       // playing (muted, so silent): do the ONE seek to where the host is by now, plus a lead
+      n.lead = Math.min(0.6, 0.3 + (i.now - s.since) / 10000);     // a slower load means a slower seek
+      n.acts.push({ a: "seek", pos: i.target + (i.hostPaused ? 0 : n.lead) });
+      if (i.hostPaused) { n.acts.push({ a: "pause" }, { a: "unmute" }); n.phase = "run"; n.locked = true; }
+      else { n.phase = "settle"; n.since = i.now; }
     }
   } else if (n.phase === "settle") {
-    if (i.ps === 1) { n.acts.push({ a: "fade" }); n.phase = "run"; n.since = i.now; }
+    if (i.ps === 1 && i.now - s.since > 700) { n.acts.push({ a: "fade" }); n.phase = "run"; n.since = i.now; }
   } else if (n.phase === "run") {
     var d = driftAction(i.cur - i.target);
     n.locked = Math.abs(i.cur - i.target) < 0.4;
@@ -92,7 +82,7 @@ button:disabled{opacity:.4;cursor:default}
 input[type=text]{width:100%;min-height:48px;padding:0 16px;border-radius:14px;border:1px solid transparent;background:var(--s1);outline:none}
 input[type=text]:focus{border-color:var(--ac)}
 .muted{color:var(--mu);font-size:14px}
-.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;color:var(--mu);font-size:13px;letter-spacing:.08em;text-transform:uppercase}
+.head{display:flex;justify-content:flex-start;gap:12px;align-items:center;margin-bottom:20px;color:var(--mu);font-size:13px;letter-spacing:.08em;text-transform:uppercase}
 .code{font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--ac)}
 .card{background:var(--s1);border-radius:20px;padding:20px;margin:12px 0}
 .stack>*+*{margin-top:12px}
@@ -131,7 +121,8 @@ li.row button.add{width:44px;padding:0;font-size:22px;line-height:1;background:v
 .off{color:var(--bad);font-size:14px;margin-top:8px}
 a{color:var(--ac)}
 #toast{position:fixed;left:16px;right:16px;bottom:16px;max-width:448px;margin:0 auto;background:var(--s2);padding:12px 16px;border-radius:14px;display:none;text-align:center}
-#yt-wrap{position:fixed;left:-9999px;top:0;width:200px;height:200px;overflow:hidden}
+#yt-wrap{position:fixed;right:2px;bottom:2px;width:24px;height:14px;overflow:hidden;border-radius:2px;pointer-events:none;z-index:1}
+#yt-wrap iframe{width:24px;height:14px;border:0}
 #yt-err{color:var(--bad);font-size:14px;margin-top:8px}
 body.term{background:#000;color:#d4d4d4;font:14px/1.25 ui-monospace,Menlo,Consolas,"DejaVu Sans Mono",monospace}
 body.term main{max-width:104ch;padding:12px}
@@ -432,7 +423,7 @@ const APP_JS = String.raw`
     $("b-listen").hidden = !canListen;
     $("vol").hidden = !canListen;
     if (!canListen) stopListening();
-    else if (!listening && !autoTried) { autoTried = true; startListening(); }
+    else if (!listening && !autoTried) { autoTried = true; startListening(); }      // the player is only made here (paused); playing waits for a tap
   }
 
   // what the box may do under the host's current rules (they arrive with every state frame, so a change shows at once)
@@ -557,7 +548,7 @@ const APP_JS = String.raw`
 
   // ---------- listen along ----------
   var player = null, playerReady = false, listening = false, curVid = "", loadedAt = 0, seekedAt = 0, apiLoading = false;
-  var driftTimer = 0, curRate = 1, autoTried = false, wantAudio = true, userMuted = false, userVol = 100;
+  var driftTimer = 0, curRate = 1, tapped = false, autoTried = false, wantAudio = true, userMuted = false, userVol = 100;
 
   function setPlayLabel() {
     var b = $("b-listen");
@@ -595,6 +586,7 @@ const APP_JS = String.raw`
 
   $("b-listen").onclick = function () {
     if (!listening) { userMuted = false; startListening(); return; }
+    if (!tapped) { $("tap").click(); return; }
     userMuted = !userMuted;
     try { if (userMuted) player.mute(); else if (join.phase === "run") { player.unMute(); player.setVolume(userVol); } } catch (e) {}
     setPlayLabel();
@@ -603,10 +595,20 @@ const APP_JS = String.raw`
     userVol = +$("vol").value;
     try { if (player && join.phase === "run") player.setVolume(userVol); } catch (e) {}
   };
+  // iOS (and in-app browsers) start audio only from a direct tap: playVideo() runs inside this click, then the sound comes in.
   $("tap").onclick = function () {
     $("tap").hidden = true;
-    join = { phase: "idle", since: 0, lead: 0.3, locked: false };       // start the join again, this time from a tap
-    try { if (player) { player.mute(); player.playVideo(); } } catch (e) {}
+    tapped = true;
+    join = { phase: "idle", since: 0, lead: 0.3, locked: false };
+    try {
+      if (player && playerReady && S && S.play && VID.test(S.play.vid || "")) {
+        curVid = S.play.vid;
+        player.mute();
+        player.loadVideoById({ videoId: curVid, startSeconds: Math.max(0, targetPos(S.play, relayNow())) });
+        player.playVideo();
+        join = { phase: "load", since: Date.now(), lead: 0.3, locked: false };
+      }
+    } catch (e) {}
   };
 
   function makePlayer() {
@@ -614,7 +616,9 @@ const APP_JS = String.raw`
     var vid = VID.test(S.play.vid || "") ? S.play.vid : undefined;
     player = new YT.Player("yt", {
       videoId: vid,
-      playerVars: { playsinline: 1, controls: 0, rel: 0, modestbranding: 1, disablekb: 1 },
+      width: 24, height: 14,
+      host: "https://www.youtube-nocookie.com",
+      playerVars: { playsinline: 1, controls: 0, rel: 0, fs: 0, disablekb: 1, modestbranding: 1, origin: location.origin },
       events: {
         onReady: function () { playerReady = true; curVid = vid || ""; loadedAt = Date.now(); },
         onAutoplayBlocked: function () { if (listening) $("tap").hidden = false; },
@@ -636,12 +640,6 @@ const APP_JS = String.raw`
     $("tap").hidden = true;
     setSync("can't play here");
     box.appendChild(document.createTextNode("This song can't play in the browser" + (c === 101 || c === 150 ? " (the owner turned off embedding)" : "") + ". It will pick up with the next song. "));
-    if (vid && VID.test(vid)) {
-      var a = el("a", "", "Open in YouTube Music");
-      a.href = "https://music.youtube.com/watch?v=" + vid;
-      a.target = "_blank"; a.rel = "noopener noreferrer";
-      box.appendChild(a);
-    }
     box.hidden = false;
   }
 
@@ -679,6 +677,10 @@ const APP_JS = String.raw`
     var target = targetPos(p, relayNow());
     var ps;
     try { ps = player.getPlayerState(); } catch (e) { return; }
+    if (!tapped) {                               // nothing plays before a tap; say so
+      if (VID.test(p.vid || "") && p.state !== "stopped") { $("tap").hidden = false; setSync("tap to start"); }
+      return;
+    }
     if (!VID.test(p.vid || "") || p.state === "stopped") {
       if (ps === 1 || ps === 3) player.pauseVideo();
       join.phase = "idle"; curVid = "";
@@ -797,7 +799,7 @@ const APP_JS = String.raw`
     var bw = Math.max(4, rw - 14), fill = dur ? Math.floor(bw * Math.min(1, pos / dur)) : 0;
     right.push([T(fmtTime(pos) + " [" + "=".repeat(Math.max(0, fill - 1)) + (fill ? ">" : "") + "-".repeat(bw - fill) + "] " + fmtTime(dur))]);
     var st = (p.state === "paused" ? "PAUSED" : p.state === "stopped" ? "STOPPED" : "PLAYING");
-    right.push([T(st + "   ", "g"), T(((S && S.host_online) === false ? "host offline   " : "")), T(join.phase === "run" && join.locked ? "in sync" : (listening ? "syncing..." : "not listening"), listening && join.phase === "run" && join.locked ? "g" : "y"),
+    right.push([T(st + "   ", "g"), T(((S && S.host_online) === false ? "host offline   " : "")), T(listening && !tapped ? "press space (or tap here) to start" : join.phase === "run" && join.locked ? "in sync" : (listening ? "syncing..." : "not listening"), listening && tapped && join.phase === "run" && join.locked ? "g" : "y"),
                 T(v.needed ? "   skip votes " + v.n + "/" + v.needed + (v.mine ? " (yours)" : "") : "")]);
     var q = (S && S.queue) || [], cur = curIndex();
     var nx = q[cur + 1];
@@ -888,6 +890,7 @@ const APP_JS = String.raw`
     } else if (e.key === "Escape") { term.input = null; $("tin").blur(); e.preventDefault(); }
     renderTerm();
   }
+  $("term").onclick = function () { if (listening && !tapped) $("b-listen").click(); };
   $("tin").oninput = function () { if (term.input !== null) { term.input = $("tin").value.slice(0, 120); renderTerm(); } };
   $("tin").onkeydown = termInputKey;
   document.addEventListener("keydown", function (e) {

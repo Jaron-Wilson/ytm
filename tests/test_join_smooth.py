@@ -13,7 +13,7 @@ const html = fs.readFileSync(process.argv[1], "utf8");
 const a = html.indexOf("function computeOffset"), b = html.indexOf("(function () {", a);
 const f = new Function(html.slice(a, b) + "; return {joinStep, driftAction, targetPos};")();
 const LAT = 300;
-let t = 0, seeks = 0, wrongAudible = 0;
+let t = 0, seeks = 0, wrongAudible = 0, pauses = 0;
 const host = { pos: 40, t: 0, state: "playing", dur: 300 };
 const P = { ps: -1, cur: 0, rate: 1, muted: true, vol: 100, ready_at: Infinity, want: "play", loading: false, seeking_until: 0 };
 const step = (ms) => { for (let i = 0; i < ms; i++) { t++; if (P.ps === 1) P.cur += P.rate / 1000; tickState(); } };
@@ -25,7 +25,7 @@ function tickState() {
 const player = {
   mute() { P.muted = true; }, unMute() { P.muted = false; }, setVolume(v) { P.vol = v; },
   loadVideoById(o) { P.cur = o.startSeconds; P.ps = 3; P.loading = true; P.ready_at = t + LAT; },
-  pauseVideo() { P.want = "pause"; if (P.ps === 1) P.ps = 2; },
+  pauseVideo() { pauses++; P.want = "pause"; if (P.ps === 1) P.ps = 2; },       // not used by a normal join: iOS only allows play from a tap
   playVideo() { P.want = "play"; if (P.ps === 2) P.ps = 1; },
   seekTo(p) { seeks++; P.cur = p; P.ps = 3; P.seekDone = t + LAT; },
   setPlaybackRate(r) { P.rate = r; },
@@ -48,7 +48,7 @@ for (let tick = 0; tick < 80; tick++) {                      // 20 s of 250 ms t
   }
 }
 const err = Math.abs(P.cur - f.targetPos(host, t));
-console.log(JSON.stringify({ seeks, phase: s.phase, locked: s.locked, err, wrongAudible }));
+console.log(JSON.stringify({ seeks, pauses, phase: s.phase, locked: s.locked, err, wrongAudible }));
 """
 
 
@@ -68,6 +68,7 @@ class JoinSmooth(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         res = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual(res["seeks"], 1, res)
+        self.assertEqual(res["pauses"], 0, res)            # play only starts from a tap, so a join never pauses and resumes
         self.assertEqual(res["phase"], "run")
         self.assertTrue(res["locked"], res)
         self.assertLess(res["err"], 0.5, res)
