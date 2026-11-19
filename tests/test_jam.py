@@ -1,0 +1,327 @@
+"""Jam: hub rules, follower drift, clock offset, and the HTTP routes against a local ytm-sync on another port.
+
+The HTTP tests start their own ytm_sync.py in a temp directory with its own token on 127.0.0.1; they never
+read or write the real sync settings or service."""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import ytm  # noqa: E402
+import ytm_jam  # noqa: E402
+from ytm_jam import Hub, JamError  # noqa: E402
+
+VID = "dQw4w9WgXcQ"
+VID2 = "aaaaaaaaaaa"
+
+
+class FakeClock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class Rules(unittest.TestCase):
+    def test_drift_bands(self):
+        self.assertEqual(ytm_jam.drift_action(10.1, 10.0), ("steady", 1.0))
+        k, v = ytm_jam.drift_action(10.5, 10.0)
+        self.assertEqual((k, v), ("speed", 0.97))           # ahead: slow down
+        k, v = ytm_jam.drift_action(9.5, 10.0)
+        self.assertEqual((k, v), ("speed", 1.03))           # behind: speed up
+        self.assertEqual(ytm_jam.drift_action(11.5, 10.0), ("seek", 10.0))   # more than 1 s: seek
+        self.assertEqual(ytm_jam.drift_action(8.9, 10.0), ("seek", 10.0))
+        self.assertEqual(ytm_jam.drift_action(9.0, 10.0), ("speed", 1.03))   # exactly 1 s is not over 1 s
+
+    def test_votes_needed(self):
+        self.assertEqual(ytm_jam.votes_needed(3, 0), 0)      # 0 = anyone may skip at once
+        self.assertEqual(ytm_jam.votes_needed(0, 50), 0)     # alone: nobody to vote
+        self.assertEqual(ytm_jam.votes_needed(1, 50), 1)
+        self.assertEqual(ytm_jam.votes_needed(2, 50), 2)     # more than half of 2 is both
+        self.assertEqual(ytm_jam.votes_needed(3, 50), 2)
+        self.assertEqual(ytm_jam.votes_needed(4, 50), 3)
+        self.assertEqual(ytm_jam.votes_needed(2, 100), 2)    # never more than the members
+
+    def test_expected_position_and_offset(self):
+        st = {"state": "playing", "pos": 30.0, "t": 100.0}
+        self.assertAlmostEqual(ytm_jam.expected_pos(st, 102.5), 32.5)
+        self.assertEqual(ytm_jam.expected_pos({"state": "paused", "pos": 30.0, "t": 100.0}, 200.0), 30.0)
+        self.assertAlmostEqual(ytm_jam.clock_offset(10.0, 10.2, 1005.1), 995.0)   # hub 1005.1 at local midpoint 10.1
+
+    def test_codes(self):
+        c = ytm_jam.new_code(set())
+        self.assertEqual(len(c), 6)
+        self.assertFalse(set(c) & set("01IOL"))
+        self.assertEqual(ytm_jam.norm_code(" abc-def "), "ABCDEF")
+
+
+class HubRules(unittest.TestCase):
+    def setUp(self):
+        self.clk = FakeClock()
+        self.hub = Hub(clock=self.clk)
+
+    def start_with_members(self, *names, vote=50):
+        code = self.hub.start("server", vote)["code"]
+        for n in names:
+            self.hub.join(n, code)
+            self.hub.accept("server", n)
+        return code
+
+    def publish(self, vid=VID, pos=0.0, state="playing", index=0, title="T"):
+        return self.hub.publish("server", {"vid": vid, "title": title, "index": index, "pos": pos, "state": state, "duration": 200})
+
+    def test_start_join_accept_and_views(self):
+        code = self.hub.start("server")["code"]
+        self.assertEqual(self.hub.status("server")["role"], "host")
+        j = self.hub.join("laptop", code)
+        self.assertEqual(j["role"], "pending")
+        self.assertEqual(self.hub.status("server")["pending"], ["laptop"])
+        self.assertEqual(self.hub.status("laptop")["role"], "pending")
+        self.hub.accept("server", "laptop")
+        v = self.hub.status("laptop")
+        self.assertEqual((v["role"], v["host"], v["code"]), ("member", "server", code))
+        self.assertEqual(self.hub.status("server")["members"], ["laptop"])
+
+    def test_join_unknown_code_and_non_host_cannot_accept(self):
+        with self.assertRaises(JamError) as e:
+            self.hub.join("pc", "NOPE00")
+        self.assertEqual(e.exception.code, 404)
+        code = self.hub.start("server")["code"]
+        self.hub.join("pc", code)
+        with self.assertRaises(JamError):
+            self.hub.accept("laptop", "pc")         # not the host
+        with self.assertRaises(JamError):
+            self.hub.accept("server", "laptop")     # never asked
+
+    def test_decline_gives_a_note_once(self):
+        code = self.hub.start("server")["code"]
+        self.hub.join("pc", code)
+        self.hub.decline("server", "pc")
+        v = self.hub.poll("pc", 0, 0)
+        self.assertEqual(v["role"], "none")
+        self.assertIn("declined", v["note"])
+        self.assertNotIn("note", self.hub.poll("pc", 0, 0))
+
+    def test_kick_and_leave(self):
+        code = self.start_with_members("laptop", "pc")
+        self.hub.kick("server", "pc")
+        self.assertEqual(self.hub.status("pc")["role"], "none")
+        self.hub.leave("laptop")
+        self.assertEqual(self.hub.status("laptop")["role"], "none")
+        self.assertEqual(self.hub.status("server")["members"], [])
+        self.assertIn(code, self.hub.jams)
+
+    def test_host_leaving_ends_the_jam_for_members(self):
+        code = self.start_with_members("laptop")
+        self.hub.end("server")
+        self.assertNotIn(code, self.hub.jams)
+        v = self.hub.status("laptop")
+        self.assertEqual(v["role"], "none")
+        self.assertIn("ended", v["note"])
+
+    def test_lock_blocks_members_not_host(self):
+        self.start_with_members("laptop")
+        self.hub.lock("server", True)
+        with self.assertRaises(JamError) as e:
+            self.hub.add("laptop", VID, "Song")
+        self.assertEqual(e.exception.code, 423)
+        self.hub.add("server", VID, "Host song")
+        self.hub.lock("server", False)
+        self.hub.add("laptop", VID2, "Member song")
+        q = self.hub.status("laptop")["queue"]
+        self.assertEqual([x["by"] for x in q], ["server", "laptop"])
+
+    def test_add_needs_membership_and_a_video_id(self):
+        with self.assertRaises(JamError) as e:
+            self.hub.add("stranger", VID, "x")
+        self.assertEqual(e.exception.code, 403)
+        self.start_with_members("laptop")
+        with self.assertRaises(JamError):
+            self.hub.add("laptop", "not an id", "x")
+
+    def test_skip_host_is_immediate_members_vote(self):
+        self.start_with_members("laptop", "pc")          # 2 members, vote 50 -> both must vote
+        self.publish(vid=VID)
+        r = self.hub.skip("laptop")
+        self.assertFalse(r["skipped"])
+        self.assertEqual((r["votes"], r["needed"]), (1, 2))
+        self.assertEqual(self.hub.status("laptop")["skip_seq"], 0)
+        r = self.hub.skip("pc")
+        self.assertTrue(r["skipped"])
+        self.assertEqual(self.hub.status("laptop")["skip_seq"], 1)
+        self.assertTrue(self.hub.skip("server")["skipped"])
+        self.assertEqual(self.hub.status("laptop")["skip_seq"], 2)
+
+    def test_skip_is_free_when_vote_is_zero(self):
+        self.start_with_members("laptop", "pc", vote=0)
+        self.publish(vid=VID)
+        self.assertTrue(self.hub.skip("pc")["skipped"])
+
+    def test_votes_reset_on_a_new_track(self):
+        self.start_with_members("laptop", "pc")
+        self.publish(vid=VID)
+        self.hub.skip("laptop")
+        self.publish(vid=VID2, index=1)
+        r = self.hub.skip("pc")
+        self.assertFalse(r["skipped"])                   # the earlier vote was for the old track
+        self.assertEqual(r["votes"], 1)
+
+    def test_publish_rules(self):
+        self.start_with_members("laptop")
+        with self.assertRaises(JamError):
+            self.hub.publish("laptop", {"vid": VID, "state": "playing"})   # members do not publish
+        rev = self.hub.rev
+        self.publish(vid=VID, pos=10.0)
+        self.assertGreater(self.hub.rev, rev)            # new track: members wake
+        rev = self.hub.rev
+        self.clk.t += 2
+        self.publish(vid=VID, pos=12.0)                  # steady playback: stored, nobody woken
+        self.assertEqual(self.hub.rev, rev)
+        self.clk.t += 2
+        self.publish(vid=VID, pos=60.0)                  # a jump of a minute: a seek, wake them
+        self.assertGreater(self.hub.rev, rev)
+        v = self.hub.status("laptop")
+        self.assertEqual(v["state"]["vid"], VID)
+        self.assertAlmostEqual(ytm_jam.expected_pos(v["state"], self.clk.t), 60.0)
+
+    def test_set_queue_keeps_adds_made_during_the_change(self):
+        self.start_with_members("laptop")
+        self.hub.set_queue("server", [{"id": VID, "title": "A"}, {"id": VID2, "title": "B"}], 0)
+        seen = len(self.hub.status("server")["queue"])     # host has seen 2
+        self.hub.add("laptop", "cccccccccc1", "C")         # a member adds while the host is changing its queue
+        self.hub.set_queue("server", [{"id": VID2, "title": "B"}], seen)
+        ids = [q["id"] for q in self.hub.status("server")["queue"]]
+        self.assertEqual(ids, [VID2, "cccccccccc1"])
+
+    def test_host_silent_ends_jam_and_member_timeout_removes(self):
+        code = self.start_with_members("laptop", "pc")
+        self.clk.t += ytm_jam.SEEN_TTL + 1
+        self.hub.poll("server", 0, 0)                    # host still polling: keeps the jam
+        self.assertEqual(self.hub.status("server")["members"], [])   # members silent: removed
+        self.assertIn(code, self.hub.jams)
+        self.clk.t += ytm_jam.HOST_TTL + 1
+        self.assertEqual(self.hub.status("laptop")["role"], "none")
+        self.assertNotIn(code, self.hub.jams)
+
+    def test_listing(self):
+        self.start_with_members("laptop")
+        self.publish(vid=VID, title="Song")
+        rows = self.hub.listing()
+        self.assertEqual(rows[0]["host"], "server")
+        self.assertEqual((rows[0]["members"], rows[0]["title"], rows[0]["state"]), (1, "Song", "playing"))
+
+    def test_poll_wakes_on_change_and_times_out(self):
+        self.hub = Hub()                                  # real clock for the waiting
+        code = self.hub.start("server")["code"]
+        since = self.hub.rev
+        t = threading.Timer(0.3, lambda: self.hub.join("pc", code))
+        t.start()
+        t0 = time.time()
+        v = self.hub.poll("server", since, 5)
+        t.join()
+        self.assertLess(time.time() - t0, 3)
+        self.assertEqual(v["pending"], ["pc"])
+        t0 = time.time()
+        self.hub.poll("laptop", self.hub.rev, 0.5)        # nothing changes: answers after the wait
+        self.assertGreaterEqual(time.time() - t0, 0.4)
+
+
+class DaemonHelpers(unittest.TestCase):
+    """The follower's queue merge rules are the hub's; these check the pure bits the daemon uses."""
+
+    def test_clean_queue_drops_bad_ids(self):
+        q = ytm_jam.clean_queue([{"id": VID, "title": "x"}, {"id": "bad"}, "junk"], "pc")
+        self.assertEqual(q, [{"id": VID, "title": "x", "by": "pc"}])
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class HttpRoutes(unittest.TestCase):
+    """A private ytm-sync on 127.0.0.1 with a temp config, data file and token."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = Path(cls.tmp.name)
+        cls.token = "t" * 32
+        (d / "sync.json").write_text(json.dumps({"token": cls.token}))
+        cls.port = free_port()
+        env = dict(os.environ, YTM_SYNC_DATA=str(d / "sync-data.json"))
+        cls.proc = subprocess.Popen([sys.executable, str(ROOT / "ytm_sync.py"), "--bind", "127.0.0.1", "--port", str(cls.port),
+                                     "--config", str(d / "sync.json")], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cls.cfg = {"url": f"http://127.0.0.1:{cls.port}", "token": cls.token, "device": "server"}
+        for _ in range(100):
+            try:
+                ytm.sync_req("GET", "/v1/jam/list", None, 1, cls.cfg)
+                break
+            except ytm.YtmError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("test sync service did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(5)
+        cls.tmp.cleanup()
+
+    def req(self, dev, method, path, body=None, timeout=6):
+        """The caller's device goes in the POST body or the query string, as the jam routes expect."""
+        if method == "POST":
+            body = dict(body or {}, device=dev)
+        elif "device=" not in path:
+            path += ("&" if "?" in path else "?") + "device=" + dev
+        return ytm.sync_req(method, path, body, timeout, dict(self.cfg, device=dev))
+
+    def test_full_flow_over_http(self):
+        code = self.req("server", "POST", "/v1/jam/start", {"vote": 50})["code"]
+        self.assertEqual(self.req("laptop", "POST", "/v1/jam/join", {"code": code.lower()})["role"], "pending")
+        self.assertEqual(self.req("server", "GET", "/v1/jam/status")["pending"], ["laptop"])
+        self.req("server", "POST", "/v1/jam/accept", {"member": "laptop"})
+        self.req("server", "POST", "/v1/jam/publish", {"vid": VID, "title": "T", "index": 0, "pos": 5.0, "state": "playing", "duration": 200})
+        v = self.req("laptop", "GET", f"/v1/jam/poll?since=0&wait=0")
+        self.assertEqual(v["role"], "member")
+        self.assertEqual(v["state"]["vid"], VID)
+        self.assertIn("now", v)
+        self.req("laptop", "POST", "/v1/jam/add", {"vid": VID2, "title": "Next"})
+        self.assertEqual(len(self.req("server", "GET", "/v1/jam/poll?since=0&wait=0")["queue"]), 1)
+        self.assertEqual(self.req("server", "POST", "/v1/jam/leave")["role"], "none")   # the host leaving ends it
+        self.assertEqual(self.req("laptop", "GET", "/v1/jam/status")["role"], "none")
+
+    def test_errors_are_readable_and_the_token_is_checked(self):
+        with self.assertRaises(ytm.YtmError) as e:
+            self.req("laptop", "POST", "/v1/jam/join", {"code": "ZZZZZZ"})
+        self.assertIn("no open jam", str(e.exception))
+        self.assertNotIn(self.token, str(e.exception))
+        bad = dict(self.cfg, token="x" * 32)
+        with self.assertRaises(ytm.YtmError):
+            ytm.sync_req("GET", "/v1/jam/list", None, 3, bad)
+        with self.assertRaises(ytm.YtmError) as e:
+            self.req("server", "GET", "/v1/jam/status?device=bad%21")
+
+    def test_jam_lines_for_views(self):
+        lines = ytm.jam_lines({"role": "none"}, "server")
+        self.assertIn("ytm jam start", lines[0])
+        lines = ytm.jam_lines({"role": "member", "code": "ABC234", "host": "server", "members": ["pc"], "state": {"title": "Song", "state": "playing", "pos": 65, "duration": 200},
+                               "queue": [], "vote": 50}, "pc")
+        self.assertIn("hosted by server", lines[0])
+        self.assertIn("1:05/3:20", lines[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

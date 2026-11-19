@@ -16,6 +16,8 @@ API (Authorization: Bearer <token>)
     PUT  /v1/external/<device>   the per-machine publisher (ytm_external.py) reports non-ytm media sessions
                                  (browser tabs, apps); GET /v1/sessions then also returns {"external": {...}}
     GET  /m?t=<token>            phone page (forms, no JS needed to use it)
+    /v1/jam/...                  Jam hub (ytm_jam.py): poll, status, list, and POST start, join, accept, decline,
+                                 kick, lock, publish, queue, add, skip, leave, end
 External sessions live in memory only and expire 45 s after the publisher last reported. Commands for a
 machine's publisher use the queue name "<device>.ext" (actions: pause, open, play_ext for ytm daemons).
 """
@@ -33,7 +35,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
+import ytm_jam
+
 LOCK = threading.Condition()
+HUB = ytm_jam.Hub()               # Jam state; has its own lock, so a long-poll never holds LOCK
 DEVICES: dict[str, dict] = {}     # name -> session
 EXTERNAL: dict[str, dict] = {}    # device -> {"seen": t, "sessions": [non-ytm media sessions]}, memory only
 CMDS: dict[str, list] = {}        # name -> [command]
@@ -583,6 +588,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_body(200, cards_html(tok, snap, card_items(snap)).encode(), "text/html; charset=utf-8")
         if not self.authed():
             return self.js({"error": "unauthorized"}, 401)
+        if u.path.startswith("/v1/jam/"):
+            return self.jam_get(u.path[8:], q)
         if u.path == "/v1/sessions":
             with LOCK:
                 return self.js(snapshot())
@@ -654,6 +661,8 @@ class H(BaseHTTPRequestHandler):
                 return self.page(tok, msg, bad)
         if not self.authed():
             return self.js({"error": "unauthorized"}, 401)
+        if u.path.startswith("/v1/jam/"):
+            return self.jam_post(u.path[8:], self.body())
         if u.path.startswith("/v1/cmd/") and NAME_RE.match(u.path[8:]):
             c = self.body()
             if c.get("action") not in ("pause", "play", "play_ext", "open", "pause_player", "ctl"):
@@ -674,6 +683,61 @@ class H(BaseHTTPRequestHandler):
                 push_cmd(u.path[8:], c)
             return self.js({"ok": True})
         self.js({"error": "not found"}, 404)
+
+    def jam_get(self, op: str, q: dict) -> None:
+        dev = (q.get("device") or [""])[0]
+        if op != "list" and not NAME_RE.match(dev):
+            return self.js({"error": "bad device"}, 400)
+        try:
+            if op == "poll":
+                return self.js(HUB.poll(dev, int((q.get("since") or ["0"])[0]), float((q.get("wait") or ["0"])[0])))
+            if op == "status":
+                return self.js(HUB.status(dev))
+            if op == "list":
+                return self.js({"jams": HUB.listing()})
+        except ValueError:
+            return self.js({"error": "bad number"}, 400)
+        self.js({"error": "not found"}, 404)
+
+    def jam_post(self, op: str, b: dict) -> None:
+        dev = str(b.get("device") or "")
+        if not NAME_RE.match(dev):
+            return self.js({"error": "bad device"}, 400)
+        member = str(b.get("member") or "")
+        try:
+            if op in ("accept", "decline", "kick") and not NAME_RE.match(member):
+                return self.js({"error": "bad member"}, 400)
+            if op == "start":
+                out = HUB.start(dev, int(b.get("vote", 50)))
+            elif op == "join":
+                out = HUB.join(dev, str(b.get("code") or ""))
+            elif op == "accept":
+                out = HUB.accept(dev, member)
+            elif op == "decline":
+                out = HUB.decline(dev, member)
+            elif op == "kick":
+                out = HUB.kick(dev, member)
+            elif op == "lock":
+                out = HUB.lock(dev, bool(b.get("on")))
+            elif op == "publish":
+                out = HUB.publish(dev, b)
+            elif op == "queue":
+                out = HUB.set_queue(dev, b.get("queue") or [], b.get("base", 0))
+            elif op == "add":
+                out = HUB.add(dev, str(b.get("vid") or ""), str(b.get("title") or ""))
+            elif op == "skip":
+                out = HUB.skip(dev)
+            elif op == "leave":
+                out = HUB.leave(dev)
+            elif op == "end":
+                out = HUB.end(dev)
+            else:
+                return self.js({"error": "not found"}, 404)
+        except ytm_jam.JamError as exc:
+            return self.js({"error": str(exc)}, exc.code)
+        except (TypeError, ValueError):
+            return self.js({"error": "bad request"}, 400)
+        self.js(out)
 
     def page_action(self, path: str, g) -> tuple[str, bool]:
         snap = snapshot()

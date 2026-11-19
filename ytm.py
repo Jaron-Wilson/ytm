@@ -54,6 +54,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
+
+import ytm_jam
 
 VERSION = "0.2.0"
 WIN = os.name == "nt"
@@ -1389,7 +1392,7 @@ async def daemon_main() -> None:
     pt = asyncio.create_task(pump())
     logger = HistoryLogger()
     side = [asyncio.create_task(sync_publisher(props)), asyncio.create_task(sync_commands()),
-            asyncio.create_task(yield_watcher(props)), asyncio.create_task(autoplay_loop(props)),
+            asyncio.create_task(yield_watcher(props)), asyncio.create_task(autoplay_loop(props)), asyncio.create_task(jam_loop(props)),
             asyncio.create_task(title_loop()), asyncio.create_task(levels_loop(props)),
             asyncio.create_task(history_loop(props, logger))]
     await proc.wait()
@@ -1679,7 +1682,13 @@ def sync_req(method: str, path: str, body: dict | None = None, timeout: float = 
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode() or "{}")
     except urllib.error.HTTPError as e:
-        raise YtmError("the sync service refused the request" + (" (wrong token?)" if e.code == 401 else f" (HTTP {e.code})")) from None
+        if e.code == 401:
+            raise YtmError("the sync service refused the request (wrong token?)") from None
+        try:
+            why = str(json.loads(e.read().decode() or "{}").get("error") or "")[:200]
+        except (OSError, ValueError, AttributeError):
+            why = ""
+        raise YtmError(why or f"the sync service refused the request (HTTP {e.code})") from None
     except (OSError, ValueError) as exc:
         raise YtmError(f"the sync service is unreachable ({getattr(exc, 'reason', None) or exc.__class__.__name__})") from None
 
@@ -1934,7 +1943,7 @@ async def autoplay_loop(props: dict) -> None:
         if props.get("fail"):
             was_active = False
             continue            # playback was stopped on purpose (no audio, runaway): do not refill
-        if not want or time.time() < RADIO["last_fail"] + 30 or not session_autoplay():
+        if not want or time.time() < RADIO["last_fail"] + 30 or not session_autoplay() or JAM["role"] == "member":
             continue
         try:
             n = await asyncio.to_thread(radio_refill)
@@ -2024,7 +2033,7 @@ async def yield_watcher(props: dict) -> None:
     while True:
         await asyncio.sleep(2)
         cfg = sync_cfg()
-        if not cfg:
+        if not cfg or jam_active():           # a jam: the other devices are the jam, not a reason to yield
             continue
         playing = not props.get("idle-active", True) and not props.get("pause")
         if playing and not was:
@@ -2077,6 +2086,307 @@ def cmd_yield(rest: list[str]) -> int:
     tmp.replace(SYNC_FILE)
     print(f"yield: {rest[0]}")
     return 0
+
+
+# ---------------------------------------------------------------- jam: several machines listen to the same track (rules in ytm_jam.py)
+
+JAM = {"role": "none", "rev": 0, "offset": 0.0, "seen": None, "view": {}, "tick": 0}   # role: none | pending | host | member
+JAM_SAVED = RUN / "jam-saved.json"   # a member's own queue and position, restored when it leaves the jam
+JAM_WAIT = 2.0
+
+
+def jam_active() -> bool:
+    """True while this player is hosting or following a jam (yield and radio stay out of the way)."""
+    return JAM["role"] in ("host", "member")
+
+
+def jam_latency() -> float:
+    try:
+        return float(setting_value("jam.latency")[0] or 0.0) / 1000.0
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
+def jam_local(props: dict) -> dict | None:
+    """This player's queue, index and playback (the same numbers the sync snapshot uses), or None if mpv does not answer."""
+    snap = build_snapshot(props)
+    if snap is None:
+        return None
+    cur = snap["queue"][snap["index"]] if snap["queue"] and snap["state"] != "stopped" else None
+    return {"queue": snap["queue"], "index": snap["index"], "state": snap["state"], "pos": float(snap["position"] or 0),
+            "dur": float(snap["duration"] or 0), "title": snap["title"], "vid": cur["id"] if cur else ""}
+
+
+def jam_host_step(props: dict, cfg: dict, view: dict) -> dict:
+    """Host: take members' adds into the local queue, post local queue changes, publish the playback. Returns the hub view."""
+    loc = jam_local(props)
+    if loc is None:
+        return view
+    local_ids = [q["id"] for q in loc["queue"]]
+    seen = JAM["seen"]
+    hub = list(view.get("queue") or [])
+    if seen is None or local_ids != seen:
+        r = sync_req("POST", "/v1/jam/queue", {"device": cfg["device"], "queue": loc["queue"], "base": len(seen or [])}, 5, cfg)
+        seen, hub = local_ids, list(r.get("queue") or hub)
+    hub_ids = [q["id"] for q in hub]
+    if len(hub_ids) > len(seen) and hub_ids[:len(seen)] == seen:
+        extra = hub[len(seen):]
+        if loc["state"] == "stopped" or not loc["queue"]:
+            start_session(hub, len(seen), 0.0, "", False, True)      # idle host: an add starts the jam
+        else:
+            load([{"id": q["id"], "url": watch_url(q["id"]), "title": q.get("title") or ""} for q in extra], "append", src="device")
+        seen = hub_ids
+    JAM["seen"] = seen
+    pub = sync_req("POST", "/v1/jam/publish", {"device": cfg["device"], "vid": loc["vid"], "title": loc["title"], "index": loc["index"],
+                                               "pos": loc["pos"], "state": loc["state"], "duration": loc["dur"]}, 5, cfg)
+    return pub
+
+
+def jam_follow(view: dict, props: dict) -> None:
+    """Member: play the host's queue and track, and keep the position within 1 s (small gaps are nudged by speed)."""
+    st = view.get("state") or {}
+    loc = jam_local(props)
+    if loc is None:
+        return
+    hub = list(view.get("queue") or [])
+    hub_ids = [q["id"] for q in hub]
+    local_ids = [q["id"] for q in loc["queue"]]
+    now_hub = time.time() + JAM["offset"]
+    host_playing = st.get("state") == "playing"
+    if hub_ids != local_ids:
+        if not hub_ids:
+            ipc(["stop"])
+            ipc(["playlist-clear"])
+            return
+        if local_ids and len(hub_ids) > len(local_ids) and hub_ids[:len(local_ids)] == local_ids:
+            load([{"id": q["id"], "url": watch_url(q["id"]), "title": q.get("title") or ""} for q in hub[len(local_ids):]], "append", src="device")
+        elif hub_ids:
+            start_session(hub, int(view.get("index") or 0), expected_pos(st, now_hub) + jam_latency(), "", False, False)
+            if not host_playing:
+                ipc(["set_property", "pause", True])
+            return
+    if hub_ids and local_ids == hub_ids and loc["index"] != int(view.get("index") or 0) and st.get("state") != "stopped":
+        ipc(["playlist-play-index", int(view.get("index") or 0)])
+    local_paused = bool(ipc(["get_property", "pause"]))
+    if host_playing and local_paused:
+        ipc(["set_property", "pause", False])
+    elif not host_playing and not local_paused and st.get("state") in ("paused", "stopped"):
+        ipc(["set_property", "pause", True])
+    if not host_playing or local_paused:
+        ipc(["set_property", "speed", 1.0])
+        return
+    target = expected_pos(st, now_hub) + jam_latency()
+    local = float(ipc(["get_property", "time-pos"]) or 0.0)
+    kind, val = drift_action(local, target)
+    if kind == "seek":
+        ipc(["seek", round(val, 2), "absolute"])
+        dlog(f"jam: seek to {val:.1f} (was {local:.1f})")
+    ipc(["set_property", "speed", val])
+
+
+def jam_save_own(props: dict) -> None:
+    """Keep the member's own queue before the jam replaces it, once per jam."""
+    if JAM_SAVED.exists():
+        return
+    loc = jam_local(props)
+    if loc and loc["queue"]:
+        save_json(JAM_SAVED, {"queue": loc["queue"], "index": loc["index"], "pos": loc["pos"]})
+
+
+def jam_restore_own() -> None:
+    saved = load_json(JAM_SAVED)
+    JAM_SAVED.unlink(missing_ok=True)
+    if isinstance(saved, dict) and saved.get("queue"):
+        start_session(saved["queue"], int(saved.get("index") or 0), float(saved.get("pos") or 0), "", False, True)
+        ipc(["set_property", "pause", True])
+        log_sync("jam: left, your own queue is back (paused)")
+
+
+def jam_apply_role(view: dict, props: dict) -> None:
+    role = view.get("role") or "none"
+    prev = JAM["role"]
+    if role != prev:
+        if prev == "member" and role != "member":
+            jam_restore_own()
+        if role == "member" and prev != "member":
+            jam_save_own(props)
+        if role == "host" or prev == "host":
+            JAM["seen"] = None
+        JAM["role"] = role
+        if role == "host":
+            log_sync(f"jam {view.get('code')}: you are hosting; the queue and the playback are shared")
+        elif role == "member":
+            log_sync(f"jam {view.get('code')}: following {view.get('host')}")
+        elif role == "pending":
+            log_sync(f"jam {view.get('code')}: waiting for {view.get('host') or 'the host'} to accept")
+        elif prev in ("host", "member"):
+            log_sync("jam: over")
+    if view.get("note"):
+        log_sync("jam: " + str(view["note"]))
+
+
+async def jam_loop(props: dict) -> None:
+    """Every 2 s (a long-poll, so changes arrive at once): a host publishes its playback and queue, a member follows
+    the host. The hub answers with this device's role, so a player that is not in a jam costs one idle poll."""
+    while True:
+        cfg = sync_cfg()
+        if not cfg:
+            JAM["role"] = "none"
+            await asyncio.sleep(10)
+            continue
+        try:
+            view = JAM["view"] or {}
+            if JAM["role"] == "host":
+                try:
+                    view = await asyncio.to_thread(jam_host_step, props, cfg, view)
+                    JAM["rev"] = int(view.get("rev") or JAM["rev"])
+                except YtmError as exc:       # e.g. the hub restarted and forgot the jam: the poll below says so
+                    log_sync(f"jam: publish failed ({exc})")
+            t0 = time.time()
+            view = await asyncio.to_thread(sync_req, "GET", f"/v1/jam/poll?device={quote(cfg['device'], safe='')}&since={JAM['rev']}&wait={JAM_WAIT}",
+                                           None, JAM_WAIT + 10, cfg)
+            t1 = time.time()
+        except YtmError:
+            await asyncio.sleep(5)
+            continue
+        JAM["offset"] = ytm_jam.clock_offset(t0, t1, float(view.get("now") or t1))
+        JAM["rev"], JAM["view"] = int(view.get("rev") or 0), view
+        try:
+            jam_apply_role(view, props)
+            if view.get("role") == "member":
+                await asyncio.to_thread(jam_follow, view, props)
+        except YtmError as exc:
+            log_sync(f"jam: {exc}")
+            await asyncio.sleep(3)
+        except (OSError, RuntimeError):
+            pass          # mpv is busy or not up yet; the next round tries again
+
+
+def jam_lines(view: dict, me: str) -> list[str]:
+    """The jam as plain lines (ytm jam status, and the J box in the viewer)."""
+    role = view.get("role") or "none"
+    if role == "none":
+        out = ["not in a jam. Host one with: ytm jam start"]
+    elif role == "pending":
+        out = [f"asked to join jam {view.get('code')} on {view.get('host') or 'the host'}; waiting for the host to accept"]
+    else:
+        host, members = view.get("host") or "?", list(view.get("members") or [])
+        out = [f"jam {view.get('code')}: {'you host it' if role == 'host' else 'hosted by ' + host}; "
+               f"listening: {', '.join([host] + members)} ({len(members) + 1} devices)"]
+        st = view.get("state") or {}
+        if st.get("vid") or st.get("title"):
+            out.append(f"now: {st.get('title') or st.get('vid')} ({st.get('state')}, {mmss(st.get('pos') or 0)}/{mmss(st.get('duration') or 0)})")
+        else:
+            out.append("now: nothing playing yet (start something on the host with ytm play)")
+        q = view.get("queue") or []
+        need = ytm_jam.votes_needed(len(members), int(view.get("vote") or 0))
+        out.append(f"queue: {len(q)} track(s), {'locked by the host' if view.get('locked') else 'anyone may add'}; "
+                   + ("anyone may skip" if need == 0 else f"skip needs {need} vote(s)"))
+        if role == "host" and view.get("pending"):
+            out.append("waiting for you to accept: " + ", ".join(view["pending"]) + "  (ytm jam accept <name>)")
+    if view.get("note"):
+        out.append("note: " + str(view["note"]))
+    return out
+
+
+def jam_status_lines() -> list[str]:
+    cfg = sync_cfg()
+    if not cfg:
+        return ["jam needs the sync service (ytm sync setup)"]
+    return jam_lines(sync_req("GET", "/v1/jam/status?device=" + quote(cfg["device"], safe=""), None, 4, cfg), cfg["device"])
+
+
+def jam_box_lines() -> list[str]:
+    try:
+        return jam_status_lines()
+    except YtmError as exc:
+        return [str(exc)]
+
+
+def cmd_jam(rest: list[str]) -> int:
+    sub = rest[0] if rest else "status"
+    args = rest[1:]
+    cfg = sync_cfg()
+    if not cfg:
+        raise YtmError(f"jam needs the sync service; set it up first (ytm sync setup). Settings file: {SYNC_FILE}")
+    me = cfg["device"]
+
+    def post(op: str, body: dict | None = None) -> dict:
+        return sync_req("POST", f"/v1/jam/{op}", dict(body or {}, device=me), 6, cfg)
+
+    if sub in ("status", "show"):
+        for line in jam_lines(sync_req("GET", "/v1/jam/status?device=" + quote(me, safe=""), None, 6, cfg), me):
+            print(line)
+        return 0
+    if sub == "start":
+        v = setting_value("jam.vote")[0]
+        vote = int(50 if v is None else v)
+        view = post("start", {"vote": vote})
+        print(f"jam {view.get('code')} started. Others ask to join with: ytm jam join {view.get('code')}")
+        print(f"accept them here with: ytm jam accept <name>   (skips: " + ("anyone at once" if vote == 0 else f"{vote}% of the others must vote") + ")")
+        if not daemon_alive():
+            print("note: ytm is not playing on this machine; start something with ytm play and the jam follows it")
+        return 0
+    if sub == "list" or (sub == "join" and not args):
+        jams = sync_req("GET", "/v1/jam/list", None, 6, cfg).get("jams") or []
+        if not jams:
+            if sub == "join":
+                raise YtmError("no open jam right now (the host starts one with: ytm jam start)")
+            print("no open jam")
+            return 0
+        for i, j in enumerate(jams, 1):
+            print(f"{i}. {j['code']}  hosted by {j['host']}  {j['members'] + 1} device(s)  " + (j["title"] + f" ({j['state']})" if j["title"] else "nothing playing"))
+        if sub == "list":
+            return 0
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise YtmError("usage: ytm jam join <code>   (or run this in a terminal to pick from the list above)")
+        pick = input("join which number (Enter to cancel): ").strip()
+        if not pick:
+            return 0
+        if not pick.isdigit() or not 1 <= int(pick) <= len(jams):
+            raise YtmError("not a number from the list")
+        args = [jams[int(pick) - 1]["code"]]
+    if sub == "join":
+        view = post("join", {"code": args[0]})
+        print(f"asked to join jam {view.get('code')} on {view.get('host')}. On {view.get('host')}, accept with: ytm jam accept {me}")
+        return 0
+    if sub in ("accept", "decline", "kick"):
+        if not args:
+            raise YtmError(f"usage: ytm jam {sub} <device>")
+        post(sub, {"member": args[0]})
+        print(f"{sub}ed {args[0]}" if sub != "decline" else f"declined {args[0]}")
+        return 0
+    if sub in ("lock", "unlock"):
+        post("lock", {"on": sub == "lock"})
+        print("queue locked: only the host adds songs" if sub == "lock" else "queue open: anyone in the jam may add songs")
+        return 0
+    if sub == "add":
+        if not args:
+            raise YtmError("usage: ytm jam add <search words, link or video id>")
+        hits = resolve(" ".join(args), 1)
+        if not hits:
+            raise YtmError("nothing found for that")
+        h = hits[0]
+        vid = h.get("id") or vid_of(h.get("url") or "")
+        if not vid:
+            raise YtmError("that has no video id")
+        title = f"{h.get('title') or vid}" + (f" - {h['artist']}" if h.get("artist") else "")
+        view = post("add", {"vid": vid, "title": title})
+        print(f"added to the jam queue: {title} ({len(view.get('queue') or [])} in the jam queue)")
+        return 0
+    if sub == "skip":
+        r = post("skip")
+        print("skipped" if r.get("skipped") else f"vote counted: {r.get('votes')} of {r.get('needed')} needed to skip")
+        return 0
+    if sub == "leave":
+        view = post("leave")
+        print("left the jam (if you were following, your own queue comes back, paused)" if view.get("role") == "none" else "left")
+        return 0
+    if sub == "end":
+        post("end")
+        print("jam ended")
+        return 0
+    raise YtmError("usage: ytm jam [start | join [code] | accept|decline|kick <device> | lock | unlock | add <song> | skip | leave | end | status | list]")
 
 
 def run_remote(c: dict) -> None:
@@ -2889,7 +3199,7 @@ def hint_line(panel: str, cols: int, disabled=(), color: bool = True) -> str:
 HELP_SECTIONS = [
     ("Everywhere", [("Space", "Play or pause"), ("+ -", "Volume up / down"), ("s", "Shuffle the upcoming tracks on / off"), ("Tab", "Next panel"), ("/", "Search"),
                     ("D F2", "Devices"), ("a", "Ask the AI for songs (Now playing and Queue panels)"), ("r Ctrl+L", "Redraw the screen"), ("[ ]", "Art darker / brighter (saved)"), ("?", "This help"), ("q", "Quit")]),
-    ("Now playing", [("n p", "Next / previous track"), ("< >", "Seek 10 s back / forward"), ("Left Right", "Seek (this panel)"), ("m M", "Mix from this track (M: add it to the end)"), ("t", "Take from another device")]),
+    ("Now playing", [("n p", "Next / previous track"), ("< >", "Seek 10 s back / forward"), ("Left Right", "Seek (this panel)"), ("m M", "Mix from this track (M: add it to the end)"), ("t", "Take from another device"), ("J", "Jam: who listens with you (not in the queue, where J moves down)")]),
     ("Queue", [("Up Down", "Select (or j k)"), ("Enter", "Jump to it"), ("d Del", "Remove"), (". Home", "Jump back to the current track (the list follows it by itself)"), ("K J", "Move up / down (or Shift+Up/Down)"), ("c", "Clear after / before / all upcoming"), ("m M", "Mix from the highlighted track (M: add to the end)")]),
     ("Search", [("/", "New search (Enter runs it, Esc cancels)"), ("Enter", "Play now"), ("a", "Add to the queue"), ("n", "Play next"), ("m", "Start a mix"), ("P A", "Ask answers: play all / add all to the queue"), ("Esc", "Close")]),
     ("Devices", [("Enter", "View that device (its keys then control it)"), ("Esc", "Back")]),
@@ -3421,6 +3731,11 @@ def overlays(grid: list, d: dict, color: bool) -> None:
         draw_box(grid, max(0, (rows - len(lines) - 2) // 2), max(0, (cols - w) // 2), w, "ytm keys", lines, None, color,
                  rounded=not d.get("mono_box"))
         return
+    if d.get("jam") is not None:
+        w = min(cols - 4, 90)
+        lines = [fit(x, w - 4) for x in d["jam"]] + ["", "J or Esc to close"]
+        draw_box(grid, max(0, (rows - len(lines) - 2) // 2), max(0, (cols - w) // 2), w, "jam", lines, None, color, rounded=not d.get("mono_box"))
+        return
     if d.get("panel") == "devices":
         rowsd = d.get("devices") or []
         w = min(cols - 2, 100)
@@ -3476,6 +3791,8 @@ class ViewState:
         self.pending: dict | None = None
         self.mix_n = 0
         self.help = False
+        self.jam_on = False             # the J box: the jam state and its members (J is move-down in the queue panel)
+        self.jam_lines: list[str] = []
         self.hscroll = 0
         self.redraw = False
         self.note_until = 0.0
@@ -3679,6 +3996,16 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
             V.hscroll += 1
         elif k in ("TAB", "ENTER"):
             pass
+        return False
+    if V.jam_on:
+        if k in ("ESC", "J"):
+            V.jam_on = False
+            return False
+        if k not in ("q", "Q", "CTRL_C"):
+            return False
+        V.jam_on = False
+    if k == "J" and V.panel != "queue":
+        V.jam_on, V.jam_lines = True, hooks["jam"]()
         return False
     if V.confirm:
         what, V.confirm = V.confirm, ""
@@ -4109,7 +4436,8 @@ def cmd_view(rest: list[str]) -> int:
 
     cur_rows: list[dict] = []
     hooks = {"search": start_search, "ask": start_ask, "playall": hook_playall, "take": hook_take, "taken_view": hook_taken_view, "view": hook_view, "mix": hook_mix, "mix_current": hook_mix_current, "play_account": hook_account,
-             "queue": lambda: cur_rows, "dev_rows": lambda: device_rows(V), "refresh": refresh_all, "redraw": lambda: setattr(V, "redraw", True), "art": hook_art}
+             "queue": lambda: cur_rows, "dev_rows": lambda: device_rows(V), "refresh": refresh_all, "redraw": lambda: setattr(V, "redraw", True), "art": hook_art,
+             "jam": jam_box_lines}
     try:
         while True:
             t0 = time.time()
@@ -4222,6 +4550,7 @@ def cmd_view(rest: list[str]) -> int:
             d["results"], d["query"], d["searching"], d["perr"] = V.results, V.query, V.searching, V.perr
             d["ask"], d["ask_title"], d["input_kind"] = V.is_ask, V.ask_title, V.input_kind
             d["input"], d["help"], d["confirm"], d["mix_n"] = V.input, V.help, V.confirm, V.mix_n
+            d["jam"] = V.jam_lines if V.jam_on else None
             if V.confirm == "clear" and cur_rows:
                 cu = next((i for i, r in enumerate(cur_rows) if r.get("current")), 0)
                 n_ = len(cur_rows)
@@ -4970,8 +5299,8 @@ CONFIG_KEYS: dict[str, tuple] = {
     "sync.token": ("sync", "token", _p_str, None, "secret shared with the sync service (ytm sync setup)", True),
     "yield": ("sync", "yield", _p_bool, True, "pause when another of your sessions starts playing", False),
     "jam.relay": ("config", "jam.relay", _p_url, None, "public jam relay address (Cloudflare Worker, see README)", False),
-    "jam.vote": ("config", "jam.vote", _p_int(1, 100), 50, "percent of a jam that must vote to skip a track (more than this share)", False),
-    "jam.latency": ("config", "jam.latency", _p_float(-2000, 2000), 0.0, "this machine's audio delay in milliseconds, added when following a jam", False),
+    "jam.vote": ("config", "jam.vote", _p_int(0, 100), 50, "jam skips: percent of the other members that must vote (0 = anyone skips at once)", False),
+    "jam.latency": ("config", "jam.latency", _p_float(-2000, 2000), 0.0, "jam: this machine's audio delay in ms (e.g. 150 for Bluetooth); the player runs that much ahead", False),
 }
 
 
@@ -6364,6 +6693,8 @@ SETTINGS (everything can be set from the command line; no file needs editing)
                                        art_contrast yield device.name sync.url sync.token ai.url ai.model ai.* jam.relay jam.vote jam.latency
   ytm ai setup [--from-env]            set up the AI gateway for ytm ask (asks for url, model and the token, hidden); ytm ai status | test | off
   ytm sync setup --url <address> [--device NAME] [--token-file F]      join your devices' sync service; ytm sync status | off
+  ytm jam start | join [code] | leave | status | end        listen together: one host, the others follow (same track, same position)
+                                       host: ytm jam accept|decline|kick <device>, lock | unlock, skip; anyone: add <song>, skip (a vote)
   ytm doctor            self-check of this machine (tools, audio output, player, sync service, publisher, yield)
   ytm yield [on|off]    pause when another of your sessions starts playing
   ytm autoplay [on|off] keep going with related tracks when the queue runs out
@@ -6377,7 +6708,7 @@ ALIASES = {"shuf": "shuffle", "shuff": "shuffle", "mv": "move", "skip": "next", 
 KNOWN = ["play", "queue", "search", "pause", "resume", "toggle", "next", "prev", "stop", "seek", "vol", "status", "list", "login", "lib",
          "playlists", "play-playlist", "playlist", "liked", "devices", "take", "send", "yield", "autoplay", "view", "help", "ff", "rw",
          "restart", "jump", "remove", "clear", "doctor", "p", "clip", "paste", "shuffle", "unshuffle", "shuf", "shuff", "move", "mv", "next-up", "skip", "back", "previous", "np", "now", "q", "pl", "viz", "library", "pause-all", "resume-all",
-         "ask", "mix", "history", "recap", "scrobble", "config", "ai", "sync"]
+         "ask", "mix", "history", "recap", "scrobble", "config", "ai", "sync", "jam"]
 
 
 def cmd_play_queue(cmd: str, rest: list[str]) -> int:
@@ -6745,6 +7076,8 @@ def dispatch(argv: list[str]) -> int:
         return sync_cmd(cmd_yield, argv)
     if cmd == "autoplay":
         return sync_cmd(lambda r: cmd_toggle_config(r, "autoplay", "keep playing related tracks when the queue runs out"), argv)
+    if cmd == "jam":
+        return sync_cmd(cmd_jam, argv)
     if cmd == "view":
         return cmd_view(rest)
     if cmd in ("config", "ai", "sync"):
