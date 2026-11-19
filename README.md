@@ -18,6 +18,10 @@ sign in. Use it for personal listening and respect the terms of the services inv
 - Yield: pauses itself when something else of yours starts playing (a browser tab, another device, your phone)
 - `ytm view`: a full screen ASCII viewer with album art and level bars
 - Pipe friendly: tab separated output, `--json`, `--ids`, reads from stdin
+- `ytm ask "<request>"`: an AI-made playlist, resolved against YouTube Music (needs an OpenAI compatible endpoint, off until configured)
+- `ytm mix`: start a mix from a seed track, refilled from YouTube Music's radio and marked `[mix]`
+- Play history, `ytm recap` of your own listening, Google Takeout import, optional scrobbling to your YouTube Music history
+- `ytm doctor`: a self-check of the machine (tools, audio, player, sync service, publisher, yield)
 
 ```mermaid
 flowchart TB
@@ -76,6 +80,9 @@ and talks to mpv over a named pipe (`\\.\pipe\ytm-mpv`).
     ytm view [--mono]                 the ASCII viewer (alias viz)
     ytm autoplay [on|off]             related tracks when the queue ends (default on)
     ytm yield [on|off]                pause when another session of yours starts playing (default on)
+    ytm play | ytm p                  with no argument: resume, or start the loaded queue, or point at another device's session
+    ytm doctor                        self-check of this machine
+    ytm ask | mix | history | recap | scrobble     see the sections below
 
 Numbers refer to your last `ytm search`. To search for a song whose title is a number use `ytm queue --search 3`. Text arguments are
 first matched against the titles of the last search, then searched afresh. With `--no-autoplay`, `ytm play` stops at the end of the
@@ -121,6 +128,81 @@ it prints. YouTube Music's internal API rejects OAuth tokens, so with this login
 With the sign-in, tracks show the channel name as the artist and no duration, deleted and private videos are skipped, and playlists
 shared by others are not listed (but `play-playlist <id or URL>` plays any you can open). While the consent screen is in "Testing"
 Google expires the token after 7 days; set the app to "In production" (no review needed for personal use) to avoid that.
+
+## Ask: an AI-made playlist
+
+    ytm ask "calm piano for studying" [--n 25] [--queue] [--dry] [--json] [--like-me] [--save "Name" [--yes]]
+
+The request goes to an OpenAI compatible chat completions endpoint that you configure; ask is off until you do, and says so in one
+line. Add an `ai` section to `config.json` in the ytm settings folder (`~/.config/ytm`, `%APPDATA%\ytm`; see `examples/ai.json.example`):
+
+    {"ai": {"url": "https://<host>/v1", "model": "<model name>", "token_env": "YTM_AI_TOKEN", "reasoning_effort": "none"}}
+
+`url` may be the base (`.../v1`) or the full `/chat/completions` address. The token comes from the environment variable named in
+`token_env`, or from `token_file` (a file holding just the token, or `KEY=VALUE` lines when `token_env` also names the key; a `url_env`
+key can be read from the same file). Neither the url nor the token is ever printed. `reasoning_effort` is only sent when set; the
+request times out after 60 s. The model is asked for strict JSON (a title and 15 to 30 `{title, artist}` items); invalid JSON gets one
+retry with a stricter prompt, then a one line error. Each suggestion is looked up with the no-login search, preferring an exact title
+and artist match; misses are skipped and counted. The numbered list is printed and then played (`--queue` appends instead, `--dry`
+only prints, `--json` and the other list flags print and do not play; the numbers work with `ytm play 3` afterwards).
+
+`--like-me` adds a sample of up to 40 of your liked songs (titles and artists) to the prompt. That sends those titles to the configured
+endpoint, and only there; it needs `ytm login` and ytm prints a note each time. `--save "Name"` makes a private playlist on your account:
+with the Google sign-in this uses the YouTube Data API (playlists.insert and playlistItems.insert cost 50 quota units each, so 20
+tracks cost 1050 of the 10000 daily units); ytm prints the estimate and requires `--yes` above 1000. With the browser-headers login
+it uses YouTube Music itself and no quota.
+
+## Mix
+
+    ytm mix "song name" | ytm mix 3 | ytm mix | ytm mix --artist "name"   [--dry]
+
+Plays the seed, then continues with YouTube Music's radio for it, topping the queue up as it goes; those tracks are marked `[mix]` in
+`ytm queue`, `ytm status` and the viewer. A number is a result of the last `ytm search`; no argument (or `current`) uses the track that
+plays now and keeps its position. `--artist` seeds from the artist's top songs (two public API calls). A mix keeps refilling even when
+autoplay is off.
+
+## History, recap and scrobbling
+
+The player logs every track it really plays (video id, title, artist, start, seconds heard, where it came from: search, playlist,
+radio, mix, ask or taken from a device) into `history.db` in the data folder. A play counts after 30 seconds of listening, or half the
+track if that is shorter. Pauses do not count. It is on by default.
+
+    ytm history [--since 7d|2026-08-01] [-n 50] [--json]     newest first, numbered
+    ytm history off | on | clear --yes
+    ytm history import <watch-history.json | takeout.zip>
+    ytm recap <range> [--top 40] [--dry] [--save "Name"] [--yes]
+    ytm recap --youtube [<number>]
+    ytm scrobble [on|off]
+
+`ytm recap` ranks tracks by listening time, then by play count, and plays the top of them. Ranges: `aug-nov`, `aug-nov 2025`, `nov`,
+`2026`, `last 30d`, `this month`, `last month`, `this year`, `2026-08-01..2026-09-30`. It always prints the date your history starts and
+says that it only covers plays through ytm (and imported history) since then: the history cannot know what you played in the YouTube
+Music app, in a browser or on your phone.
+
+To recap months before ytm started logging, import a Google Takeout export: choose "YouTube and YouTube Music", history, format
+JSON, and give ytm the `watch-history.json` (or the zip). Only entries marked YouTube Music are kept; repeats of one track within five
+minutes and re-imports are skipped. Takeout has no listening time, so each imported play counts as one typical track (3 minutes) in the
+ranking.
+
+`ytm recap --youtube` looks for YouTube Music's own recap playlists (names containing replay, recap or wrapped) in your library and home
+feed and lists or plays them. It needs the browser-headers login (`ytm login`); with only the Google sign-in it says so. YouTube Music
+publishes these around the end of the year, so there may be none to find; which of them ytmusicapi exposes is not under ytm's control.
+
+`ytm scrobble on` (off by default) reports each counted terminal play to your YouTube Music history (ytmusicapi `add_history_item`) so
+the app's history and recommendations reflect terminal listening. It needs the browser-headers login; with only the Google sign-in it
+explains why it cannot be enabled. Use it knowing it changes your account's recommendations.
+
+## Playback safety
+
+- Without an audio output (a server), `ytm take` and sends refuse with one line, and the viewer's `t` is off. Setting `YTM_AO` skips the check.
+- If tracks fail to start twice in a row (for example the audio device cannot be opened), or more than 6 start within 10 seconds, the
+  player stops, empties the queue, does not refill autoplay and shows the reason in `ytm status`, the viewer and `ytm devices`.
+- A take sets a short handoff lease on both devices: the yield rule is suspended during it and the device that was just taken from
+  refuses to take straight back (`ytm take --force` overrides). Taking what already plays here does nothing.
+- The daemon log (`daemon.log`, emptied above 1 MB) has a line per track start (video id), per end with its reason, per remote command
+  with its origin, and per take or yield decision. Titles are not logged.
+- After `ytm clear`, radio continues from the track that is playing (the last item of the live queue) and waits until that track is
+  within 30 seconds of ending.
 
 ## Resume on another device
 

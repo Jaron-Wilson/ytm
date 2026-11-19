@@ -141,7 +141,10 @@ class NoTracebackTests(unittest.TestCase):
              ["remove", "99"], ["clear"], ["search"], ["play"], ["queue", "-i"], ["status"], ["status", "--format"], ["status", "-q"], ["list"],
              ["take"], ["take", "nobody"], ["send"], ["send", "nobody"], ["devices"], ["devices", "--forget"], ["yield", "maybe"],
              ["autoplay", "maybe"], ["login", "--file", "/nonexistent"], ["playlist"], ["playlist", "3"], ["playlists"], ["liked"], ["lib"],
-             ["play-playlist"], ["next"], ["prev"], ["pause"], ["resume"], ["toggle"], ["stop"], ["restart"], ["skiip"], ["nonsense"], ["help"], ["doctor"], ["p"], ["play"]]
+             ["play-playlist"], ["next"], ["prev"], ["pause"], ["resume"], ["toggle"], ["stop"], ["restart"], ["skiip"], ["nonsense"], ["help"], ["doctor"], ["p"], ["play"],
+             ["ask"], ["ask", "calm music"], ["ask", "x", "--n"], ["mix"], ["mix", "current"], ["mix", "--artist"], ["history"], ["history", "clear"],
+             ["history", "import"], ["history", "import", "/nonexistent"], ["history", "--since", "soon"], ["recap"], ["recap", "soon"],
+             ["recap", "2026"], ["recap", "--youtube"], ["scrobble"], ["scrobble", "on"], ["scrobble", "maybe"]]
 
     def test_no_traceback(self):
         with tempfile.TemporaryDirectory() as d:

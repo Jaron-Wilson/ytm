@@ -1,0 +1,8 @@
+{
+  "ai": {
+    "url": "https://<your-openai-compatible-host>/v1",
+    "model": "<model name>",
+    "token_env": "YTM_AI_TOKEN",
+    "reasoning_effort": "none"
+  }
+}

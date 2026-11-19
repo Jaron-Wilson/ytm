@@ -27,6 +27,12 @@
     ytm skip | back | np | q              aliases: next, previous track (restarts the track after 3 s), status, list
     ytm yield [on|off]                    when another of your sessions starts playing (browser tab, other ytm device, your
                                           phone), pause this player; on by default (needs the sync service)
+    ytm ask "<request>" [--n 25] [--queue] [--dry] [--json] [--like-me] [--save "Name" [--yes]]
+                                          an AI-made playlist (needs an "ai" endpoint in config.json, off until set; see README)
+    ytm mix [<query | number | current>] [--artist <name>]   start a mix from a seed track, refilled from its YouTube Music radio
+    ytm history [--since 7d] [--json] | on | off | clear --yes | import <Takeout watch-history.json>
+    ytm recap <aug-nov | 2026 | last 30d | this month> [--top 40] [--dry] [--save "Name"]   a recap of your own plays, or --youtube
+    ytm scrobble [on|off]                 report terminal plays to your YouTube Music history (off by default; needs ytm login)
     ytm view [--mono]  (alias viz)        full-terminal live screen: ASCII album art, progress, queue, level bars; keys:
                                           space n p + - left right t q
 
@@ -219,14 +225,23 @@ class DataApi:
             pass  # read-only config: refresh again next time
 
     def get(self, path: str, **q) -> dict:
+        return self.call("GET", path, q)
+
+    def post(self, path: str, body: dict, **q) -> dict:
+        return self.call("POST", path, q, body)
+
+    def call(self, method: str, path: str, q: dict, body: dict | None = None) -> dict:
         import urllib.parse
         import urllib.request
         for attempt in (0, 1):
             if attempt or not self.tok.get("access_token") or int(self.tok.get("expires_at") or 0) - 60 < time.time():
                 self._refresh()
+            hdr = {"Authorization": "Bearer " + self.tok["access_token"], "Accept": "application/json"}
+            if body is not None:
+                hdr["Content-Type"] = "application/json"
             code, j = self._call(urllib.request.Request(
-                self.BASE + path + "?" + urllib.parse.urlencode(q),
-                headers={"Authorization": "Bearer " + self.tok["access_token"], "Accept": "application/json"}))
+                self.BASE + path + "?" + urllib.parse.urlencode(q), method=method, headers=hdr,
+                data=None if body is None else json.dumps(body).encode()))
             if code == 200:
                 return j
             if code != 401 or attempt:
@@ -278,6 +293,21 @@ class DataApi:
             out.append({"id": vid, "url": watch_url(vid), "title": song, "artist": art, "duration": "",
                         "orig_title": sn.get("title") or "", "orig_artist": owner})
         return out
+
+    def create_playlist(self, title: str, video_ids: list[str]) -> tuple[str, int]:
+        """A new PRIVATE playlist with these videos: playlists.insert (50 quota units) + playlistItems.insert per track (50 each)."""
+        pl = self.post("playlists", {"snippet": {"title": title, "description": "Made with ytm"}, "status": {"privacyStatus": "private"}},
+                       part="snippet,status")
+        pid, added = pl.get("id") or "", 0
+        if not pid:
+            raise YtmError("YouTube did not return the new playlist id")
+        for vid in video_ids:
+            try:
+                self.post("playlistItems", {"snippet": {"playlistId": pid, "resourceId": {"kind": "youtube#video", "videoId": vid}}}, part="snippet")
+            except YtmError as exc:
+                raise YtmError(f"the playlist {pid} was created but only {added} of {len(video_ids)} tracks were added: {exc}") from None
+            added += 1
+        return pid, added
 
     def count(self, playlist_id: str) -> int:
         j = self.get("playlistItems", part="id", playlistId=playlist_id, maxResults=1)
@@ -483,14 +513,15 @@ def find_playlist(pls: list[dict], name: str) -> dict:
     raise SystemExit(f"ytm: no playlist matching {name!r} (list them with: ytm playlists)")
 
 
-def play_items(items: list[dict], shuffle: bool = False, plist: str = "", autoplay: bool = True, quiet: bool = False) -> None:
+def play_items(items: list[dict], shuffle: bool = False, plist: str = "", autoplay: bool = True, quiet: bool = False,
+               src: str = "playlist") -> None:
     if not items:
         raise SystemExit("ytm: nothing to play")
     if shuffle:
         import random
         random.shuffle(items)
     ensure_daemon()
-    load(items, "replace", plist, shuffle, autoplay=autoplay)
+    load(items, "replace", plist, shuffle, autoplay=autoplay, src=src)
     ipc(["set_property", "pause", False])
     if not quiet:
         print(f"Playing {len(items)} tracks, first: {fmt(items[0])}")
@@ -843,8 +874,10 @@ def pause_reason() -> str:
     return "unknown: not ytm, MPRIS or the sync service (audio device change?)"
 
 
-def write_meta(items: list[dict], mode: str, plist: str, shuffle: bool, autoplay: bool | None = None) -> None:
-    """Remember titles and playlist id next to the player, so the sync snapshot can name the queue."""
+def write_meta(items: list[dict], mode: str, plist: str, shuffle: bool, autoplay: bool | None = None, src: str | None = None,
+               mix_seed: str | None = None) -> None:
+    """Remember titles and playlist id next to the player, so the sync snapshot can name the queue.
+    Also where each track came from (src: search, playlist, radio, mix, ask, device) for the play history and the viewer."""
     try:
         m = json.loads(META.read_text())
     except (OSError, ValueError):
@@ -855,20 +888,33 @@ def write_meta(items: list[dict], mode: str, plist: str, shuffle: bool, autoplay
         if vid and it.get("title"):
             t[vid] = f"{it['title']} - {it['artist']}" if it.get("artist") else it["title"]
     m["titles"] = dict(list(t.items())[-3000:])
+    info = m.get("info") if isinstance(m.get("info"), dict) else {}
+    srcs = m.get("src") if isinstance(m.get("src"), dict) else {}
+    for it in items:
+        vid = it.get("id") or vid_of(it.get("url", ""))
+        if vid and it.get("artist") and it.get("title"):
+            info[vid] = [it["title"], it["artist"]]
+        if vid and (it.get("src") or src):
+            srcs[vid] = it.get("src") or src
+    m["info"], m["src"] = dict(list(info.items())[-3000:]), dict(list(srcs.items())[-3000:])
     if mode == "replace":
         m["list"], m["shuffle"] = plist, shuffle
-        m["seen"], m["radio"] = [], []          # a new session: radio may repeat nothing played from here on
+        m["seen"], m["radio"], m["mix"] = [], [], []          # a new session: radio may repeat nothing played from here on
+        m["mix_seed"] = mix_seed or ""
     if autoplay is not None:
         m["autoplay"] = bool(autoplay)
     seen = [x for x in m.get("seen") or [] if isinstance(x, str)]
     radio = [x for x in m.get("radio") or [] if isinstance(x, str)]
+    mix = [x for x in m.get("mix") or [] if isinstance(x, str)]
     for it in items:
         vid = it.get("id") or vid_of(it.get("url", ""))
         if vid and vid not in seen:
             seen.append(vid)
         if vid and it.get("radio") and vid not in radio:
             radio.append(vid)
-    m["seen"], m["radio"] = seen[-500:], radio[-500:]
+        if vid and it.get("mix") and vid not in mix:
+            mix.append(vid)
+    m["seen"], m["radio"], m["mix"] = seen[-500:], radio[-500:], mix[-500:]
     try:
         RUN.mkdir(parents=True, exist_ok=True)
         META.write_text(json.dumps(m))
@@ -877,8 +923,8 @@ def write_meta(items: list[dict], mode: str, plist: str, shuffle: bool, autoplay
 
 
 def load(items: list[dict], mode: str, plist: str = "", shuffle: bool = False, start: tuple[int, float] | None = None,
-         autoplay: bool | None = None) -> None:
-    write_meta(items, mode, plist, shuffle, autoplay)
+         autoplay: bool | None = None, src: str | None = None, mix_seed: str | None = None) -> None:
+    write_meta(items, mode, plist, shuffle, autoplay, src, mix_seed)
     for i, it in enumerate(items):
         title = f"{it['title']} - {it['artist']}" if it.get("artist") else it["title"]
         m = mode if i == 0 else "append"
@@ -1072,13 +1118,16 @@ async def daemon_main() -> None:
                         import traceback
                         traceback.print_exc()
     pt = asyncio.create_task(pump())
+    logger = HistoryLogger()
     side = [asyncio.create_task(sync_publisher(props)), asyncio.create_task(sync_commands()),
             asyncio.create_task(yield_watcher(props)), asyncio.create_task(autoplay_loop(props)),
-            asyncio.create_task(title_loop())]
+            asyncio.create_task(title_loop()),
+            asyncio.create_task(history_loop(props, logger))]
     await proc.wait()
     pt.cancel()
     for t in side:
         t.cancel()
+    await asyncio.to_thread(logger.close)
     await asyncio.to_thread(publish_final, props)
     for f in (SOCK, PIDF, STATE):
         f.unlink(missing_ok=True)
@@ -1147,7 +1196,9 @@ def write_state(props: dict) -> None:
     d = {"status": status, "title": props.get("media-title") or "", "volume": props.get("volume"),
          "position": props.get("time-pos"), "duration": props.get("duration"),
          "index": props.get("playlist-pos"), "count": props.get("playlist-count"),
-         "radio": vid_of(str(props.get("path") or "")) in RADIO["ids"], "why": props.get("why") or "" if status == "paused" else "",
+         "radio": vid_of(str(props.get("path") or "")) in RADIO["ids"], "mix": vid_of(str(props.get("path") or "")) in RADIO["mix"],
+         "source": RADIO["src"].get(vid_of(str(props.get("path") or "")), ""),
+         "why": props.get("why") or "" if status == "paused" else "",
          "fail": props.get("fail") or "", "taken_at": props.get("taken_at") or 0, "mpris": bool(props.get("_mpris"))}
     kind, who = why_kind(d["why"]) if status == "paused" else ("", "")
     d["kind"], d["by"] = kind, who
@@ -1396,7 +1447,7 @@ def start_session(queue: list[dict], index: int, position: float, plist: str = "
     index = max(0, min(index, len(items) - 1))
     mark_pause("loading a session")
     ipc(["set_property", "pause", True])
-    load(items, "replace", plist, shuffle, start=(index, position), autoplay=autoplay)
+    load(items, "replace", plist, shuffle, start=(index, position), autoplay=autoplay, src="device")
     if index > 0:
         ipc(["playlist-play-index", index])
     ipc(["set_property", "pause", False])
@@ -1450,7 +1501,7 @@ async def sync_publisher(props: dict) -> None:
 CONFIG_FILE = AUTH_DIR / "config.json"   # {"autoplay": true}
 RADIO_BATCH = 20
 RADIO_LEAD = 30.0   # with nothing queued after the current track, radio is fetched when it is this close to ending (or on `next`)
-RADIO = {"ids": set(), "last_fail": 0.0}
+RADIO = {"ids": set(), "mix": set(), "src": {}, "last_fail": 0.0}
 
 
 def autoplay_enabled() -> bool:
@@ -1469,7 +1520,8 @@ def read_meta() -> dict:
 
 
 def session_autoplay() -> bool:
-    return autoplay_enabled() and read_meta().get("autoplay", True) is not False
+    m = read_meta()
+    return (autoplay_enabled() or bool(m.get("mix_seed"))) and m.get("autoplay", True) is not False
 
 
 def radio_pick(tracks: list[dict], seen: set, n: int = RADIO_BATCH) -> list[dict]:
@@ -1514,18 +1566,28 @@ def radio_seed(seen: list[str]) -> str:
 
 
 def radio_refill() -> int:
-    """Append a batch of related tracks after the last track of this session (starts playing when the player is idle)."""
+    """Append a batch of related tracks after the last track of this session (starts playing when the player is idle).
+    In a mix the batch comes from the radio of the mix's seed track first, and is marked [mix] instead of [radio]."""
     meta = read_meta()
     seen = [x for x in meta.get("seen") or [] if isinstance(x, str)]
     seed = radio_seed(seen)
     if not seed:
         return 0
+    mixseed = meta.get("mix_seed") if isinstance(meta.get("mix_seed"), str) else ""
     try:
-        items = radio_fetch(seed, set(seen))
+        items = radio_fetch(mixseed, set(seen)) if mixseed else []
+        if not items:
+            items = radio_fetch(seed, set(seen))
     except Exception as exc:  # noqa: BLE001 - network, API change: the caller prints one line
         raise YtmError(f"autoplay could not fetch related tracks ({exc.__class__.__name__})") from None
     if not items:
         raise YtmError("autoplay found no related tracks")
+    for it in items:
+        if mixseed:
+            it.pop("radio", None)
+            it["mix"], it["src"] = True, "mix"
+        else:
+            it["src"] = "radio"
     load(items, "append-play")
     return len(items)
 
@@ -1578,7 +1640,9 @@ async def title_loop() -> None:
 
 
 def mark_radio() -> None:
-    RADIO["ids"] = set(read_meta().get("radio") or [])
+    m = read_meta()
+    RADIO["ids"], RADIO["mix"] = set(m.get("radio") or []), set(m.get("mix") or [])
+    RADIO["src"] = m.get("src") if isinstance(m.get("src"), dict) else {}
 
 
 async def autoplay_loop(props: dict) -> None:
@@ -2436,7 +2500,9 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
             state = ("\x1b[36m" if color else "") + f"YIELDED to {d.get('by')}" + R
         elif d.get("fail"):
             state = ("\x1b[31m" if color else "") + "STOPPED: " + fit(str(d["fail"]), max(10, rw - 12)) + R
-        right.append(fit(f"{state}   vol {int(d.get('vol') or 0)}   track {(d.get('index') or 0) + 1}/{d.get('count') or 0}", rw))
+        src = d.get("source") or ("radio" if d.get("radio") else "")
+        tag = f"   [{src}]" if src in ("radio", "mix", "ask", "device", "playlist") else ""
+        right.append(fit(f"{state}   vol {int(d.get('vol') or 0)}   track {(d.get('index') or 0) + 1}/{d.get('count') or 0}{tag}", rw))
         right.append(DIM + fit("next: " + (d.get("next") or "(end of queue)"), rw) + R)
         right.append("")
         if bars is not None and d.get("kind") != "taken":
@@ -2712,7 +2778,8 @@ def status_text() -> str:
     pos, dur = d.get("position") or 0, d.get("duration") or 0
     word = {"taken": f"taken by {d.get('by')}", "yielded": f"yielded to {d.get('by')}"}.get(d.get("kind") or "", d["status"])
     return (f"{word}: {d['title']}  {int(pos) // 60}:{int(pos) % 60:02d}/{int(dur) // 60}:{int(dur) % 60:02d}"
-            f"  vol {int(d.get('volume') or 0)}  [{(d.get('index') or 0) + 1}/{d.get('count') or 0}]" + ("  [radio]" if d.get("radio") else "")
+            f"  vol {int(d.get('volume') or 0)}  [{(d.get('index') or 0) + 1}/{d.get('count') or 0}]" + ("  [radio]" if d.get("radio") else "") + ("  [mix]" if d.get("mix") else "")
+            + (f"  [{d['source']}]" if d.get("source") == "ask" else "")
             + (f"  (paused by {d['why']})" if d["status"] == "paused" and d.get("why") else ""))
 
 
@@ -3025,12 +3092,14 @@ def do_seek(arg: str) -> int:
 def queue_rows() -> list[dict]:
     meta = read_meta()
     radio, titles = set(meta.get("radio") or []), meta.get("titles") or {}
+    mixset, srcs = set(meta.get("mix") or []), meta.get("src") if isinstance(meta.get("src"), dict) else {}
     rows = []
     for i, e in enumerate(ipc(["get_property", "playlist"]) or []):
         vid = vid_of(e.get("filename") or "")
         full = e.get("title") or titles.get(vid) or e.get("filename") or ""
         t, a = split_title(full) if vid else (full, "")
-        rows.append({"n": i + 1, "id": vid, "title": t, "artist": a, "duration": "", "current": bool(e.get("current")), "radio": vid in radio})
+        rows.append({"n": i + 1, "id": vid, "title": t, "artist": a, "duration": "", "current": bool(e.get("current")), "radio": vid in radio,
+                     "mix": vid in mixset, "source": srcs.get(vid, "")})
     return rows
 
 
@@ -3039,7 +3108,8 @@ def cmd_queue_list(rest: list[str]) -> int:
     rows = queue_rows()
     emit_rows(rows, o, ("id", "title", "artist", "duration"),
               lambda r, i: ("> " if r["current"] else "  ") + f"{r['n']}. {r['title']}" + (f" - {r['artist']}" if r["artist"] else "")
-              + ("  [radio]" if r["radio"] else ""))
+              + ("  [radio]" if r["radio"] else "") + ("  [mix]" if r["mix"] else "")
+              + (f"  [{r['source']}]" if r["source"] == "ask" else ""))
     if sys.stdout.isatty() and not o["any"]:
         pos = next((i for i, r in enumerate(rows) if r["current"]), 0)
         left = (ipc(["get_property", "playtime-remaining"]) or 0) if rows else 0
@@ -3082,14 +3152,14 @@ def status_fields() -> dict:
     d = load_json(STATE) if daemon_alive() else None
     if not isinstance(d, dict):
         return {"state": "stopped" if daemon_alive() else "not running", "taken_by": "", "taken_at": 0, "fail": "", "title": "", "artist": "", "pos": "0:00", "dur": "0:00",
-                "vol": 0, "index": 0, "count": 0, "radio": False, "why": ""}
+                "vol": 0, "index": 0, "count": 0, "radio": False, "mix": False, "source": "", "why": ""}
     t, a = split_title(d.get("title") or "")
     st = d.get("status") or "stopped"
     kind = d.get("kind") or ""
     return {"state": kind if kind in ("taken", "yielded") else st, "taken_by": d.get("by") if kind == "taken" else "",
             "taken_at": d.get("taken_at") or 0 if kind == "taken" else 0, "fail": d.get("fail") or "", "title": t, "artist": a, "pos": tm(d.get("position") or 0), "dur": tm(d.get("duration") or 0),
             "vol": int(d.get("volume") or 0), "index": (d.get("index") or 0) + 1, "count": d.get("count") or 0,
-            "radio": bool(d.get("radio")), "why": d.get("why") or ""}
+            "radio": bool(d.get("radio")), "mix": bool(d.get("mix")), "source": d.get("source") or "", "why": d.get("why") or ""}
 
 
 def cmd_status(rest: list[str]) -> int:
@@ -3197,6 +3267,948 @@ def cmd_doctor(rest: list[str]) -> int:
     return 1 if bad[0] else 0
 
 
+# ---------------------------------------------------------------- history (local play log), recap, scrobble
+
+HIST_DB = HOME / "history.db"
+COUNT_AFTER = 30.0        # a play counts after this many seconds heard, or half the track when that is shorter
+UNKNOWN_SECONDS = 180.0   # imported plays have no listening time; recaps rank them as one typical track each
+
+
+def cfg_get(key: str, default=None):
+    try:
+        v = json.loads(CONFIG_FILE.read_text()).get(key, default)
+    except (OSError, ValueError, AttributeError):
+        return default
+    return v
+
+
+def cfg_set(key: str, value) -> None:
+    try:
+        cur = json.loads(CONFIG_FILE.read_text())
+        cur = cur if isinstance(cur, dict) else {}
+    except (OSError, ValueError):
+        cur = {}
+    cur[key] = value
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cur))
+
+
+def history_enabled() -> bool:
+    return cfg_get("history", True) is not False
+
+
+def hist_db():
+    import sqlite3
+    HOME.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(HIST_DB), timeout=10)
+    db.execute("CREATE TABLE IF NOT EXISTS plays (id INTEGER PRIMARY KEY, vid TEXT NOT NULL, title TEXT, artist TEXT, "
+               "started INTEGER NOT NULL, seconds REAL, dur REAL, source TEXT)")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS plays_uniq ON plays(vid, started)")
+    db.execute("CREATE INDEX IF NOT EXISTS plays_time ON plays(started)")
+    return db
+
+
+def hist_run(sql: str, args: tuple = (), many: list | None = None) -> list:
+    """One short transaction on the history database; returns the rows of a SELECT."""
+    import contextlib
+    with contextlib.closing(hist_db()) as db:
+        with db:
+            if many is not None:
+                db.executemany(sql, many)
+                return []
+            cur = db.execute(sql, args)
+            return cur.fetchall() if cur.description else []
+
+
+class PlayTracker:
+    """Decides what counts as a play. Pure logic: update() gets the clock and the player state once a second and
+    returns events ("count", rec) when a track has been heard long enough and ("end", rec) when it is over.
+    Time only accrues while the player is really playing (not paused, not idle)."""
+
+    def __init__(self) -> None:
+        self.cur: dict | None = None
+
+    @staticmethod
+    def threshold(dur) -> float:
+        try:
+            d = float(dur or 0)
+        except (TypeError, ValueError):
+            d = 0.0
+        return min(COUNT_AFTER, d / 2) if d >= 2 else COUNT_AFTER
+
+    def update(self, now: float, vid: str, active: bool, playing: bool, dur=None) -> list[tuple[str, dict]]:
+        ev: list[tuple[str, dict]] = []
+        if self.cur and (not active or vid != self.cur["vid"]):
+            ev.append(("end", self.cur))
+            self.cur = None
+        if active and vid and self.cur is None:
+            self.cur = {"vid": vid, "since": now, "last": now, "heard": 0.0, "dur": 0.0, "counted": False, "row": None, "flushed": now}
+        c = self.cur
+        if c:
+            if playing:
+                c["heard"] += max(0.0, min(now - c["last"], 5.0))
+            c["last"] = now
+            if dur:
+                c["dur"] = float(dur)
+            if not c["counted"] and c["heard"] >= self.threshold(c["dur"]):
+                c["counted"] = True
+                ev.append(("count", c))
+        return ev
+
+
+class HistoryLogger:
+    """Runs in the daemon: logs every counted play into history.db (when history is on) and scrobbles it (when scrobble is on)."""
+
+    def __init__(self) -> None:
+        self.t = PlayTracker()
+        self.warned = False
+
+    def info(self, vid: str, props: dict) -> tuple[str, str, str]:
+        meta = read_meta()
+        title = artist = ""
+        pair = (meta.get("info") or {}).get(vid) if isinstance(meta.get("info"), dict) else None
+        if isinstance(pair, list) and len(pair) == 2:
+            title, artist = str(pair[0]), str(pair[1])
+        else:
+            full = (meta.get("titles") or {}).get(vid) or str(props.get("media-title") or "")
+            title, artist = split_title(full)
+        srcs = meta.get("src") if isinstance(meta.get("src"), dict) else {}
+        return title, artist, str(srcs.get(vid) or "search")
+
+    def tick(self, props: dict, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        vid = vid_of(str(props.get("path") or ""))
+        active = bool(vid) and not props.get("idle-active", True)
+        playing = active and not props.get("pause")
+        for kind, rec in self.t.update(now, vid, active, playing, props.get("duration")):
+            if kind == "count":
+                self.counted(rec, props)
+            elif rec.get("row") is not None:
+                self.flush(rec)
+        c = self.t.cur
+        if c and c.get("row") is not None and now - c["flushed"] >= 10:
+            c["flushed"] = now
+            self.flush(c)
+
+    def counted(self, rec: dict, props: dict) -> None:
+        title, artist, src = self.info(rec["vid"], props)
+        if history_enabled():
+            try:
+                hist_run("INSERT OR IGNORE INTO plays (vid, title, artist, started, seconds, dur, source) VALUES (?,?,?,?,?,?,?)",
+                         (rec["vid"], title, artist, int(rec["since"]), rec["heard"], rec["dur"] or None, src))
+                rows = hist_run("SELECT id FROM plays WHERE vid=? AND started=?", (rec["vid"], int(rec["since"])))
+                rec["row"] = rows[0][0] if rows else None
+            except Exception as exc:  # noqa: BLE001 - a full disk must not stop playback
+                self.complain(f"history could not be written ({exc.__class__.__name__})")
+        if cfg_get("scrobble", False) is True and BROWSER_FILE.is_file():
+            threading.Thread(target=self.scrobble, args=(rec["vid"],), daemon=True).start()
+
+    def flush(self, rec: dict) -> None:
+        try:
+            hist_run("UPDATE plays SET seconds=?, dur=COALESCE(?, dur) WHERE id=?", (rec["heard"], rec["dur"] or None, rec["row"]))
+        except Exception as exc:  # noqa: BLE001
+            self.complain(f"history could not be updated ({exc.__class__.__name__})")
+
+    def scrobble(self, vid: str) -> None:
+        try:
+            yt = browser_yt()
+            yt.add_history_item(yt.get_song(vid))
+        except Exception as exc:  # noqa: BLE001 - expired headers, network: say it once, keep playing
+            self.complain(f"scrobble to YouTube Music failed ({exc.__class__.__name__}); headers may have expired, run: ytm login")
+
+    def complain(self, msg: str) -> None:
+        if not self.warned:
+            self.warned = True
+            print("ytm:", msg, flush=True)
+
+    def close(self) -> None:
+        for kind, rec in self.t.update(time.time(), "", False, False):
+            pass
+        c = self.t.cur
+        if c and c.get("row") is not None:
+            self.flush(c)
+
+
+async def history_loop(props: dict, lg: HistoryLogger) -> None:
+    while True:
+        await asyncio.sleep(1)
+        try:
+            await asyncio.to_thread(lg.tick, props)
+        except Exception as exc:  # noqa: BLE001
+            lg.complain(f"history logger error ({exc.__class__.__name__})")
+
+
+def take_value(rest: list[str], *flags: str) -> tuple[str | None, list[str]]:
+    """Remove `--flag value` from rest; (value or None, remaining)."""
+    for fl in flags:
+        if fl in rest:
+            i = rest.index(fl)
+            if i + 1 >= len(rest):
+                raise SystemExit(f"ytm: {fl} needs a value")
+            return rest[i + 1], rest[:i] + rest[i + 2:]
+    return None, rest
+
+
+def take_flag(rest: list[str], *flags: str) -> tuple[bool, list[str]]:
+    hit = any(f in rest for f in flags)
+    return hit, [a for a in rest if a not in flags]
+
+
+def note(o: dict, msg: str) -> None:
+    """A context line: on stdout for a person at a terminal, on stderr when the output is for a pipe."""
+    print(msg, file=sys.stdout if (sys.stdout.isatty() and not o.get("any")) else sys.stderr)
+
+
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+
+
+def local_ts(y: int, m: int = 1, d: int = 1) -> float:
+    from datetime import datetime
+    return datetime(y, m, d).timestamp()
+
+
+def month_end_ts(y: int, m: int) -> float:
+    return local_ts(y + (m == 12), 1 if m == 12 else m + 1, 1)
+
+
+def month_num(word: str) -> int | None:
+    w = word.lower()
+    if len(w) >= 3:
+        for i, name in enumerate(MONTHS):
+            if name.startswith(w):
+                return i + 1
+    return None
+
+
+def parse_since(text: str, now: float | None = None) -> float:
+    """`7d`, `2w`, `3m` (30 days each), `1y`, `12h` or a date (2026-08-01) as a timestamp."""
+    import re
+    from datetime import datetime
+    now = time.time() if now is None else now
+    t = text.strip().lower()
+    m = re.fullmatch(r"(\d+)\s*(h|d|w|m|y)", t)
+    if m:
+        return now - int(m.group(1)) * {"h": 3600, "d": 86400, "w": 7 * 86400, "m": 30 * 86400, "y": 365 * 86400}[m.group(2)]
+    try:
+        return datetime.strptime(t, "%Y-%m-%d").timestamp()
+    except ValueError:
+        raise YtmError(f"cannot read {text!r} as a date or span; use 2026-08-01, 7d, 2w, 3m or 1y") from None
+
+
+def parse_range(text: str, now: float | None = None) -> tuple[float, float, str]:
+    """(start, end, label) for aug-nov, aug-nov 2025, nov, 2026, last 30d, this month, last month, this year, today,
+    2026-08-01..2026-09-30, or a bare date (that day until now). End is exclusive."""
+    import re
+    from datetime import datetime
+    now = time.time() if now is None else now
+    dt = datetime.fromtimestamp(now)
+    t = re.sub(r"\s+", " ", text.strip().lower())
+    label = t
+    if t in ("today",):
+        return local_ts(dt.year, dt.month, dt.day), now + 1, label
+    if t == "this month":
+        return local_ts(dt.year, dt.month), now + 1, label
+    if t == "last month":
+        y, m = (dt.year - 1, 12) if dt.month == 1 else (dt.year, dt.month - 1)
+        return local_ts(y, m), month_end_ts(y, m), label
+    if t == "this year":
+        return local_ts(dt.year), now + 1, label
+    if t == "last year":
+        return local_ts(dt.year - 1), local_ts(dt.year), label
+    if t in ("all", "all time", "everything"):
+        return 0.0, now + 1, label
+    m = re.fullmatch(r"(?:last |past )?(\d+) ?(d|day|days|w|week|weeks|m|month|months|y|year|years)", t)
+    if m:
+        return now - int(m.group(1)) * {"d": 86400, "w": 7 * 86400, "m": 30 * 86400, "y": 365 * 86400}[m.group(2)[0]], now + 1, label
+    m = re.fullmatch(r"(\d{4})", t)
+    if m:
+        y = int(m.group(1))
+        return local_ts(y), local_ts(y + 1), label
+    m = re.fullmatch(r"([a-z]{3,9}) ?(?:-|to|\.\.) ?([a-z]{3,9})(?: (\d{4}))?", t)
+    if m and month_num(m.group(1)) and month_num(m.group(2)):
+        sm, em = month_num(m.group(1)), month_num(m.group(2))
+        ey = int(m.group(3)) if m.group(3) else (dt.year if em <= dt.month else dt.year - 1)
+        sy = ey if sm <= em else ey - 1
+        return local_ts(sy, sm), month_end_ts(ey, em), label
+    m = re.fullmatch(r"([a-z]{3,9})(?: (\d{4}))?", t)
+    if m and month_num(m.group(1)):
+        mo = month_num(m.group(1))
+        y = int(m.group(2)) if m.group(2) else (dt.year if mo <= dt.month else dt.year - 1)
+        return local_ts(y, mo), month_end_ts(y, mo), label
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\d) ?(?:\.\.|to) ?(\d{4}-\d\d-\d\d)", t)
+    if m:
+        try:
+            return parse_since(m.group(1)), parse_since(m.group(2)) + 86400, label
+        except YtmError:
+            pass
+    if re.fullmatch(r"\d{4}-\d\d-\d\d", t):
+        return parse_since(t), now + 1, label
+    raise YtmError(f"cannot read {text!r} as a time range. Try: aug-nov, 2026, last 30d, this month, last month, this year, 2026-08-01..2026-09-30")
+
+
+def history_start() -> float | None:
+    rows = hist_run("SELECT MIN(started) FROM plays")
+    return float(rows[0][0]) if rows and rows[0][0] is not None else None
+
+
+def day_str(ts: float) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def stamp_str(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def coverage_line() -> str:
+    st = history_start()
+    if st is None:
+        return "The play history is empty."
+    return (f"Your history starts {day_str(st)}. It only covers plays through ytm (and imported history) since then, "
+            "not what you played in the YouTube Music app or elsewhere.")
+
+
+def cmd_history(rest: list[str]) -> int:
+    sub = rest[0] if rest else ""
+    if sub in ("on", "off"):
+        cfg_set("history", sub == "on")
+        print(f"history: {sub}" + (" (the player logs each track it plays; restart the player once to start logging)" if sub == "on" and daemon_alive() else ""))
+        return 0
+    if sub == "clear":
+        if "--yes" not in rest:
+            raise YtmError("this deletes your whole play history; run: ytm history clear --yes")
+        n = hist_run("SELECT COUNT(*) FROM plays")[0][0]
+        hist_run("DELETE FROM plays")
+        print(f"cleared {n} plays")
+        return 0
+    if sub == "import":
+        if len(rest) < 2:
+            raise YtmError("usage: ytm history import <watch-history.json from Google Takeout>")
+        return history_import(" ".join(rest[1:]))
+    o, rest = out_opts(rest)
+    since, rest = take_value(rest, "--since")
+    lim, rest = take_value(rest, "-n", "--limit")
+    if rest:
+        raise YtmError(f"unknown history option {rest[0]!r}; use: ytm history [--since 7d|2026-08-01] [-n 50] [--json], on, off, clear --yes, import <file>")
+    try:
+        limit = int(lim) if lim else 50
+    except ValueError:
+        raise YtmError("-n needs a number") from None
+    t0 = parse_since(since) if since else 0.0
+    rows = [{"id": r[0], "title": r[1] or "?", "artist": r[2] or "", "started": stamp_str(r[3]), "at": r[3], "seconds": int(r[4] or 0),
+             "source": r[5] or "", "duration": ""}
+            for r in hist_run("SELECT vid, title, artist, started, seconds, source FROM plays WHERE started>=? ORDER BY started DESC LIMIT ?", (t0, limit))]
+    for i, r in enumerate(rows):
+        r["n"] = i + 1
+    if not rows:
+        note(o, "No plays logged" + (" since then" if since else " yet") + ("" if history_enabled() else " (history is off: ytm history on)")
+             + ". " + coverage_line())
+        return 1
+    remember_search("history", [dict(r) for r in rows])
+    emit_rows(rows, o, ("id", "title", "artist", "started", "seconds", "source"),
+              lambda r, i: f"{r['n']:>3}. {r['title']}" + (f" - {r['artist']}" if r["artist"] else "") +
+              f"   {r['started']}  {mmss(r['seconds']) if r['seconds'] else 'imported'}  [{r['source']}]")
+    if not history_enabled():
+        print("history is off (ytm history on)", file=sys.stderr)
+    return 0
+
+
+def _utc_ts(iso: str) -> int | None:
+    import calendar
+    import re
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)", str(iso or ""))
+    if not m:
+        return None
+    return calendar.timegm(tuple(int(x) for x in m.groups()) + (0, 0, 0))
+
+
+def takeout_rows(data) -> tuple[list[tuple], int]:
+    """(vid, title, artist, started) for the YouTube Music entries of a Takeout watch-history list, and how many other entries there were."""
+    if not isinstance(data, list):
+        raise YtmError("that file is not a Takeout watch-history list (a JSON array)")
+    out, other = [], 0
+    for e in data:
+        if not isinstance(e, dict):
+            continue
+        if str(e.get("header") or "").strip().lower() != "youtube music":
+            other += 1
+            continue
+        vid = vid_of(str(e.get("titleUrl") or ""))
+        ts = _utc_ts(e.get("time"))
+        if not vid or ts is None:
+            continue
+        title = str(e.get("title") or "").strip()
+        title = title[len("Watched "):] if title.startswith("Watched ") else title
+        subs = e.get("subtitles")
+        artist = str((subs[0] or {}).get("name") or "") if isinstance(subs, list) and subs and isinstance(subs[0], dict) else ""
+        out.append((vid, title, artist.removesuffix(" - Topic"), ts))
+    return out, other
+
+
+def history_import(path: str) -> int:
+    p = Path(path).expanduser()
+    try:
+        if p.suffix.lower() == ".zip":
+            import zipfile
+            with zipfile.ZipFile(p) as z:
+                names = [n for n in z.namelist() if re.search(r"watch-history.*\.json$", n)]
+                if not names:
+                    raise YtmError("no watch-history JSON in that zip (in Takeout choose YouTube and YouTube Music, history, format JSON)")
+                raw = z.read(names[0])
+        else:
+            raw = p.read_bytes()
+    except OSError as exc:
+        raise YtmError(f"could not read that file: {exc.strerror or exc.__class__.__name__}") from None
+    except Exception as exc:  # noqa: BLE001 - a damaged zip
+        if isinstance(exc, YtmError):
+            raise
+        raise YtmError(f"could not open that file ({exc.__class__.__name__})") from None
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except ValueError:
+        raise YtmError("that file is not JSON; in Google Takeout choose the JSON format for YouTube history (not HTML)") from None
+    rows, other = takeout_rows(data)
+    added = 0
+    import contextlib
+    with contextlib.closing(hist_db()) as db:
+        with db:
+            for vid, title, artist, ts in rows:
+                near = db.execute("SELECT 1 FROM plays WHERE vid=? AND started BETWEEN ? AND ? LIMIT 1", (vid, ts - 300, ts + 300)).fetchone()
+                if near:
+                    continue
+                db.execute("INSERT OR IGNORE INTO plays (vid, title, artist, started, seconds, dur, source) VALUES (?,?,?,?,NULL,NULL,'import')",
+                           (vid, title, artist, ts))
+                added += 1
+    print(f"Imported {added} plays ({len(rows)} YouTube Music entries in the file, {len(rows) - added} already known or repeats within 5 minutes, "
+          f"{other} other YouTube entries ignored).")
+    print(coverage_line())
+    return 0
+
+
+def cmd_scrobble(rest: list[str]) -> int:
+    if not rest:
+        print("scrobble: " + ("on" if cfg_get("scrobble", False) is True else "off") +
+              " (report terminal plays to your YouTube Music history; needs ytm login (browser headers); ytm scrobble on|off)")
+        return 0
+    if rest[0] not in ("on", "off"):
+        raise YtmError("usage: ytm scrobble [on|off]")
+    if rest[0] == "on" and not BROWSER_FILE.is_file():
+        if has_oauth():
+            raise YtmError("scrobbling needs the browser-headers login: YouTube Music's history can only be written with it, and the Google sign-in "
+                           "(OAuth) is rejected there. Run: ytm login   then: ytm scrobble on")
+        raise YtmError("scrobbling needs your account. Run: ytm login (browser headers), then: ytm scrobble on")
+    cfg_set("scrobble", rest[0] == "on")
+    print(f"scrobble: {rest[0]}" + (" (each counted play is added to your YouTube Music history; restart the player to start)" if rest[0] == "on" else ""))
+    return 0
+
+
+def recap_rows(start: float, end: float, top: int) -> tuple[list[dict], int, int]:
+    """(top rows ranked by listening time then play count, tracks in range, plays in range)."""
+    q = ("SELECT vid, MAX(title), MAX(artist), SUM(COALESCE(seconds, ?)) AS secs, COUNT(*) AS plays FROM plays "
+         "WHERE started>=? AND started<? GROUP BY vid ORDER BY secs DESC, plays DESC, MAX(started) DESC")
+    allrows = hist_run(q, (UNKNOWN_SECONDS, start, end))
+    rows = [{"n": i + 1, "id": r[0], "url": watch_url(r[0]), "title": r[1] or "?", "artist": r[2] or "", "duration": "",
+             "seconds": int(r[3]), "plays": r[4]} for i, r in enumerate(allrows[:top])]
+    return rows, len(allrows), sum(r[4] for r in allrows)
+
+
+def save_playlist(name: str, ids: list[str], yes: bool, o: dict) -> None:
+    """Create a private playlist on his account. Data API sign-in: 50 quota units for the playlist plus 50 per track (confirm above 1000)."""
+    name = " ".join(name.split())[:150]
+    if not name:
+        raise YtmError("--save needs a playlist name")
+    if not ids:
+        raise YtmError("nothing to save")
+    kind, acct = account()
+    if kind == "data":
+        cost = 50 + 50 * len(ids)
+        note(o, f"Saving {len(ids)} tracks as a private playlist costs about {cost} YouTube Data API quota units (10000 a day by default).")
+        if cost > 1000 and not yes:
+            raise YtmError(f"that is over 1000 quota units; add --yes to go ahead")
+        pid, added = acct.create_playlist(name, ids)
+    else:
+        note(o, "Saving through the browser login (no Data API quota used).")
+        res = browser_call(acct.create_playlist, name, "Made with ytm", "PRIVATE", ids)
+        pid, added = (res if isinstance(res, str) else str(res)), len(ids)
+    note(o, f'Saved private playlist "{name}" ({added} tracks): {pid}')
+
+
+def check_save_cost(n: int, yes: bool) -> None:
+    """Fail early (before the slow parts) when --save would need --yes."""
+    kind, _acct = account()
+    cost = 50 + 50 * n
+    if kind == "data" and cost > 1000 and not yes:
+        raise YtmError(f"saving up to {n} tracks costs about {cost} YouTube Data API quota units (over 1000); add --yes to go ahead")
+
+
+def cmd_recap(rest: list[str]) -> int:
+    o, rest = out_opts(rest)
+    yt_flag, rest = take_flag(rest, "--youtube")
+    dry, rest = take_flag(rest, "--dry")
+    yes, rest = take_flag(rest, "--yes")
+    save, rest = take_value(rest, "--save")
+    top_s, rest = take_value(rest, "--top")
+    if yt_flag:
+        return recap_youtube(rest, o, dry)
+    if not rest:
+        raise YtmError('usage: ytm recap <range> [--top 40] [--dry] [--save "Name"] [--yes]   e.g. aug-nov, 2026, last 30d, this month')
+    try:
+        top = int(top_s) if top_s else 40
+    except ValueError:
+        raise YtmError("--top needs a number") from None
+    if not 1 <= top <= 500:
+        raise YtmError("--top must be between 1 and 500")
+    start, end, label = parse_range(" ".join(rest))
+    if save:
+        check_save_cost(top, yes)
+    first = history_start()
+    if first is None:
+        raise YtmError("there is no play history yet. It fills as you listen through ytm (ytm history on); import past months from a "
+                       "Google Takeout export with: ytm history import <watch-history.json>")
+    rows, ntracks, nplays = recap_rows(start, end, top)
+    cover = coverage_line()
+    if not rows:
+        raise YtmError(f"no plays between {day_str(start)} and {day_str(min(end, time.time()) - 1)}. {cover}")
+    note(o, f"Recap {label}: {day_str(start)} to {day_str(min(end, time.time()) - 1)}, top {len(rows)} of {ntracks} tracks ({nplays} plays).")
+    note(o, cover)
+    if first > start + 86400:
+        note(o, f"Note: this range begins before the history does, so only {day_str(first)} onwards is counted.")
+    if o["any"] or dry:
+        remember_search("recap " + label, [dict(r) for r in rows])
+        emit_rows(rows, o, ("id", "title", "artist", "plays", "seconds"),
+                  lambda r, i: f"{r['n']:>3}. {r['title']}" + (f" - {r['artist']}" if r["artist"] else "") +
+                  f"   {r['plays']} plays, {mmss(r['seconds'])}")
+        if save:
+            save_playlist(save, [r["id"] for r in rows], yes, o)
+        return 0
+    remember_search("recap " + label, [dict(r) for r in rows])
+    for i, r in enumerate(rows):
+        print(fmt(r, i) + f"   ({r['plays']} plays)")
+    if save:
+        save_playlist(save, [r["id"] for r in rows], yes, o)
+    play_items([dict(r, src="playlist") for r in rows], False, "", True)
+    return 0
+
+
+RECAP_WORDS = ("replay", "recap", "wrapped", "year in review", "your 20")
+LAST_RECAPS = HOME / "last-recaps.json"
+
+
+def recap_playlists(yt) -> list[dict]:
+    """YouTube Music's own recap playlists (Your Replay, ...) visible in his library or home feed, or []."""
+    found: dict[str, dict] = {}
+
+    def add(title, pid):
+        if title and pid and any(w in str(title).lower() for w in RECAP_WORDS):
+            found.setdefault(pid, {"id": pid, "title": str(title)})
+    for p in browser_call(yt.get_library_playlists, limit=None) or []:
+        add(p.get("title"), p.get("playlistId"))
+    try:
+        for shelf in browser_call(yt.get_home, limit=6) or []:
+            for it in shelf.get("contents") or []:
+                if isinstance(it, dict):
+                    add(it.get("title"), it.get("playlistId"))
+    except YtmError:
+        pass     # the library alone is still an answer
+    return list(found.values())
+
+
+def recap_youtube(rest: list[str], o: dict, dry: bool) -> int:
+    if not BROWSER_FILE.is_file():
+        if has_oauth():
+            raise YtmError("YouTube Music's own recap playlists need the browser-headers login; the Google sign-in cannot read them. Run: ytm login")
+        raise SystemExit(NEED_LOGIN)
+    yt = browser_yt()
+    pls = recap_playlists(yt)
+    if not pls:
+        raise YtmError("no recap playlist (Your Replay, recap, wrapped) was found in your library or home feed right now; "
+                       "YouTube Music adds them around the end of the year")
+    for i, p in enumerate(pls):
+        p["n"] = i + 1
+    save_json(LAST_RECAPS, pls)
+    pick = None
+    if rest:
+        refs = parse_refs(rest) if len(rest) == 1 else None
+        if refs and len(refs) == 1 and 1 <= refs[0] <= len(pls):
+            pick = pls[refs[0] - 1]
+        else:
+            low = " ".join(rest).lower()
+            pick = next((p for p in pls if low in p["title"].lower()), None)
+            if not pick:
+                raise YtmError(f"no recap playlist matches {' '.join(rest)!r}; run ytm recap --youtube to list them")
+    elif len(pls) == 1 and not dry and not o["any"]:
+        pick = pls[0]
+    if pick is None or dry or o["any"]:
+        emit_rows(pls, o, ("id", "title"), lambda r, i: f"{r['n']:>2}. {r['title']}   ({r['id']})")
+        if not (dry or o["any"]) and sys.stdout.isatty():
+            print("play one with: ytm recap --youtube <number>")
+        return 0
+    items = track_items(browser_call(yt.get_playlist, pick["id"], limit=None).get("tracks", []))
+    print(f"Playlist: {pick['title']}")
+    play_items(items, False, pick["id"], True, src="playlist")
+    return 0
+
+
+# ---------------------------------------------------------------- mix (start mix from a seed track)
+
+def mix_batch(seed: str, n: int = 24) -> list[dict]:
+    from ytmusicapi import YTMusic
+    tracks = YTMusic().get_watch_playlist(videoId=seed, radio=True, limit=n + 10).get("tracks") or []
+    items = radio_pick(tracks, {seed}, n)
+    for it in items:
+        it.pop("radio", None)
+        it["mix"], it["src"] = True, "mix"
+    return items
+
+
+def artist_top_songs(name: str) -> list[dict]:
+    """The artist's top songs from the public API: one search for the artist, one call for the page."""
+    from ytmusicapi import YTMusic
+    yt = YTMusic()
+    hits = yt.search(name, filter="artists", limit=1)
+    if not hits or not hits[0].get("browseId"):
+        raise YtmError(f"no artist found for {name!r}")
+    page = yt.get_artist(hits[0]["browseId"])
+    songs = ((page.get("songs") or {}).get("results")) or []
+    out = []
+    for t in songs:
+        if t.get("videoId"):
+            artists = ", ".join(a["name"] for a in t.get("artists") or [] if a.get("name")) or hits[0].get("artist") or name
+            out.append({"id": t["videoId"], "url": watch_url(t["videoId"]), "title": t.get("title", "?"), "artist": artists,
+                        "duration": "", "mix": True, "src": "mix"})
+    if not out:
+        raise YtmError(f"{hits[0].get('artist') or name} has no top songs listed")
+    return out
+
+
+def current_track() -> tuple[str, float]:
+    """(video id, position) of what plays here."""
+    if not daemon_alive():
+        return "", 0.0
+    try:
+        vid = vid_of(str(ipc(["get_property", "path"]) or ""))
+        pos = float(ipc(["get_property", "time-pos"]) or 0)
+    except (OSError, RuntimeError):
+        return "", 0.0
+    return vid, pos
+
+
+def cmd_mix(rest: list[str]) -> int:
+    dry, rest = take_flag(rest, "--dry")
+    o, rest = out_opts(rest)
+    artist = None
+    if "--artist" in rest:
+        i = rest.index("--artist")
+        artist = " ".join(rest[i + 1:]).strip()
+        rest = rest[:i]
+        if not artist or rest:
+            raise YtmError('usage: ytm mix --artist "<name>"')
+    start_at, seed_item, first = 0.0, None, []
+    if artist:
+        first = artist_top_songs(artist)[:5]
+        seed_item, label = first[0], f"top songs of {artist}"
+    elif not rest or rest == ["current"]:
+        vid, start_at = current_track()
+        if not vid:
+            raise YtmError('nothing is playing to start a mix from; give a song: ytm mix "<song>" (or a number from ytm search)')
+        seed_item = {"id": vid, "url": watch_url(vid), "title": (split_title(str(ipc(["get_property", "media-title"]) or ""))[0] or vid),
+                     "artist": split_title(str(ipc(["get_property", "media-title"]) or ""))[1], "duration": "", "mix": True, "src": "mix"}
+        label = "the current track"
+    else:
+        items, _labels = pick_items(rest, 1, False, False)
+        if not items:
+            raise YtmError("no results for that seed")
+        h = items[0]
+        vid = h.get("id") or vid_of(h.get("url", ""))
+        if not vid:
+            raise YtmError("could not tell which track to seed from")
+        seed_item = dict(h, id=vid, mix=True, src="mix")
+        label = fmt(h)
+    seed = seed_item["id"]
+    seed_item = dict(seed_item, mix=True, src="mix")
+    queue = ([dict(x) for x in first] if first else [seed_item])
+    seen = {x["id"] for x in queue}
+    try:
+        extra = [x for x in mix_batch(seed) if x["id"] not in seen]
+    except Exception as exc:  # noqa: BLE001 - network or API change
+        raise YtmError(f"could not fetch the mix from YouTube Music ({exc.__class__.__name__})") from None
+    items = queue + extra
+    if len(items) < 2:
+        raise YtmError("YouTube Music returned no related tracks for that seed")
+    if dry or o["any"]:
+        remember_search("mix", [dict(x) for x in items])
+        emit_rows(items, o, ("id", "title", "artist", "duration"), lambda h, i: fmt(h, i))
+        return 0
+    ensure_daemon()
+    load(items, "replace", "", False, start=(0, start_at) if start_at > 0 else None, autoplay=True, src="mix", mix_seed=seed)
+    ipc(["set_property", "pause", False])
+    remember_search("mix", [dict(x) for x in items])
+    print(f"Mix from {label}: playing {len(items)} tracks, then YouTube Music's radio for it keeps the queue filled. First: {fmt(items[0])}")
+    return 0
+
+
+# ---------------------------------------------------------------- ask (AI generated playlist)
+
+AI_SYSTEM = ('You build music playlists. Reply with ONLY one JSON object and nothing else: '
+             '{"title": "short playlist title", "items": [{"title": "song title", "artist": "main artist"}]}. '
+             "Use real, released songs that exist on YouTube Music, each song once, in an order that flows well. "
+             "Give the original studio title and the main artist only (no remix or live tags unless asked).")
+AI_STRICT = (" Your previous answer was not valid JSON. Output exactly one JSON object: it starts with { and ends with }, "
+             "has no code fences, no comments, no trailing commas, and no text before or after it.")
+
+
+def read_env_file(path: Path) -> dict:
+    env = {}
+    try:
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:]
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return env
+
+
+def ai_cfg() -> dict:
+    """The "ai" section of config.json resolved into {url, model, token, effort, timeout}. Off (a one-line YtmError) until configured."""
+    off = f'ask is off until you configure an AI endpoint: add an "ai" section ({{url, model, token_env or token_file}}) to {CONFIG_FILE}; see README'
+    raw = cfg_get("ai")
+    if not isinstance(raw, dict) or not (raw.get("url") or raw.get("url_env")):
+        raise YtmError(off)
+    tf = Path(os.path.expanduser(str(raw["token_file"]))) if raw.get("token_file") else None
+    fileenv = read_env_file(tf) if tf else {}
+    url = str(raw.get("url") or os.environ.get(str(raw.get("url_env"))) or fileenv.get(str(raw.get("url_env")), "")).strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        raise YtmError(f'the AI url is missing or not http(s): fix the "ai" section in {CONFIG_FILE}')
+    if not raw.get("model"):
+        raise YtmError(f'the AI model is not set: add "model" to the "ai" section in {CONFIG_FILE}')
+    tok = ""
+    if raw.get("token_env"):
+        name = str(raw["token_env"])
+        tok = os.environ.get(name) or fileenv.get(name, "")
+    elif tf:
+        try:
+            lines = [ln.strip() for ln in tf.read_text().splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            tok = lines[0] if len(lines) == 1 and "=" not in lines[0] else ""
+        except OSError:
+            tok = ""
+    if (raw.get("token_env") or raw.get("token_file")) and not tok:
+        raise YtmError(f'the AI token is not available: check token_env / token_file in the "ai" section of {CONFIG_FILE}')
+    if not url.endswith("/chat/completions"):
+        url += "/chat/completions" if url.endswith("/v1") else "/v1/chat/completions"
+    try:
+        timeout = float(raw.get("timeout") or 60)
+    except (TypeError, ValueError):
+        timeout = 60.0
+    return {"url": url, "model": str(raw["model"]), "token": tok, "effort": str(raw.get("reasoning_effort") or ""), "timeout": min(timeout, 120.0)}
+
+
+def ai_complete(cfg: dict, messages: list[dict]) -> str:
+    """One chat completion (OpenAI compatible; streamed or plain answers both work). Errors never include the url or token."""
+    import socket as _socket
+    import urllib.error
+    import urllib.request
+    body = {"model": cfg["model"], "stream": True, "messages": messages}
+    if cfg.get("effort"):
+        body["reasoning_effort"] = cfg["effort"]
+    hdr = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
+    if cfg.get("token"):
+        hdr["Authorization"] = "Bearer " + cfg["token"]
+    req = urllib.request.Request(cfg["url"], data=json.dumps(body).encode(), headers=hdr, method="POST")
+    deadline = time.time() + cfg["timeout"]
+    out: list[str] = []
+    try:
+        with urllib.request.urlopen(req, timeout=cfg["timeout"]) as r:
+            ctype = r.headers.get("Content-Type", "")
+            if "event-stream" in ctype:
+                for raw in r:
+                    if time.time() > deadline:
+                        raise TimeoutError
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        ch = json.loads(data)["choices"][0]
+                    except (ValueError, KeyError, IndexError, TypeError):
+                        continue
+                    out.append(str((ch.get("delta") or {}).get("content") or ""))
+                    if sum(len(x) for x in out) > 200_000:
+                        break
+            else:
+                j = json.loads(r.read(2_000_000).decode("utf-8", "replace"))
+                out.append(str(j["choices"][0]["message"]["content"] or ""))
+    except urllib.error.HTTPError as e:
+        hint = " (check the token)" if e.code in (401, 403) else " (check the url and model)" if e.code in (404, 400, 422) else ""
+        raise YtmError(f"the AI endpoint answered HTTP {e.code}{hint}") from None
+    except (TimeoutError, _socket.timeout):
+        raise YtmError(f"the AI endpoint did not answer within {int(cfg['timeout'])} s") from None
+    except urllib.error.URLError as exc:
+        if isinstance(getattr(exc, "reason", None), (TimeoutError, _socket.timeout)):
+            raise YtmError(f"the AI endpoint did not answer within {int(cfg['timeout'])} s") from None
+        raise YtmError(f"cannot reach the AI endpoint ({exc.reason.__class__.__name__})") from None
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+        raise YtmError(f"the AI endpoint gave an unreadable answer ({exc.__class__.__name__})") from None
+    return "".join(out)
+
+
+def parse_ai_playlist(text: str, n: int, request: str = "") -> tuple[str, list[dict]]:
+    """(title, [{title, artist}]) from the model's text; ValueError when it is not the JSON asked for."""
+    t = text.strip()
+    if t.startswith("```"):
+        t = t.strip("`")
+        t = t[4:] if t[:4].lower() == "json" else t
+    a, b = t.find("{"), t.rfind("}")
+    if a < 0 or b <= a:
+        raise ValueError("no JSON object")
+    d = json.loads(t[a:b + 1])
+    if not isinstance(d, dict) or not isinstance(d.get("items"), list):
+        raise ValueError("no items list")
+    items, seen = [], set()
+    for e in d["items"]:
+        if not isinstance(e, dict) or not isinstance(e.get("title"), str) or not e["title"].strip():
+            continue
+        title, artist = e["title"].strip(), str(e.get("artist") or "").strip()
+        key = (title.lower(), artist.lower())
+        if key not in seen:
+            seen.add(key)
+            items.append({"title": title, "artist": artist})
+    if len(items) < 3:
+        raise ValueError("too few items")
+    name = d.get("title") if isinstance(d.get("title"), str) and d["title"].strip() else (request[:60] or "ytm ask")
+    return " ".join(name.split())[:100], items[:n]
+
+
+def ai_playlist(cfg: dict, request: str, n: int, liked: list[str] | None = None) -> tuple[str, list[dict]]:
+    user = f"Request: {request}\nNumber of songs: {n}"
+    if liked:
+        user += "\nSongs this listener likes (a hint about taste only, do not just repeat them):\n" + "\n".join("- " + x for x in liked)
+    for attempt in (0, 1):
+        text = ai_complete(cfg, [{"role": "system", "content": AI_SYSTEM + (AI_STRICT if attempt else "")}, {"role": "user", "content": user}])
+        try:
+            return parse_ai_playlist(text, n, request)
+        except ValueError:
+            continue
+    raise YtmError("the AI did not return a usable playlist (not valid JSON, twice); try again or rephrase the request")
+
+
+def _norm(s: str) -> str:
+    import re
+    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", s.lower())
+    return " ".join(re.sub(r"[^\w ]+", " ", s).split())
+
+
+def match_hit(title: str, artist: str, hits: list[dict]) -> dict | None:
+    """The hit for a requested song: an exact title and artist match first, else a close title (and artist when given); None for a miss."""
+    import difflib
+    tn, an = _norm(title), _norm(artist)
+    best, best_s = None, 0.0
+    for h in hits:
+        hn, ha = _norm(h.get("title", "")), _norm(h.get("artist", ""))
+        art_ok = not an or an in ha or ha in an or any(p and p in ha for p in an.split(" and ")) or difflib.SequenceMatcher(None, an, ha).ratio() >= 0.75
+        if hn == tn and art_ok:
+            return h
+        s = difflib.SequenceMatcher(None, tn, hn).ratio()
+        if art_ok and s >= 0.8 and s > best_s:
+            best, best_s = h, s
+    return best
+
+
+def resolve_suggestions(items: list[dict]) -> tuple[list[dict], list[dict]]:
+    """(found hits in order, missed suggestions) using the no-login search, a few at a time."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(it):
+        try:
+            return match_hit(it["title"], it["artist"], search(f"{it['title']} {it['artist']}".strip(), 6)), None
+        except Exception as exc:  # noqa: BLE001
+            return None, exc
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        res = list(ex.map(one, items))
+    if res and all(e is not None for _h, e in res):
+        raise YtmError("YouTube Music search is not reachable right now")
+    found, missed, seen = [], [], set()
+    for it, (h, _e) in zip(items, res):
+        if h is None:
+            missed.append(it)
+        elif h["id"] not in seen:
+            seen.add(h["id"])
+            found.append(dict(h, url=watch_url(h["id"]), src="ask"))
+    return found, missed
+
+
+def liked_sample(k: int = 40) -> list[str]:
+    if not signed_in():
+        raise YtmError("--like-me needs your account: run ytm login (or ytm login --oauth)")
+    kind, acct = account()
+    items = acct.liked() if kind == "data" else track_items(browser_call(acct.get_liked_songs, limit=200).get("tracks", []))
+    import random
+    pick = random.sample(items, min(k, len(items)))
+    return [f"{t['title']} - {t['artist']}" if t.get("artist") else t["title"] for t in pick]
+
+
+ASK_USAGE = 'usage: ytm ask "<request>" [--n 25] [--queue] [--dry] [--json] [--like-me] [--save "Name" [--yes]]'
+
+
+def cmd_ask(rest: list[str]) -> int:
+    dry, rest = take_flag(rest, "--dry")
+    queue, rest = take_flag(rest, "--queue")
+    like, rest = take_flag(rest, "--like-me")
+    yes, rest = take_flag(rest, "--yes")
+    save, rest = take_value(rest, "--save")
+    n_s, rest = take_value(rest, "--n", "-n")
+    o, rest = out_opts(rest)
+    request = " ".join(rest).strip()
+    if not request:
+        raise SystemExit(ASK_USAGE)
+    try:
+        n = int(n_s) if n_s else 20
+    except ValueError:
+        raise YtmError("--n needs a number") from None
+    if not 5 <= n <= 50:
+        raise YtmError("--n must be between 5 and 50")
+    cfg = ai_cfg()
+    if save:
+        check_save_cost(n, yes)
+    liked = None
+    if like:
+        liked = liked_sample()
+        print(f"ytm: --like-me sends {len(liked)} of your liked song titles to the configured AI endpoint", file=sys.stderr)
+    title, wanted = ai_playlist(cfg, request, n, liked)
+    found, missed = resolve_suggestions(wanted)
+    if not found:
+        raise YtmError(f"none of the {len(wanted)} suggested songs were found on YouTube Music")
+    if missed:
+        print(f"ytm: {len(missed)} of {len(wanted)} suggested songs were not found on YouTube Music and were skipped", file=sys.stderr)
+    remember_search("ask: " + request, [dict(h) for h in found])
+    if o["json"]:
+        print(json.dumps({"title": title, "not_found": len(missed), "items": found}, ensure_ascii=False))
+    elif o["any"] or dry:
+        if not o["any"]:
+            print(f'Playlist: "{title}" ({len(found)} tracks)')
+        emit_rows(found, o, ("id", "title", "artist", "duration"), lambda h, i: fmt(h, i) + f"   ({h['id']})")
+    else:
+        print(f'Playlist: "{title}" ({len(found)} tracks)')
+        for i, h in enumerate(found):
+            print(fmt(h, i))
+    if save:
+        save_playlist(save or title, [h["id"] for h in found], yes, o)
+    if dry or o["any"]:
+        return 0
+    ensure_daemon()
+    idle = bool(ipc(["get_property", "idle-active"]))
+    replace = idle or not queue
+    load(found, "replace" if replace else "append", autoplay=True if replace else None, src="ask")
+    if replace:
+        ipc(["set_property", "pause", False])
+    print(f"{'Playing' if replace else 'Queued'} {len(found)} tracks")
+    return 0
+
+
 HELP = """ytm: a terminal YouTube Music player (mpv + yt-dlp + ytmusicapi)
 
 PLAY
@@ -3215,6 +4227,16 @@ CONTROL
   ytm pause | resume | toggle | next | prev | stop        ytm vol 50 | vol +5
   ytm seek 5s | -30s | 1m30s | 1:30 | @90 | 50%          ytm ff [s] | rw [s] | restart
   ytm status [--json | --format '{state} {title} {pos}/{dur}' | -q | --local]     ytm pause --all | resume --all
+
+DISCOVER
+  ytm ask "calm piano for studying"    an AI-made playlist (--n 25 --queue --dry --json --like-me --save "Name"); needs the "ai" config
+  ytm mix "song name"                  play it, then keep going with its YouTube Music radio, marked [mix] (also: ytm mix 3, ytm mix,
+                                       ytm mix --artist "name")
+
+HISTORY AND RECAP
+  ytm history [--since 7d] [--json]    what ytm played (on by default; ytm history off | on | clear --yes | import <Takeout file>)
+  ytm recap aug-nov                    play your most listened tracks of a range (2026, last 30d, this month; --top 40 --dry --save "Name")
+  ytm recap --youtube                  YouTube Music's own recap playlists (needs ytm login)     ytm scrobble on|off
 
 LIBRARY AND SEARCH
   ytm search "some artist" [-n 8]        numbered results; lists accept --ids, --json, --jsonl, --format '{title} - {artist}'
@@ -3239,7 +4261,8 @@ ALIASES = {"skip": "next", "back": "prev", "previous": "prev", "np": "status", "
            "playpause": "toggle", "unpause": "resume", "pl": "playlist", "viz": "view", "ls": "list"}
 KNOWN = ["play", "queue", "search", "pause", "resume", "toggle", "next", "prev", "stop", "seek", "vol", "status", "list", "login", "lib",
          "playlists", "play-playlist", "playlist", "liked", "devices", "take", "send", "yield", "autoplay", "view", "help", "ff", "rw",
-         "restart", "jump", "remove", "clear", "doctor", "p", "skip", "back", "previous", "np", "now", "q", "pl", "viz", "library", "pause-all", "resume-all"]
+         "restart", "jump", "remove", "clear", "doctor", "p", "skip", "back", "previous", "np", "now", "q", "pl", "viz", "library", "pause-all", "resume-all",
+         "ask", "mix", "history", "recap", "scrobble"]
 
 
 def cmd_play_queue(cmd: str, rest: list[str]) -> int:
@@ -3268,11 +4291,11 @@ def cmd_play_queue(cmd: str, rest: list[str]) -> int:
             items = acct.tracks(pl["playlistId"]) if kind == "data" else track_items(browser_call(acct.get_playlist, pl["playlistId"], limit=None).get("tracks", []))
             if cmd == "queue":
                 ensure_daemon()
-                load(items, "append")
+                load(items, "append", src="playlist")
                 print(f'Queued playlist "{pl["title"]}" ({len(items)} tracks){dup}')
                 return 0
             print(f'Playing playlist "{pl["title"]}" ({len(items)} tracks){dup}')
-            play_items(items, shuffle, pl["playlistId"], autoplay is not False, quiet=True)
+            play_items(items, shuffle, pl["playlistId"], autoplay is not False, quiet=True, src="playlist")
             return 0
     if cmd == "play" and not rest and not piped_stdin():
         return play_bare()
@@ -3282,7 +4305,7 @@ def cmd_play_queue(cmd: str, rest: list[str]) -> int:
     ensure_daemon()
     idle = bool(ipc(["get_property", "idle-active"]))
     replace = cmd == "play" or idle
-    load(items, "replace" if replace else "append", autoplay=autoplay if autoplay is not None else (True if replace else None))
+    load(items, "replace" if replace else "append", autoplay=autoplay if autoplay is not None else (True if replace else None), src="search")
     if replace:
         ipc(["set_property", "pause", False])
     for i, h in enumerate(items):
@@ -3454,6 +4477,8 @@ def dispatch(argv: list[str]) -> int:
         return cmd_view(rest)
     if cmd == "doctor":
         return cmd_doctor(rest)
+    if cmd in ("ask", "mix", "history", "recap", "scrobble"):
+        return {"ask": cmd_ask, "mix": cmd_mix, "history": cmd_history, "recap": cmd_recap, "scrobble": cmd_scrobble}[cmd](rest)
     if cmd in ("resume", "unpause") and not local_loaded():
         resume_hint()
     if cmd == "status":
