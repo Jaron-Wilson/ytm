@@ -67,3 +67,6 @@ Known gaps (honest):
 
 ## Update: the not-in-a-jam line (232fede)
 When not in a jam, the Jam panel's first line reads "Not in a jam. Press S to start one (host)," with "or pick a jam below and press Enter to join." on the second line (two lines so the narrow box shows all of it). Tested with pyte at 120 and 70 columns. The tutorial's Jam section already says S hosts.
+
+## Installed (28bdb2c)
+All three machines run 28bdb2c's files (hashes checked; install.sh on server and laptop, install.ps1 on the PC). Daemons restarted; ytm-sync restarted on the server. Doctor: ok on all three (server has no audio output, as before). Next time the PC player is idle, nothing else is needed.
