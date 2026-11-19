@@ -55,6 +55,10 @@ def fake_search(q, n=5):
     if q == "boom": raise OSError("down")
     return [{"id": vid(7), "title": "Found Seven", "artist": "Act", "duration": "3:00"}, {"id": vid(8), "title": "Found Eight", "artist": "Act", "duration": "2:00"}]
 ytm.search = fake_search
+P["mix"] = []
+def fake_mix(rest):
+    P["mix"].append(list(rest)); dump(); return 0
+ytm.cmd_mix = fake_mix
 dump()
 sys.exit(ytm.cmd_view([]))
 '''
@@ -136,7 +140,8 @@ class ViewPtyTests(unittest.TestCase):
 
     def test_text_input_backspace_paste_utf8_ctrl_u(self):
         state, text, before, after = self.run_view(["/", "abc\x7f\x7f", "\x15", "café 日本", "\x1b", "q"])
-        self.assertIn("café 日本", text)
+        self.assertIn("café", text)                  # the screen is repainted by changed cells, so the pieces arrive separately
+        self.assertIn("日本", text)
         self.assertEqual(len(state["q"]), 5)             # nothing was executed as a command while typing (q, n, d are letters there)
 
     def test_terminal_restored_with_prompt_open_and_on_sigterm(self):
@@ -144,13 +149,40 @@ class ViewPtyTests(unittest.TestCase):
         self.assertRestored(text, before, after)
 
     def test_help_and_small_terminal(self):
-        state, text, before, after = self.run_view(["?", "x", "\t", "\t", "q"], cols=50, rows=14)
-        self.assertIn("ytm view: keys", text)
+        state, text, before, after = self.run_view(["?", "x", "\t", "\t", "q", "q"], cols=50, rows=14)
+        self.assertIn("ytm keys", text)
         self.assertRestored(text, before, after)
 
     def test_space_pauses_and_seek_keys_in_now_panel(self):
         state, text, before, after = self.run_view([" ", "q"])
         self.assertTrue(state["pause"])
+
+
+    def test_s_shuffles_everywhere_except_while_typing_and_m_mixes(self):
+        v = lambda i: "%011d" % i
+        state, text, before, after = self.run_view(["s", "q"])
+        self.assertEqual(sorted(state["q"]), [v(i) for i in range(1, 6)])
+        self.assertEqual(state["q"][0], v(1))                       # the playing track stays first
+        state, text, before, after = self.run_view(["/", "abs", "\x1b", "q"])     # s is text in the prompt
+        self.assertEqual(state["q"], [v(i) for i in range(1, 6)])
+        state, text, before, after = self.run_view(["\t", "j", "m", "M", "q"])      # queue panel: m mixes from the highlighted track
+        self.assertEqual(state["mix"], [[v(2)], [v(2), "--append"]])
+        state, text, before, after = self.run_view(["m", "q"])                       # now playing: mix from the current track
+        self.assertEqual(state["mix"], [[]])
+        state, text, before, after = self.run_view(["/", "x", "\r", "s", "q"])      # s also works in the search panel
+        self.assertEqual(sorted(state["q"]), [v(i) for i in range(1, 6)])
+
+    def test_redraw_keys_clear_the_screen(self):
+        state, text, before, after = self.run_view(["\x0c", "r", "q"])
+        self.assertGreaterEqual(text.count("\x1b[2J"), 3)            # the start plus two redraws
+        self.assertIn("redrawn", text)
+        self.assertRestored(text, before, after)
+
+    def test_help_box_scrolls_and_closes(self):
+        state, text, before, after = self.run_view(["?", "j", "j", "\x1b", "q"], cols=100, rows=24)
+        self.assertIn("ytm keys", text)
+        self.assertIn("Esc or ? to close", text)
+        self.assertRestored(text, before, after)
 
 
 class KeyParseTests(unittest.TestCase):
@@ -162,6 +194,7 @@ class KeyParseTests(unittest.TestCase):
         self.assertEqual(p(b"\x1b[3~"), ["DEL"])
         self.assertEqual(p(b"\x1b"), ["ESC"])
         self.assertEqual(p(b"\x1bOQ"), ["F2"])
+        self.assertEqual(p(b"\x0c"), ["CTRL_L"])
         self.assertEqual(p(b"ab\r\x7f\t\x15"), ["a", "b", "ENTER", "BACK", "TAB", "CTRL_U"])
         self.assertEqual(p("café日".encode()), ["c", "a", "f", "é", "日"])
         import codecs

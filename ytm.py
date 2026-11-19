@@ -450,9 +450,8 @@ def _dur(t: dict) -> str:
     return t.get("duration") or ""
 
 
-LABEL_WORDS = ("vevo", "records", "recordings", "music", "entertainment", "official", "topic", "label", "group", "tv", "studios", "channel", "media")
 _DECOR = re.compile(r"\s*[\(\[\{][^\)\]\}]*\b(official|lyrics?|audio|video|visuali[sz]er|animated|hd|4k|mv|m/v|music video)\b[^\)\]\}]*[\)\]\}]", re.I)
-_TAIL = re.compile(r"\s*[|\-]?\s*\b(hd|4k|official (music )?video|official audio|lyrics?)\s*$", re.I)
+_TAIL = re.compile(r"\s*[|\-]?\s*\b(hd|4k|official (hd |music )?video|official audio|official lyric video|lyric video|lyrics?)\s*$", re.I)
 
 
 def clean_artist(name: str) -> str:
@@ -463,10 +462,28 @@ def clean_artist(name: str) -> str:
     return n
 
 
+def _norm_name(s: str) -> str:
+    s = clean_artist(s).casefold()
+    s = re.sub(r"\b(official|vevo|topic)\b", " ", s)
+    return " ".join(re.sub(r"[^\w ]+", " ", s).split())
+
+
+def _names_match(x: str, artists: str) -> bool:
+    """X is one of the artists (comma or & separated), ignoring VEVO, Topic, Official, case and punctuation."""
+    xn = _norm_name(x)
+    if not xn:
+        return False
+    for part in re.split(r",|&| and | feat\.? ", artists or ""):
+        pn = _norm_name(part)
+        if pn and (xn == pn or (len(pn) >= 3 and len(xn) >= 3 and (xn in pn or pn in xn))):
+            return True
+    return False
+
+
 def clean_track(title: str, channel: str) -> tuple[str, str]:
-    """(song, artist) for a video title and its channel: drops "(Official Video)" style decorations, splits "Artist - Song" when
-    the channel is a label / VEVO / Topic channel or names the artist, and drops VEVO and "- Topic" from the artist.
-    Titles that merely contain " - " on an ordinary channel are left alone."""
+    """(song, artist) for a video title and its artist or channel: drops decorations such as "(Official Video)", and when the title is
+    "X - Y": X naming the artist gives (Y, artist); Y naming the artist gives (X, artist); when neither matches the title is left
+    alone rather than guessed at. VEVO and "- Topic" are dropped from the artist. Real parentheses like (feat. X) or (Live) are kept."""
     t = " ".join(str(title or "").split())
     for _ in range(3):
         nt = _DECOR.sub("", t)
@@ -475,14 +492,19 @@ def clean_track(title: str, channel: str) -> tuple[str, str]:
             break
         t = nt
     artist = clean_artist(channel)
-    if " - " in t:
-        a, song = t.split(" - ", 1)
-        ch, art_l, a_l = (channel or "").casefold(), artist.casefold(), a.strip().casefold()
-        names_artist = bool(a_l and art_l) and (a_l in art_l or art_l in a_l)
-        label = any(w in ch for w in LABEL_WORDS if w != "topic") and "topic" not in ch
-        if a.strip() and song.strip() and (names_artist or label):
-            t, artist = song.strip(), a.strip()
+    if " - " in t and artist:
+        x, y = t.split(" - ", 1)
+        x, y = x.strip(), y.strip()
+        if x and y and _names_match(x, artist):
+            t = y
+        elif x and y and _names_match(y, artist):
+            t = x
     return t or str(title), artist
+
+
+def tidy(title: str, artist: str) -> tuple[str, str]:
+    """The cleaner for every path that makes queue items (search, playlists, liked, radio, mix, ask, links, take)."""
+    return clean_track(title or "?", artist or "")
 
 
 def track_items(tracks: list[dict]) -> list[dict]:
@@ -490,7 +512,8 @@ def track_items(tracks: list[dict]) -> list[dict]:
     for t in tracks:
         if t.get("videoId"):
             artists = ", ".join(a["name"] for a in t.get("artists") or [] if a.get("name"))
-            out.append({"id": t["videoId"], "url": watch_url(t["videoId"]), "title": t.get("title", "?"),
+            ttl, artists = tidy(t.get("title", "?"), artists)
+            out.append({"id": t["videoId"], "url": watch_url(t["videoId"]), "title": ttl,
                         "artist": artists, "duration": _dur(t)})
     return out
 
@@ -694,15 +717,209 @@ def search(q: str, n: int = 5) -> list[dict]:
         if not h.get("videoId"):
             continue
         artists = ", ".join(a["name"] for a in h.get("artists") or [] if a.get("name"))
-        out.append({"id": h["videoId"], "title": h.get("title", "?"), "artist": artists,
+        ttl, artists = tidy(h.get("title", "?"), artists)
+        out.append({"id": h["videoId"], "title": ttl, "artist": artists,
                     "duration": h.get("duration") or "", "album": (h.get("album") or {}).get("name", "")})
         if len(out) >= n:
             break
     return out
 
 
+YT_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be")
+RADIO_LIST_PREFIXES = ("RDAMVM", "RDEM", "RDAO", "RDGMEM", "RDQM", "RDMM", "RDTMAK", "RDCMUC")
+
+
+def parse_time(t: str) -> float:
+    """`90`, `90s`, `1m30s`, `1h2m3s` as seconds; 0 when it is not a time."""
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?", (t or "").strip().lower())
+    if not m or not any(m.groups()):
+        return 0.0
+    h, mi, se = (int(x or 0) for x in m.groups())
+    return float(h * 3600 + mi * 60 + se)
+
+
+def parse_yt_url(text: str) -> dict | None:
+    """What a YouTube / YouTube Music link points at: {"kind": "video"|"playlist"|"browse", "vid", "list", "browse", "t"}, or None.
+    Tracking parameters (si, feature, pp, playnext, drli, ...) are ignored."""
+    from urllib.parse import parse_qs, urlparse
+    t = (text or "").strip()
+    if not t.startswith(("http://", "https://")):
+        return None
+    try:
+        u = urlparse(t)
+    except ValueError:
+        return None
+    host = (u.hostname or "").lower()
+    if host not in YT_HOSTS:
+        return None
+    q = parse_qs(u.query)
+    ok = lambda v, lo, hi: bool(v) and re.fullmatch(r"[A-Za-z0-9_-]+", v) is not None and lo <= len(v) <= hi  # noqa: E731
+    vid = (q.get("v") or [""])[0]
+    path = u.path.strip("/")
+    if host.endswith("youtu.be"):
+        vid = path.split("/")[0]
+    elif path.split("/")[0] in ("shorts", "embed", "live", "v") and path.count("/") >= 1:
+        vid = path.split("/")[1]
+    pl = (q.get("list") or [""])[0]
+    start = parse_time((q.get("t") or q.get("start") or [""])[0])
+    if not start and u.fragment.startswith("t="):
+        start = parse_time(u.fragment[2:])
+    browse = path.split("/")[1] if path.startswith("browse/") and path.count("/") >= 1 else ""
+    vid, pl = (vid if ok(vid, 11, 11) else ""), (pl if ok(pl, 2, 80) else "")
+    if browse and ok(browse, 4, 80):
+        return {"kind": "browse", "vid": "", "list": "", "browse": browse, "t": 0.0}
+    if vid:
+        return {"kind": "video", "vid": vid, "list": pl, "browse": "", "t": start}
+    if pl:
+        return {"kind": "playlist", "vid": "", "list": pl, "browse": "", "t": 0.0}
+    return None
+
+
+def cut_url_hint(arg: str) -> bool:
+    """True when a link looks like it was cut by the shell at & or ? (a YouTube address with nothing to play in it)."""
+    a = (arg or "").strip()
+    if not a.startswith(("http://", "https://")):
+        return False
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(a).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in YT_HOSTS and (a.endswith(("?", "&", "=")) or parse_yt_url(a) is None)
+
+
+TIP_CUT = "tip: in cmd, put links in quotes, or copy the link and run: ytm clip"
+
+
+def video_info(vid: str) -> dict:
+    """Real title and artist of one video id (one public call); the id itself when that fails."""
+    try:
+        from ytmusicapi import YTMusic
+        d = YTMusic().get_song(vid).get("videoDetails") or {}
+        song, art = clean_track(d.get("title") or "", d.get("author") or "")
+        if song:
+            dur = int(float(d.get("lengthSeconds") or 0))
+            return {"id": vid, "url": watch_url(vid), "title": song, "artist": art, "duration": mmss(dur) if dur else ""}
+    except Exception:  # noqa: BLE001 - offline, removed video: the caller still plays the id
+        pass
+    return {"id": vid, "url": watch_url(vid), "title": vid, "artist": "", "duration": ""}
+
+
+def playlist_from_url(u: dict) -> tuple[str, list[dict], str]:
+    """(title, tracks, playlist id) for a playlist, radio, album or video-in-playlist link; no login for public ones, the Data API
+    for his own private ones when signed in."""
+    from ytmusicapi import YTMusic
+    yt = YTMusic()
+    if u["kind"] == "browse":
+        a = yt.get_album(u["browse"])
+        items = track_items(a.get("tracks") or [])
+        for it in items:
+            if not it["artist"]:
+                it["artist"] = ", ".join(x["name"] for x in a.get("artists") or [] if x.get("name"))
+        return a.get("title") or "album", items, a.get("audioPlaylistId") or ""
+    pl = u["list"]
+    if u["kind"] == "video":      # a video inside a playlist: that video first, then the rest of the list
+        tracks = yt.get_watch_playlist(videoId=u["vid"], playlistId=pl, limit=100).get("tracks") or []
+        items = radio_pick(tracks, set(), 100)
+        for it in items:
+            it.pop("radio", None)
+        return "", items, pl
+    err = None
+    if not pl.startswith(RADIO_LIST_PREFIXES):
+        try:
+            r = yt.get_playlist(pl, limit=None)
+            items = track_items(r.get("tracks") or [])
+            if items:
+                return r.get("title") or pl, items, pl
+        except Exception as exc:  # noqa: BLE001 - private playlist, radio id, API change: try the next way
+            err = exc
+        if signed_in():
+            try:
+                kind, acct = account()
+                items = acct.tracks(pl) if kind == "data" else track_items(browser_call(acct.get_playlist, pl, limit=None).get("tracks", []))
+                if items:
+                    return pl, items, pl
+            except (YtmError, SystemExit):
+                pass
+    try:
+        items = radio_pick(yt.get_watch_playlist(playlistId=pl, limit=100).get("tracks") or [], set(), 100)
+        for it in items:
+            it.pop("radio", None)
+        if items:
+            return "YouTube Music mix", items, pl
+    except Exception as exc:  # noqa: BLE001
+        err = err or exc
+    raise YtmError("could not read that playlist (private, removed, or YouTube Music changed)" + (f" [{err.__class__.__name__}]" if err else ""))
+
+
+def play_url(cmd: str, u: dict, autoplay: bool | None, shuffle: bool) -> int:
+    """play / queue for a YouTube or YouTube Music link: the real title and artist, a whole playlist when the link is one."""
+    pl_title, plid = "", ""
+    if u["kind"] == "video" and not u["list"]:
+        items = [video_info(u["vid"])]
+    else:
+        pl_title, items, plid = playlist_from_url(u)
+        if u["kind"] == "video" and not items:
+            items = [video_info(u["vid"])]
+    if not items:
+        raise YtmError("that link has nothing to play")
+    start = u.get("t") or 0.0
+    if shuffle and len(items) > 1:
+        import random
+        random.shuffle(items)
+        start = 0.0
+    ensure_daemon()
+    idle = bool(ipc(["get_property", "idle-active"]))
+    replace = cmd == "play" or idle
+    load(items, "replace" if replace else "append", plid if replace else "", shuffle, start=(0, start) if start and replace else None,
+         autoplay=autoplay if autoplay is not None else (True if replace else None), src="playlist" if len(items) > 1 else "search")
+    if replace:
+        ipc(["set_property", "pause", False])
+    verb = "Playing" if replace else "Queued"
+    if len(items) > 1 and u["kind"] != "video":
+        print(f'{verb} playlist "{pl_title}" ({len(items)} tracks), first: {fmt(items[0])}')
+    elif len(items) > 1:
+        print(f"{verb}: {fmt(items[0])}   (+{len(items) - 1} more from its playlist)")
+    else:
+        print(f"{verb}: {fmt(items[0])}" + (f"  (from {mmss(start)})" if start else ""))
+    return 0
+
+
+def read_clipboard() -> str:
+    """The clipboard as text: PowerShell Get-Clipboard on Windows, pbpaste on macOS, wl-paste, xclip or xsel on Linux."""
+    if WIN:
+        cmds = [["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"]]
+    elif sys.platform == "darwin":
+        cmds = [["pbpaste"]]
+    else:
+        cmds = [["wl-paste", "-n"], ["xclip", "-selection", "clipboard", "-o"], ["xsel", "-b", "-o"]]
+    for c in cmds:
+        if shutil.which(c[0]) is None:
+            continue
+        try:
+            r = subprocess.run(c, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+                               creationflags=0x08000000 if WIN else 0)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:
+            return r.stdout
+    raise YtmError("cannot read the clipboard (Linux needs wl-paste, xclip or xsel)")
+
+
+def cmd_clip(rest: list[str]) -> int:
+    queue, rest = take_flag(rest, "--queue")
+    text = next((ln.strip() for ln in read_clipboard().splitlines() if ln.strip()), "")[:2000]
+    if not text:
+        raise YtmError("the clipboard is empty")
+    print("From the clipboard: " + (text if len(text) <= 80 else text[:77] + "..."))
+    return cmd_play_queue("queue" if queue else "play", [text])
+
+
 def resolve(q: str, n: int) -> list[dict]:
     if looks_like_target(q):
+        vid = vid_of(q)
+        if vid:
+            return [video_info(vid)]
         url = q if q.startswith("http") else watch_url(q)
         return [{"url": url, "title": q, "artist": "", "id": ""}]
     hits = search(q, n)
@@ -892,8 +1109,8 @@ def write_meta(items: list[dict], mode: str, plist: str, shuffle: bool, autoplay
     srcs = m.get("src") if isinstance(m.get("src"), dict) else {}
     for it in items:
         vid = it.get("id") or vid_of(it.get("url", ""))
-        if vid and it.get("artist") and it.get("title"):
-            info[vid] = [it["title"], it["artist"]]
+        if vid and it.get("title") and it["title"] != vid:
+            info[vid] = [it["title"], it.get("artist") or ""]
         if vid and (it.get("src") or src):
             srcs[vid] = it.get("src") or src
     m["info"], m["src"] = dict(list(info.items())[-3000:]), dict(list(srcs.items())[-3000:])
@@ -996,12 +1213,15 @@ _AUDIO_CACHE: dict = {}
 
 
 def _has_audio() -> bool:
+    """Linux: a sound server socket (PipeWire or PulseAudio) in the user's runtime dir, or a sound card the kernel knows about."""
+    for base in (os.environ.get("XDG_RUNTIME_DIR"), f"/run/user/{os.getuid()}"):
+        if base and any(Path(base, n).exists() for n in ("pipewire-0", "pulse/native")):
+            return True
     try:
-        r = subprocess.run(mpv_cmd() + ["--no-config", "--audio-device=help"], capture_output=True, text=True, timeout=10, env=tool_env())
-    except (OSError, subprocess.SubprocessError):
-        return True       # cannot tell: do not block
-    devs = [ln.split("'")[1] for ln in r.stdout.splitlines() if ln.strip().startswith("'") and ln.count("'") >= 2]
-    return any(d not in ("auto", "null") for d in devs)
+        cards = Path("/proc/asound/cards").read_text()
+        return bool(cards.strip()) and "no soundcards" not in cards
+    except OSError:
+        return False
 
 
 class PlayGuard:
@@ -1205,9 +1425,14 @@ def write_state(props: dict) -> None:
          "radio": vid_of(str(props.get("path") or "")) in RADIO["ids"], "mix": vid_of(str(props.get("path") or "")) in RADIO["mix"],
          "source": RADIO["src"].get(vid_of(str(props.get("path") or "")), ""),
          "why": props.get("why") or "" if status == "paused" else "",
-         "fail": props.get("fail") or "", "taken_at": props.get("taken_at") or 0, "mpris": bool(props.get("_mpris"))}
+         "fail": props.get("fail") or "", "taken_at": props.get("taken_at") or 0, "mpris": bool(props.get("_mpris")),
+         "shuffle": bool(RADIO.get("shuffle"))}
     kind, who = why_kind(d["why"]) if status == "paused" else ("", "")
     d["kind"], d["by"] = kind, who
+    pair = (RADIO.get("info") or {}).get(vid_of(str(props.get("path") or "")))
+    if isinstance(pair, list) and len(pair) == 2:
+        d["song"], d["artist_name"] = str(pair[0]), str(pair[1])
+        d["title"] = f"{pair[0]} - {pair[1]}" if pair[1] else str(pair[0])
     tmp = STATE.with_suffix(".tmp")
     try:
         tmp.write_text(json.dumps(d))
@@ -1507,7 +1732,7 @@ async def sync_publisher(props: dict) -> None:
 CONFIG_FILE = AUTH_DIR / "config.json"   # {"autoplay": true}
 RADIO_BATCH = 20
 RADIO_LEAD = 30.0   # with nothing queued after the current track, radio is fetched when it is this close to ending (or on `next`)
-RADIO = {"ids": set(), "mix": set(), "src": {}, "last_fail": 0.0}
+RADIO = {"ids": set(), "mix": set(), "src": {}, "info": {}, "last_fail": 0.0}
 
 
 def autoplay_enabled() -> bool:
@@ -1539,7 +1764,8 @@ def radio_pick(tracks: list[dict], seen: set, n: int = RADIO_BATCH) -> list[dict
             continue
         got.add(vid)
         artists = ", ".join(a["name"] for a in t.get("artists") or [] if a.get("name"))
-        out.append({"id": vid, "url": watch_url(vid), "title": t.get("title", "?"), "artist": artists, "duration": _dur(t), "radio": True})
+        ttl, artists = tidy(t.get("title", "?"), artists)
+        out.append({"id": vid, "url": watch_url(vid), "title": ttl, "artist": artists, "duration": _dur(t), "radio": True})
         if len(out) >= n:
             break
     return out
@@ -1649,6 +1875,8 @@ def mark_radio() -> None:
     m = read_meta()
     RADIO["ids"], RADIO["mix"] = set(m.get("radio") or []), set(m.get("mix") or [])
     RADIO["src"] = m.get("src") if isinstance(m.get("src"), dict) else {}
+    RADIO["info"] = m.get("info") if isinstance(m.get("info"), dict) else {}
+    RADIO["shuffle"] = bool(m.get("shuffle"))
 
 
 async def autoplay_loop(props: dict) -> None:
@@ -1872,8 +2100,12 @@ def run_ctl(c: dict) -> None:
         ipc(["playlist-move", n, to])
     elif op == "clear":
         ipc(["playlist-clear"])
+    elif op in ("clear_after", "clear_before"):
+        apply_clear(op[6:], n)
     elif op == "watch":
         WATCH["until"] = time.time() + 15
+    elif op == "shuffle":
+        do_shuffle("off" if read_meta().get("shuffle") else "on")
     elif op in ("add", "playnext", "playnow"):
         enqueue_item({"id": c["vid"], "url": watch_url(c["vid"]), "title": c.get("title") or "", "artist": c.get("artist") or ""}, op)
 
@@ -2346,18 +2578,48 @@ FPS = 12
 
 
 def term_color_mode(mono: bool) -> str:
+    """"true" (24-bit RGB escapes, preferred), "256" or "mono". The same rule on every platform: COLORTERM, Windows Terminal
+    (WT_SESSION), known truecolor terminal programs, and any Windows console with escape processing (Windows 10 1703 and later)."""
     if mono:
         return "mono"
     ct = os.environ.get("COLORTERM", "").lower()
-    if ct in ("truecolor", "24bit") or os.environ.get("WT_SESSION"):
+    if ct in ("truecolor", "24bit") or os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM") in ("vscode", "iTerm.app", "WezTerm", "Hyper"):
+        return "true"
+    if WIN:
         return "true"
     if "256" in os.environ.get("TERM", ""):
         return "256"
     return "mono"
 
 
+ART_ADJ = {"b": 1.0, "c": 1.0}     # art brightness and contrast, the same curve on every platform (config art_brightness / art_contrast)
+
+
+def art_adjust(v: int) -> int:
+    x = ((v / 255.0 - 0.5) * ART_ADJ["c"] + 0.5) * ART_ADJ["b"]
+    return max(0, min(255, int(round(x * 255))))
+
+
+def art_luminance(rows: list[str]) -> float:
+    """Average luminance (0..255) of the 24-bit colours in rendered art rows; for comparing machines."""
+    vals = [0.299 * int(m.group(1)) + 0.587 * int(m.group(2)) + 0.114 * int(m.group(3)) for r in rows for m in re.finditer(r"\x1b\[38;2;(\d+);(\d+);(\d+)m", "\x1b[0m" + r)]
+    return sum(vals) / len(vals) if vals else 0.0
+
+
+def load_art_adjust() -> None:
+    for key, name in (("b", "art_brightness"), ("c", "art_contrast")):
+        try:
+            ART_ADJ[key] = max(0.3, min(2.5, float(cfg_get(name, 1.0))))
+        except (TypeError, ValueError):
+            ART_ADJ[key] = 1.0
+
+
+VT_SAVED: dict = {}
+
+
 def enable_vt() -> bool:
-    """Windows: switch the console to ANSI escape handling. Always True elsewhere."""
+    """Windows: switch the console to ANSI escape handling (VT processing, and no automatic carriage return on newline), remembering the
+    old modes so restore_vt() can put them back. Always True elsewhere."""
     if not WIN:
         return True
     try:
@@ -2370,10 +2632,24 @@ def enable_vt() -> bool:
             if not k32.GetConsoleMode(h, ctypes.byref(mode)):
                 ok = False
                 continue
-            ok = bool(k32.SetConsoleMode(h, mode.value | 0x4)) and ok   # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            VT_SAVED.setdefault(std, mode.value)
+            ok = bool(k32.SetConsoleMode(h, mode.value | 0x4 | 0x8)) and ok   # VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN
         return ok
     except Exception:  # noqa: BLE001
         return False
+
+
+def restore_vt() -> None:
+    if not WIN:
+        return
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        for std, mode in VT_SAVED.items():
+            k32.SetConsoleMode(k32.GetStdHandle(std), mode)
+        VT_SAVED.clear()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 ART = {"cache": {}, "pending": set(), "failed": {}}
@@ -2418,7 +2694,7 @@ def image_to_art(data: bytes, w: int, h: int, mode: str) -> list[str]:
     for y in range(h):
         out, last = [], None
         for x in range(w):
-            r, g, b = px[x, y]
+            r, g, b = (art_adjust(v) for v in px[x, y])
             ch = RAMP[min(len(RAMP) - 1, int((0.299 * r + 0.587 * g + 0.114 * b) / 256 * len(RAMP)))]
             if mode != "mono":
                 col = f"\x1b[38;2;{r};{g};{b}m" if mode == "true" else \
@@ -2448,7 +2724,7 @@ def logo_art(w: int, h: int) -> list[str]:
 
 def start_art(vid: str, w: int, h: int, mode: str) -> list[str]:
     """Art rows now (cached, or the logo while a background thread fetches and converts)."""
-    key = (vid, w, h, mode)
+    key = (vid, w, h, mode, round(ART_ADJ["b"], 2), round(ART_ADJ["c"], 2))
     if key in ART["cache"]:
         return ART["cache"][key]
     if not vid or time.time() < ART["failed"].get(key, 0):
@@ -2554,24 +2830,70 @@ def fit(s: str, w: int) -> str:
     return "".join(out) + "~"
 
 
-HINTS = {
-    "now": "space pause  n/p next prev  +/- vol  </> or arrows seek  Tab panels  / search  D devices  t take  ? help  q quit",
-    "queue": "up/down select  Enter jump  d remove  K/J move  c clear  / search  Tab panels  D devices  ? help  q quit",
-    "search": "up/down select  Enter play now  a add  n play next  m mix  / new search  Esc close  ? help",
-    "devices": "up/down select  Enter view that device  Esc back",
-    "input": "type your search  Enter search  Esc cancel  Ctrl+U clear",
+HINT_PAIRS = {
+    "now": [("Space", "pause"), ("n/p", "skip"), ("</>", "seek"), ("s", "shuffle"), ("m", "mix"), ("/", "search"), ("?", "help")],
+    "queue": [("Enter", "jump"), ("d", "remove"), ("m", "mix"), ("s", "shuffle"), ("/", "search"), ("?", "help")],
+    "search": [("Enter", "play"), ("a", "add"), ("n", "next"), ("m", "mix"), ("Esc", "close"), ("?", "help")],
+    "devices": [("Enter", "view"), ("Esc", "back"), ("?", "help")],
+    "input": [("Enter", "search"), ("Esc", "cancel"), ("Ctrl+U", "clear")],
 }
-HELP_LINES = [
-    "ytm view: keys", "",
-    "All panels   space pause/resume   + / - volume   Tab next panel   / search   D or F2 devices   ? this help   q quit",
-    "Now playing  n next   p previous   left/right (or < >) seek 10 s   t take from the most recent other device",
-    "Queue        up/down or j/k select   Enter jump to it   d or Delete remove   K/J or Shift+up/down move   c clear upcoming (y/n)",
-    "Search       / opens the prompt (Enter searches, Esc cancels, Ctrl+U clears), then in the results:",
-    "             Enter play now   a add to the queue   n play next   m start a mix   Esc close",
-    "Devices      Enter views that device from here; space, n, p, +/-, seek, queue keys then control it",
-    "Taken        when another device took the session: v views that device, t takes it back",
-    "", "Press any key to close.",
+HINT_OFF_KEYS = ("n/p", "</>", "Enter", "d", "K/J", "c", "m", "s")     # not possible for a session outside ytm
+
+
+def hint_line(panel: str, cols: int, disabled=(), color: bool = True) -> str:
+    """The bottom row: the 4 or 5 most useful keys of the panel as keycaps, always ending in "? help", never wider than the screen."""
+    pairs = [(k, a) for k, a in HINT_PAIRS.get(panel, HINT_PAIRS["now"]) if not (disabled and k in HINT_OFF_KEYS and panel != "devices")]
+    cap = (lambda k: f"\x1b[1m{k}\x1b[0m\x1b[2m") if color else (lambda k: k)
+
+    def build(ps: list) -> str:
+        return "  ".join(f"{cap(k)} {a}" for k, a in ps)
+    ps = list(pairs)
+    while len(ps) > 2 and swidth(SGR_RE.sub("", build(ps))) > cols - 1:
+        drop = len(ps) - 2 if ps[-1][0] == "?" else len(ps) - 1       # keep "? help" last
+        ps.pop(drop)
+    return ("\x1b[2m" if color else "") + build(ps) + ("\x1b[0m" if color else "")
+
+
+HELP_SECTIONS = [
+    ("Everywhere", [("Space", "Play or pause"), ("+ -", "Volume up / down"), ("s", "Shuffle the upcoming tracks on / off"), ("Tab", "Next panel"), ("/", "Search"),
+                    ("D F2", "Devices"), ("r Ctrl+L", "Redraw the screen"), ("[ ]", "Art darker / brighter (saved)"), ("?", "This help"), ("q", "Quit")]),
+    ("Now playing", [("n p", "Next / previous track"), ("< >", "Seek 10 s back / forward"), ("Left Right", "Seek (this panel)"), ("m M", "Mix from this track (M: add it to the end)"), ("t", "Take from another device")]),
+    ("Queue", [("Up Down", "Select (or j k)"), ("Enter", "Jump to it"), ("d Del", "Remove"), ("K J", "Move up / down (or Shift+Up/Down)"), ("c", "Clear after / before / all upcoming"), ("m M", "Mix from the highlighted track (M: add to the end)")]),
+    ("Search", [("/", "New search (Enter runs it, Esc cancels)"), ("Enter", "Play now"), ("a", "Add to the queue"), ("n", "Play next"), ("m", "Start a mix"), ("Esc", "Close")]),
+    ("Devices", [("Enter", "View that device (its keys then control it)"), ("Esc", "Back")]),
+    ("Taken", [("v", "View the device that took it"), ("t", "Take it back")]),
 ]
+HELP_LINES = ["ytm view: keys (see the box)"]
+
+
+def help_content(width: int, color: bool) -> list[str]:
+    """The help text as styled lines for a box `width` columns wide inside: sections of key | action tables, two columns when wide."""
+    H, R, K = ("\x1b[1m\x1b[36m", "\x1b[0m", "\x1b[1m") if color else ("", "", "")
+
+    def block(title: str, rows: list, w: int) -> list[str]:
+        out = [H + title + R]
+        kw = 12
+        for keys, act in rows:
+            caps = " ".join((f"{K}[{k}]{R}" if color else f"[{k}]") for k in keys.split(" "))
+            vis = len(SGR_RE.sub("", caps))
+            out.append(caps + " " * max(1, kw + 2 - vis) + fit(act, max(4, w - kw - 2)))
+        return out
+    if width >= 104:
+        cw_ = (width - 3) // 2
+        left = block(*HELP_SECTIONS[0], cw_) + [""] + block(*HELP_SECTIONS[2], cw_) + [""] + block(*HELP_SECTIONS[4], cw_)
+        right = block(*HELP_SECTIONS[1], cw_) + [""] + block(*HELP_SECTIONS[3], cw_) + [""] + block(*HELP_SECTIONS[5], cw_)
+        n = max(len(left), len(right))
+        left += [""] * (n - len(left))
+        right += [""] * (n - len(right))
+        lines = []
+        for a, b in zip(left, right):
+            vis = len(SGR_RE.sub("", a))
+            lines.append(a + " " * max(1, cw_ + 3 - vis) + b)
+        return lines
+    lines: list[str] = []
+    for sec in HELP_SECTIONS:
+        lines += block(*sec, width) + [""]
+    return lines[:-1]
 
 
 def parse_keys(data: bytes, dec=None) -> list[str]:
@@ -2620,6 +2942,8 @@ def parse_keys(data: bytes, dec=None) -> list[str]:
                 keys.append("TAB")
             elif ch == "\x15":
                 keys.append("CTRL_U")
+            elif ch == "\x0c":
+                keys.append("CTRL_L")
             elif ch == "\x03":
                 keys.append("CTRL_C")
             elif ch >= " ":
@@ -2677,8 +3001,10 @@ def list_window(n: int, sel: int, start: int, visible: int) -> int:
     visible = max(1, visible)
     if sel < start:
         start = sel
-    if sel >= start + visible:
+    elif sel == start + visible:
         start = sel - visible + 1
+    elif sel > start + visible:
+        start = sel - visible // 3          # a jump far away: the selection lands in the top third
     return max(0, min(start, max(0, n - visible)))
 
 
@@ -2727,8 +3053,11 @@ def panel_lines(d: dict, rw: int, room: int, color: bool) -> list[str]:
     rows = d.get("queue") or []
     after, left = q_total(rows, d.get("cur_left") or 0.0)
     out.append(B + fit(f"Queue: {len(rows)} tracks, {after} after the current one" + (f", {left}" if left else ""), rw) + R)
-    if d.get("confirm") == "clear":
-        out.append("\x1b[33m" + fit("Clear every upcoming track? y / n", rw) + R if color else fit("Clear every upcoming track? y / n", rw))
+    if d.get("confirm") in ("clear", "mix"):
+        cc = d.get("clear_counts") or (0, 0, 0)
+        q_txt = (f"Clear: [a] after this song ({cc[0]})  [b] before this song ({cc[1]})  [u] all upcoming ({cc[2]})  Esc cancel"
+                 if d["confirm"] == "clear" else f"Replace {d.get('mix_n', 0)} upcoming tracks with this mix? y / n  (M adds it instead)")
+        out.append(("\x1b[33m" + fit(q_txt, rw) + R) if color else fit(q_txt, rw))
     if d.get("noqueue"):
         out.append(DIM + fit(d["noqueue"], rw) + R)
         return out[:room]
@@ -2738,15 +3067,41 @@ def panel_lines(d: dict, rw: int, room: int, color: bool) -> list[str]:
     vis = room - len(out)
     cur = next((i for i, r in enumerate(rows) if r.get("current")), 0)
     sel = d.get("qsel")
-    st = list_window(len(rows), cur if sel is None else sel, d.get("qstart", cur), vis)
+    focus = cur if sel is None else sel
+    start0 = d.get("qstart")
+    if start0 is None or not (start0 <= cur < start0 + vis) and sel is None:
+        start0 = max(0, cur - vis // 3)             # the playing track sits in the top third
+    n = len(rows)
+    st, eff = start0, vis
+    for _ in range(3):                              # leave room for the "more above/below" lines, keep the focus on screen
+        eff = vis - (1 if st > 0 else 0) - (1 if st + vis - (1 if st > 0 else 0) < n else 0)
+        st = list_window(n, focus, st, max(1, eff))
     d["qstart"] = st
-    for i in range(st, min(len(rows), st + vis)):
+    end = min(n, st + max(1, eff))
+    width = len(str(n))
+    if st > 0:
+        out.append(DIM + fit(f"   ... {st} more above", rw) + R)
+    for i in range(st, end):
         r = rows[i]
         flags = (" [mix]" if r.get("mix") else "") + (" [radio]" if r.get("radio") else "") + (" [ask]" if r.get("source") == "ask" else "")
         mark = "*" if r.get("current") else " "
-        out.append(row_line(f" {mark}{r['n']:>3} {r['title'] or '(loading title)'}" + (f" - {r['artist']}" if r.get("artist") else ""),
+        out.append(row_line(f" {mark}{r['n']:>{width}} {r['title'] or '(loading title)'}" + (f" - {r['artist']}" if r.get("artist") else ""),
                             (r.get("duration") or "") + flags, rw, sel is not None and i == sel, color))
+    if end < n:
+        out.append(DIM + fit(f"   ... {n - end} more below", rw) + R)
     return out[:room]
+
+
+def art_dims(cols: int, rows: int, panel: str) -> tuple[int, int]:
+    """(width, height) of the art block for this screen and panel, (0, 0) when there is no room or the panel needs the space."""
+    wide = cols >= 90 and rows >= 24
+    if not (cols >= 64 and rows >= 16 and (wide or panel == "now")):
+        return 0, 0
+    ah = min(rows - 4, 20)
+    aw = ah * 2
+    if aw > cols // 2:
+        aw, ah = (cols // 2) // 2 * 2, (cols // 2) // 4 * 2
+    return aw, ah
 
 
 def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list[float] | None, color: bool = True) -> list[str]:
@@ -2758,21 +3113,15 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
     panel = d.get("panel") or "now"
     wide = cols >= 90 and rows >= 24
     show_now = wide or panel == "now"
-    show_list = (wide and True) or panel != "now"
+    show_list = wide or panel != "now"
     out: list[str] = []
-    big = cols >= 64 and rows >= 16 and show_now
-    aw = ah = 0
-    if big:
-        ah = min(rows - 4, 20 if wide else 20)
-        aw = ah * 2
-        if aw > cols // 2:
-            aw, ah = (cols // 2) // 2 * 2, (cols // 2) // 4 * 2
+    aw, ah = art_dims(cols, rows, panel) if show_now else (0, 0)
     rw = max(1, cols - (aw + 3 if aw else 0) - 1)     # never the last column: some terminals wrap there
     right: list[str] = []
     if d.get("header"):
         right.append(("\x1b[36m" if color else "") + fit(d["header"], rw) + R)
     if show_now and (d.get("local") or d.get("remote")):
-        t, a = split_title(d.get("title") or "")
+        t, a = (d["song"], d.get("artist_name") or "") if "song" in d else split_title(d.get("title") or "")
         right.append(B + fit(t or "(loading)", rw) + R)
         right.append(fit(a, rw))
         right.append("")
@@ -2793,7 +3142,7 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
             state = ("\x1b[31m" if color else "") + "STOPPED: " + fit(str(d["fail"]), max(10, rw - 12)) + R
         src = d.get("source") or ("radio" if d.get("radio") else "")
         tag = f"   [{src}]" if src in ("radio", "mix", "ask", "device", "playlist") else ""
-        right.append(fit(f"{state}   vol {'-' if d.get('vol') is None and d.get('remote') else int(d.get('vol') or 0)}   track {(d.get('index') or 0) + 1}/{d.get('count') or 0}{tag}", rw))
+        right.append(fit(f"{state}   vol {'-' if d.get('vol') is None and d.get('remote') else int(d.get('vol') or 0)}" + ("  SHUFFLE" if d.get("shuffle") else "") + f"   track {(d.get('index') or 0) + 1}/{d.get('count') or 0}{tag}", rw))
         right.append(DIM + fit("next: " + (d.get("next") or "(end of queue)"), rw) + R)
         if d.get("note"):
             right.append(DIM + fit(d["note"], rw) + R)
@@ -2825,15 +3174,12 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
         right.append(fit(d["msg"], rw))
     if show_list:
         room = body_h - len(right) - (1 if right and right[-1] != "" else 0)
-        lines = panel_lines(d if d.get("panel") != "now" else dict(d, panel="queue"), rw, room, color)
+        lines = panel_lines(d if d.get("panel") not in ("now", "devices") else dict(d, panel="queue"), rw, room, color)
         if right and right[-1] != "":
             right.append("")
         right += lines
     elif d.get("help"):
         pass
-    if d.get("help"):
-        right = [fit(x, cols - 1) for x in HELP_LINES]
-        aw = 0
     for i in range(body_h):
         r = right[i] if i < len(right) else ""
         if aw:
@@ -2843,36 +3189,207 @@ def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list
             out.append(left + R + "\x00" + r)   # left | right: painted separately, so bars never repaint the art
         else:
             out.append(r)
-    hint = HINTS["input" if d.get("input") is not None else panel]
-    for k in d.get("disabled") or ():
-        hint = hint.replace(k, "")
-    if d.get("input") is not None:
-        out.append(DIM + fit(hint, cols - 1) + R)
-        out.append(fit("/ " + d["input"] + "_", cols - 1))
-    else:
-        out.append("")
-        out.append(DIM + fit(hint if not d.get("hint_override") else d["hint_override"], cols - 1) + R)
+    out.append("")
+    out.append(d["footer_note"] if d.get("footer_note") else hint_line("input" if d.get("input") is not None else panel, cols, d.get("disabled"), color))
     return out
 
 
-def paint(prev: list[str] | None, lines: list[str], rcol: int = 0) -> str:
-    """Escape codes that bring the screen from prev to lines, touching only what changed. A line may be
-    "left\x00right": the right part starts at column rcol and is repainted on its own."""
-    buf = []
-    for i, ln in enumerate(lines):
-        old = prev[i] if prev is not None and i < len(prev) else None
-        if old == ln:
+SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
+
+
+def sgr_string(st: tuple) -> str:
+    bold, dim, rev, fg, bg = st
+    if not (bold or dim or rev or fg or bg):
+        return ""
+    return "\x1b[0m" + ("\x1b[1m" if bold else "") + ("\x1b[2m" if dim else "") + ("\x1b[7m" if rev else "") + fg + bg
+
+
+def sgr_apply(st: tuple, code: str) -> tuple:
+    bold, dim, rev, fg, bg = st
+    nums = [int(x) if x else 0 for x in code.split(";")] if code else [0]
+    i = 0
+    while i < len(nums):
+        n = nums[i]
+        if n == 0:
+            bold = dim = rev = False
+            fg = bg = ""
+        elif n == 1:
+            bold = True
+        elif n == 2:
+            dim = True
+        elif n == 22:
+            bold = dim = False
+        elif n == 7:
+            rev = True
+        elif n == 27:
+            rev = False
+        elif n in (38, 48) and i + 1 < len(nums):
+            take = 4 if nums[i + 1] == 2 else 2
+            seq = "\x1b[" + ";".join(str(x) for x in nums[i:i + 1 + take]) + "m"
+            if n == 38:
+                fg = seq
+            else:
+                bg = seq
+            i += take
+        elif 30 <= n <= 37 or 90 <= n <= 97:
+            fg = f"\x1b[{n}m"
+        elif n == 39:
+            fg = ""
+        elif 40 <= n <= 47 or 100 <= n <= 107:
+            bg = f"\x1b[{n}m"
+        elif n == 49:
+            bg = ""
+        i += 1
+    return (bold, dim, rev, fg, bg)
+
+
+def to_cells(line: str, width: int) -> list[tuple[str, str]]:
+    """A line (with SGR colour codes) as exactly-positioned cells (style, character); a wide character takes two cells, the second
+    one empty. Anything past `width` columns is dropped. Other escape sequences are ignored."""
+    cells: list[tuple[str, str]] = []
+    st = (False, False, False, "", "")
+    i, n = 0, len(line)
+    while i < n and len(cells) < width:
+        ch = line[i]
+        if ch == "\x1b":
+            m = SGR_RE.match(line, i)
+            if m:
+                st = sgr_apply(st, m.group(1))
+                i = m.end()
+            else:
+                i += 1
             continue
-        if "\x00" in ln and rcol:
+        w = cw(ch)
+        i += 1
+        if ch < " " or ch == "\x7f":
+            continue
+        if w == 0:
+            if cells and cells[-1][1]:
+                cells[-1] = (cells[-1][0], cells[-1][1] + ch)
+            continue
+        if len(cells) + w > width:
+            break
+        style = sgr_string(st)
+        cells.append((style, ch))
+        if w == 2:
+            cells.append((style, ""))
+    return cells
+
+
+def pad_cells(cells: list, width: int) -> list:
+    return (cells + [("", " ")] * max(0, width - len(cells)))[:width]
+
+
+def compose(cols: int, rows: int, lines: list[str]) -> tuple[list[list[tuple[str, str]]], int]:
+    """The frame lines as a grid of exactly rows x cols cells. A line "left\x00right" is an art column plus a right panel: the left part
+    is padded to the art width, three blank columns follow, and the right part is cut to the room that is left, so nothing from
+    one side can land on the other."""
+    aw = 0
+    for ln in lines:
+        if "\x00" in ln:
+            aw = max(aw, len(to_cells(ln.split("\x00", 1)[0], cols)))
+    grid = []
+    for r in range(rows):
+        ln = lines[r] if r < len(lines) else ""
+        if "\x00" in ln:
             left, right = ln.split("\x00", 1)
-            oleft, _, oright = (old or "").partition("\x00")
-            if old is None or left != oleft:
-                buf.append(f"\x1b[{i + 1};1H{left}\x1b[0m")
-            if old is None or right != oright:
-                buf.append(f"\x1b[{i + 1};{rcol}H{right}\x1b[0m\x1b[K")
+            rest = max(0, cols - aw - 3)
+            row = pad_cells(to_cells(left, aw), aw) + pad_cells([], 3) + pad_cells(to_cells(right, rest), rest)
         else:
-            buf.append(f"\x1b[{i + 1};1H{ln.replace(chr(0), ' ')}\x1b[0m\x1b[K")
-    return "".join(buf)
+            row = pad_cells(to_cells(ln, cols), cols)
+        grid.append(row[:cols])
+    return grid, aw
+
+
+def render_cells(cells: list) -> str:
+    out, cur = ["\x1b[0m"], ""
+    for style, ch in cells:
+        if not ch:
+            continue
+        if style != cur:
+            out.append("\x1b[0m" + style if style else "\x1b[0m")
+            cur = style
+        out.append(ch)
+    out.append("\x1b[0m")
+    return "".join(out)
+
+
+def paint_grid(prev: list | None, grid: list, cols: int) -> str:
+    """Escape codes that bring the screen from `prev` to `grid`, only for the cells that changed (each run is addressed by row and
+    column). The last column is never written: some terminals wrap or scroll there."""
+    out = []
+    emit = cols - 1
+    for r, row in enumerate(grid):
+        old = prev[r] if prev is not None and r < len(prev) else None
+        c = 0
+        while c < emit:
+            if old is not None and old[c] == row[c]:
+                c += 1
+                continue
+            start = c - 1 if (row[c][1] == "" and c > 0) else c
+            end = c
+            while end < emit and (old is None or old[end] != row[end]):
+                end += 1
+            while end < emit and row[end][1] == "":
+                end += 1
+            out.append(f"\x1b[{r + 1};{start + 1}H" + render_cells(row[start:end]))
+            c = end
+    return "".join(out)
+
+
+def draw_box(grid: list, top: int, left: int, w: int, title: str, lines: list[str], selected: int | None = None, color: bool = True,
+             rounded: bool = False) -> None:
+    """A bordered box drawn inside the cell grid (an overlay): +-- title --+ and | content |, `selected` shown in reverse."""
+    rows, cols = len(grid), len(grid[0]) if grid else 0
+    w = max(6, min(w, cols - left))
+    h = len(lines) + 2
+    ttl = f"- {title} " if title else ""
+    tl, tr, bl, br, hz, vt = ("\u256d", "\u256e", "\u2570", "\u256f", "\u2500", "\u2502") if rounded else ("+", "+", "+", "+", "-", "|")
+    box = [tl + ttl.replace("-", hz) + hz * max(0, w - 2 - len(ttl)) + tr]
+    for i, ln in enumerate(lines):
+        inner = to_cells(ln, w - 4)
+        if selected is not None and i == selected and color:
+            inner = [(("\x1b[0m\x1b[7m"), ch) for _s, ch in pad_cells(inner, w - 4)]
+        box.append([("", vt), ("", " ")] + pad_cells(inner, w - 4) + [("", " "), ("", vt)])
+    box.append(bl + hz * (w - 2) + br)
+    for k, row in enumerate(box):
+        r = top + k
+        if not 0 <= r < rows:
+            continue
+        cells = pad_cells(to_cells(row, w), w) if isinstance(row, str) else row
+        grid[r][left:left + w] = cells[:w]
+        del grid[r][cols:]
+
+
+def overlays(grid: list, d: dict, color: bool) -> None:
+    """Help, the device switcher and the search prompt as boxes over the composed frame."""
+    rows, cols = len(grid), len(grid[0]) if grid else 0
+    if d.get("help"):
+        for row in grid:        # the viewer stays visible behind the box, dimmed
+            for i, (st, ch) in enumerate(row):
+                row[i] = ((st or "\x1b[0m") + ("" if "\x1b[2m" in st else "\x1b[2m"), ch)
+        w = min(cols - 2, 112)
+        content = help_content(w - 4, color)
+        room = max(1, rows - 5)
+        scroll = max(0, min(int(d.get("hscroll") or 0), max(0, len(content) - room)))
+        d["hscroll"] = scroll
+        view = content[scroll:scroll + room]
+        more = len(content) > room
+        foot = ("\x1b[2m" if color else "") + ("Up/Down scroll   " if more else "") + "Esc or ? to close" + ("\x1b[0m" if color else "")
+        lines = view + [""] * (room - len(view)) + [foot]
+        draw_box(grid, max(0, (rows - len(lines) - 2) // 2), max(0, (cols - w) // 2), w, "ytm keys", lines, None, color,
+                 rounded=not d.get("mono_box"))
+        return
+    if d.get("panel") == "devices":
+        devs = [x["line"] for x in d.get("devices") or []] or ["(no devices)"]
+        lines = [fit(x, cols - 6) for x in devs][:max(1, rows - 4)]
+        w = min(cols - 2, max(swidth(x) for x in lines) + 4, 100)
+        w = max(w, 30)
+        draw_box(grid, max(0, (rows - len(lines) - 2) // 2), max(0, (cols - w) // 2), w, "devices", lines, min(d.get("dsel", 0), len(lines) - 1), color)
+    if d.get("input") is not None:
+        w = min(cols - 4, 70)
+        txt = fit("/ " + d["input"] + "_", w - 4) if swidth("/ " + d["input"] + "_") <= w - 4 else "..." + "".join(list("/ " + d["input"] + "_")[-(w - 8):])
+        draw_box(grid, max(0, rows - 5), max(0, (cols - w) // 2), w, "search", [txt], None, color)
 
 
 def local_state() -> dict:
@@ -2901,7 +3418,12 @@ class ViewState:
         self.searching = False
         self.perr = ""
         self.confirm = ""
+        self.pending: dict | None = None
+        self.mix_n = 0
         self.help = False
+        self.hscroll = 0
+        self.redraw = False
+        self.note_until = 0.0
         self.msg, self.msg_until = "", 0.0
         self.busy = False
         self.all: tuple | None = None       # (now, devs, me, ext list, fetched local time)
@@ -2939,13 +3461,13 @@ def remote_display(V: ViewState, now_t: float) -> dict:
             pos = ds.get("position") or 0
         rows = []
         for i, it in enumerate(q):
-            t, a = split_title(it.get("title") or "") if it.get("title") else ("", "")
+            t, a = show_title(it.get("title") or "") if it.get("title") else ("", "")
             rows.append({"n": i + 1, "id": it["id"], "title": t or it.get("title") or "", "artist": a, "duration": "", "current": i == idx,
                          "mix": False, "radio": False, "source": ""})
         cur = q[idx] if q else None
         nxt = q[idx + 1] if cur and idx + 1 < len(q) else None
         t, a = split_title((cur or {}).get("title") or ds.get("title") or "")
-        d.update(title=(f"{t} - {a}" if a else t) if cur else "", status=state, pos=pos, dur=ds.get("duration") or 0, vol=None, index=idx,
+        d.update(shuffle=bool(ds.get("shuffle")), title=(f"{t} - {a}" if a else t) if cur else "", status=state, pos=pos, dur=ds.get("duration") or 0, vol=None, index=idx,
                  count=len(q), next=split_title(nxt["title"])[0] + (f" - {split_title(nxt['title'])[1]}" if split_title(nxt["title"])[1] else "")
                  if nxt and nxt.get("title") else ("(loading title)" if nxt else ""), queue=rows, vid=cur["id"] if cur else "",
                  cur_left=max(0.0, (ds.get("duration") or 0) - pos))
@@ -2988,6 +3510,9 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
     """Handle one key. Returns True to quit. `act(op, **kw)` controls the viewed session; hooks: search(q), take(), view(target),
     mix(item), play_account(q), queue(), results(), dev_rows()."""
     remote = V.target is not None
+    if k == "CTRL_L":
+        hooks["redraw"]()
+        return False
     if V.input is not None:
         if k == "ENTER":
             q, V.input = V.input.strip(), None
@@ -3006,18 +3531,38 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
             V.input += k
         return False
     if V.help:
-        V.help = False
+        if k in ("ESC", "?", "q", "CTRL_C"):
+            V.help, V.hscroll = False, 0
+        elif k in ("UP", "k"):
+            V.hscroll = max(0, V.hscroll - 1)
+        elif k in ("DOWN", "j"):
+            V.hscroll += 1
+        elif k in ("TAB", "ENTER"):
+            pass
         return False
-    if V.confirm == "clear":
-        V.confirm = ""
-        if k in ("y", "Y"):
+    if V.confirm:
+        what, V.confirm = V.confirm, ""
+        if what == "clear" and k in ("a", "A"):
+            act("clear_after", n=V.qsel)
+            V.say("cleared after this song")
+        elif what == "clear" and k in ("b", "B"):
+            act("clear_before", n=V.qsel)
+            V.say("cleared before this song")
+        elif what == "clear" and k in ("u", "U", "y", "Y"):
             act("clear")
             V.say("cleared the upcoming queue")
+        elif k in ("y", "Y") and what == "mix" and V.pending:
+            hooks["mix"](V.pending, False)
+        elif k == "M" and what == "mix" and V.pending:
+            hooks["mix"](V.pending, True)
         return False
     if k in ("q", "Q", "CTRL_C"):
         return True
     if k == "?":
-        V.help = True
+        V.help, V.hscroll = True, 0
+        return False
+    if k == "r":
+        hooks["redraw"]()
         return False
     if k == "/":
         V.prev_panel = V.panel if V.panel != "search" else V.prev_panel
@@ -3030,6 +3575,9 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
         V.qsel = max(0, min(V.qsel, len(rows) - 1)) if V.panel == "queue" and rows else V.qsel
         if V.panel == "queue":
             V.qsel = next((i for i, r in enumerate(rows) if r.get("current")), 0)
+        return False
+    if k in ("[", "]") and V.input is None:
+        hooks["art"](-0.1 if k == "[" else 0.1)
         return False
     if k in ("D", "F2"):
         V.panel, V.dsel = "devices", 0
@@ -3046,6 +3594,8 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
             V.panel = "now"
         elif k == "ESC":
             V.panel = "now"
+        elif k in ("s", "S"):
+            act("shuffle")
         return False
     if V.panel == "search":
         res = V.results
@@ -3055,6 +3605,8 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
             V.rsel = min(len(res) - 1, V.rsel + 1)
         elif k == "ESC":
             V.panel = "now"
+        elif k in ("s", "S"):
+            act("shuffle")
         elif res and k in ("ENTER", "a", "n", "m"):
             r = res[min(V.rsel, len(res) - 1)]
             if r.get("action") == "account":
@@ -3066,7 +3618,7 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
                 if remote:
                     V.say("mix starts on this machine only; view this machine to use it")
                 else:
-                    hooks["mix"](r)
+                    hooks["mix"](r, False)
             else:
                 op = {"ENTER": "playnow", "a": "add", "n": "playnext"}[k]
                 act(op, vid=r["id"], title=r["title"], artist=r.get("artist") or "")
@@ -3093,6 +3645,21 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
         elif k == "c" and n > 1:
             V.confirm = "clear"
             return False
+        elif k in ("m", "M") and n:
+            r = rows[min(V.qsel, n - 1)]
+            if remote:
+                V.say("mix starts on this machine only; view this machine to use it")
+            elif k == "M":
+                hooks["mix"](r, True)
+            else:
+                cur = next((i for i, x in enumerate(rows) if x.get("current")), 0)
+                manual = [x for x in rows[cur + 1:] if not (x.get("radio") or x.get("mix"))]
+                if len(manual) > 10:
+                    V.confirm, V.pending = "mix", r
+                    V.mix_n = len(rows) - cur - 1
+                else:
+                    hooks["mix"](r, False)
+            return False
         elif k == "ESC":
             V.panel = "now"
         if k in ("UP", "DOWN", "j", "k", "ENTER", "d", "DEL", "K", "J", "SUP", "SDOWN", "c", "ESC"):
@@ -3112,6 +3679,13 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
         act("seek", value=10)
     elif k in ("LEFT", "<") and (V.panel == "now" or k == "<"):
         act("seek", value=-10)
+    elif k in ("s", "S"):
+        act("shuffle")
+    elif k in ("m", "M"):
+        if remote:
+            V.say("mix starts on this machine only; view this machine to use it")
+        else:
+            hooks["mix_current"](k == "M")
     elif k in ("t", "T"):
         hooks["take"]()
     elif k in ("v", "V"):
@@ -3122,6 +3696,16 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
 def cmd_view(rest: list[str]) -> int:
     mono = "--mono" in rest
     rest = [a for a in rest if a != "--mono"]
+    load_art_adjust()
+    for opt, key, name in (("--art-brightness", "b", "art_brightness"), ("--art-contrast", "c", "art_contrast")):
+        if opt in rest:
+            i = rest.index(opt)
+            try:
+                ART_ADJ[key] = max(0.3, min(2.5, float(rest[i + 1])))
+            except (IndexError, ValueError):
+                raise SystemExit(f"usage: ytm view {opt} <0.3 to 2.5>   (1.0 is the default)") from None
+            cfg_set(name, ART_ADJ[key])
+            rest = rest[:i] + rest[i + 2:]
     target = rest[0] if rest else None
     if not (sys.stdout.isatty() and sys.stdin.isatty()) or os.environ.get("TERM", "") == "dumb":
         if target:
@@ -3156,7 +3740,8 @@ def cmd_view(rest: list[str]) -> int:
     out.flush()
     keys = KeyReader()
     filt = False
-    prev: list[str] | None = None
+    prev: list | None = None
+    layout_key_prev: list = [None]
     size = (0, 0)
     q_info = {"t": 0.0, "rows": [], "vid": "", "next": "", "stable": "", "stable_since": 0.0}
     levels = (0.0, 0.0, 0.0)
@@ -3282,14 +3867,25 @@ def cmd_view(rest: list[str]) -> int:
         V.say("viewing this machine" if t is None else f"viewing {t}")
         refresh_all()
 
-    def hook_mix(r: dict) -> None:
+    def hook_mix(r: dict, append: bool = False) -> None:
         import contextlib
         import io
 
         def work() -> None:
             with contextlib.redirect_stdout(io.StringIO()):
-                cmd_mix([r["id"]])
-            V.say("mix started from: " + r["title"])
+                cmd_mix([r["id"]] + (["--append"] if append else []))
+            V.say(("mix added after the queue, from: " if append else "mix started from: ") + r["title"])
+        V.say("starting the mix ...")
+        bg(work)
+
+    def hook_mix_current(append: bool = False) -> None:
+        import contextlib
+        import io
+
+        def work() -> None:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_mix(["--append"] if append else [])
+            V.say("mix added after the queue" if append else "mix started from the current track")
         V.say("starting the mix ...")
         bg(work)
 
@@ -3303,15 +3899,39 @@ def cmd_view(rest: list[str]) -> int:
             V.say("playing: " + q)
         bg(work)
 
+    def hook_art(delta: float) -> None:
+        ART_ADJ["b"] = round(max(0.3, min(2.5, ART_ADJ["b"] + delta)), 2)
+        try:
+            cfg_set("art_brightness", ART_ADJ["b"])
+        except OSError:
+            pass
+        V.say(f"art brightness {ART_ADJ['b']:.1f} (saved)")
+
     cur_rows: list[dict] = []
-    hooks = {"search": start_search, "take": hook_take, "taken_view": hook_taken_view, "view": hook_view, "mix": hook_mix, "play_account": hook_account,
-             "queue": lambda: cur_rows, "dev_rows": lambda: device_rows(V), "refresh": refresh_all}
+    hooks = {"search": start_search, "take": hook_take, "taken_view": hook_taken_view, "view": hook_view, "mix": hook_mix, "mix_current": hook_mix_current, "play_account": hook_account,
+             "queue": lambda: cur_rows, "dev_rows": lambda: device_rows(V), "refresh": refresh_all, "redraw": lambda: setattr(V, "redraw", True), "art": hook_art}
     try:
         while True:
             t0 = time.time()
             cols, rws = shutil.get_terminal_size((80, 24))
             if (cols, rws) != size:
                 size, prev = (cols, rws), None
+                out.write("\x1b[2J")
+            if V.redraw:        # Ctrl+L or r: forget everything drawn, re-detect the terminal, drop this track's art, re-read the state
+                V.redraw = False
+                prev, layout_key_prev[0], size = None, None, (0, 0)
+                mode = term_color_mode(mono) if enable_vt() else "mono"
+                for key in [k for k in ART["cache"] if k[0] == q_info["vid"]]:
+                    ART["cache"].pop(key, None)
+                for key in [k for k in ART["failed"] if k[0] == q_info["vid"]]:
+                    ART["failed"].pop(key, None)
+                try:
+                    (HOME / "art" / f"{q_info['vid']}.jpg").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                q_info["t"] = 0.0
+                fetch["t"] = 0.0
+                V.note_until = time.time() + 2.0
                 out.write("\x1b[2J")
             remote = V.target is not None
             if remote and t0 - fetch["t"] > 1.2:
@@ -3398,7 +4018,15 @@ def cmd_view(rest: list[str]) -> int:
             d["qsel"] = V.qsel if V.panel == "queue" else None
             d["qstart"], d["rstart"], d["rsel"], d["dsel"] = V.qstart, V.rstart, V.rsel, V.dsel
             d["results"], d["query"], d["searching"], d["perr"] = V.results, V.query, V.searching, V.perr
-            d["input"], d["help"], d["confirm"] = V.input, V.help, V.confirm
+            d["input"], d["help"], d["confirm"], d["mix_n"] = V.input, V.help, V.confirm, V.mix_n
+            if V.confirm == "clear" and cur_rows:
+                cu = next((i for i, r in enumerate(cur_rows) if r.get("current")), 0)
+                n_ = len(cur_rows)
+                hh = max(0, min(V.qsel, n_ - 1))
+                d["clear_counts"] = (len(clear_plan("after", hh, cu, n_)), len(clear_plan("before", hh, cu, n_)), n_ - 1)
+            d["hscroll"], d["mono_box"] = V.hscroll, mono
+            if t0 < V.note_until:
+                d["footer_note"] = "\x1b[2mredrawn\x1b[0m"
             if V.panel == "devices":
                 d["devices"] = device_rows(V)
             if remote and V.neterr and not d.get("msg"):
@@ -3410,23 +4038,25 @@ def cmd_view(rest: list[str]) -> int:
             if remote and not d.get("disabled") and d.get("header") and False:
                 pass
             # art: only for a track that has stayed put for a moment (never a fetch per rapid change)
-            wide = cols >= 90 and rws >= 24
-            big = cols >= 64 and rws >= 16 and (wide or V.panel == "now")
-            ah = min(rws - 4, 20) if big else 0
-            aw = ah * 2
-            if aw > cols // 2:
-                aw, ah = (cols // 2) // 2 * 2, (cols // 2) // 4 * 2
+            aw, ah = art_dims(cols, rws, V.panel)
             stable = vid_now if (t0 - q_info["stable_since"] > 0.4 or remote) else q_info.get("stable", "")
             q_info["stable"] = stable
             art = start_art(stable, aw, ah, mode) if (aw and (d.get("local") or d.get("remote")) and stable) else None
             nb = max(4, min(60, cols - (aw + 3 if aw else 0) - 1))
             bars = bars_state.step(nb, *levels, t0) if (d.get("local") or d.get("remote")) and d.get("status") == "playing" else (bars_state.step(nb, 0, 0, 0, t0) if d.get("local") else None)
             frame = build_frame(cols, rws, d, art, bars, color)
-            buf = paint(prev, frame, aw + 4 if aw and not d.get("help") else 0)
+            grid, _aw = compose(cols, rws, frame)
+            overlays(grid, d, color)
+            V.hscroll = d.get("hscroll", V.hscroll)
+            lkey = (cols, rws, V.panel, bool(d.get("help")), d.get("input") is not None, _aw, V.target is None)
+            if lkey != layout_key_prev[0]:
+                layout_key_prev[0], prev = lkey, None
+                out.write("\x1b[2J")
+            buf = paint_grid(prev, grid, cols)
             if buf:
                 out.write(buf)
                 out.flush()
-            prev = frame
+            prev = grid
             for key in keys.read(max(0.0, 1.0 / FPS - (time.time() - t0))):
                 try:
                     if view_key(V, key, act, hooks):
@@ -3443,6 +4073,7 @@ def cmd_view(rest: list[str]) -> int:
                 pass
         out.write("\x1b[0m\x1b[?25h\x1b[?1049l")
         out.flush()
+        restore_vt()
         if old_term is not None:
             import termios
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term)
@@ -3483,6 +4114,7 @@ def status_text() -> str:
     word = {"taken": f"taken by {d.get('by')}", "yielded": f"yielded to {d.get('by')}"}.get(d.get("kind") or "", d["status"])
     return (f"{word}: {d['title']}  {int(pos) // 60}:{int(pos) % 60:02d}/{int(dur) // 60}:{int(dur) % 60:02d}"
             f"  vol {int(d.get('volume') or 0)}  [{(d.get('index') or 0) + 1}/{d.get('count') or 0}]" + ("  [radio]" if d.get("radio") else "") + ("  [mix]" if d.get("mix") else "")
+            + ("  [shuffle]" if d.get("shuffle") else "")
             + (f"  [{d['source']}]" if d.get("source") == "ask" else "")
             + (f"  (paused by {d['why']})" if d["status"] == "paused" and d.get("why") else ""))
 
@@ -3793,16 +4425,24 @@ def do_seek(arg: str) -> int:
     return 0
 
 
+def show_title(full: str) -> tuple[str, str]:
+    """(song, artist) of a "title - artist" string with music-video decoration cleaned off."""
+    t, a = split_title(full)
+    return clean_track(t, a) if a else (clean_track(t, "")[0], "")
+
+
 def queue_rows() -> list[dict]:
     meta = read_meta()
     radio, titles = set(meta.get("radio") or []), meta.get("titles") or {}
     mixset, srcs = set(meta.get("mix") or []), meta.get("src") if isinstance(meta.get("src"), dict) else {}
     durs = meta.get("durs") if isinstance(meta.get("durs"), dict) else {}
+    infomap = meta.get("info") if isinstance(meta.get("info"), dict) else {}
     rows = []
     for i, e in enumerate(ipc(["get_property", "playlist"]) or []):
         vid = vid_of(e.get("filename") or "")
+        pair = infomap.get(vid)
         full = titles.get(vid) or e.get("title") or ("" if vid else e.get("filename") or "")
-        t, a = split_title(full) if vid else (full, "")
+        t, a = (str(pair[0]), str(pair[1])) if isinstance(pair, list) and len(pair) == 2 else (show_title(full) if vid else (full, ""))
         rows.append({"n": i + 1, "id": vid, "title": t, "artist": a, "duration": durs.get(vid, ""), "current": bool(e.get("current")), "radio": vid in radio,
                      "mix": vid in mixset, "source": srcs.get(vid, "")})
     return rows
@@ -3857,14 +4497,14 @@ def status_fields() -> dict:
     d = load_json(STATE) if daemon_alive() else None
     if not isinstance(d, dict):
         return {"state": "stopped" if daemon_alive() else "not running", "taken_by": "", "taken_at": 0, "fail": "", "title": "", "artist": "", "pos": "0:00", "dur": "0:00",
-                "vol": 0, "index": 0, "count": 0, "radio": False, "mix": False, "source": "", "why": ""}
-    t, a = split_title(d.get("title") or "")
+                "vol": 0, "index": 0, "count": 0, "radio": False, "mix": False, "shuffle": False, "source": "", "why": ""}
+    t, a = (d["song"], d.get("artist_name") or "") if "song" in d else split_title(d.get("title") or "")
     st = d.get("status") or "stopped"
     kind = d.get("kind") or ""
     return {"state": kind if kind in ("taken", "yielded") else st, "taken_by": d.get("by") if kind == "taken" else "",
             "taken_at": d.get("taken_at") or 0 if kind == "taken" else 0, "fail": d.get("fail") or "", "title": t, "artist": a, "pos": tm(d.get("position") or 0), "dur": tm(d.get("duration") or 0),
             "vol": int(d.get("volume") or 0), "index": (d.get("index") or 0) + 1, "count": d.get("count") or 0,
-            "radio": bool(d.get("radio")), "mix": bool(d.get("mix")), "source": d.get("source") or "", "why": d.get("why") or ""}
+            "radio": bool(d.get("radio")), "mix": bool(d.get("mix")), "shuffle": bool(d.get("shuffle")), "source": d.get("source") or "", "why": d.get("why") or ""}
 
 
 def cmd_status(rest: list[str]) -> int:
@@ -4578,7 +5218,8 @@ def artist_top_songs(name: str) -> list[dict]:
     for t in songs:
         if t.get("videoId"):
             artists = ", ".join(a["name"] for a in t.get("artists") or [] if a.get("name")) or hits[0].get("artist") or name
-            out.append({"id": t["videoId"], "url": watch_url(t["videoId"]), "title": t.get("title", "?"), "artist": artists,
+            ttl, artists = tidy(t.get("title", "?"), artists)
+            out.append({"id": t["videoId"], "url": watch_url(t["videoId"]), "title": ttl, "artist": artists,
                         "duration": "", "mix": True, "src": "mix"})
     if not out:
         raise YtmError(f"{hits[0].get('artist') or name} has no top songs listed")
@@ -4599,6 +5240,7 @@ def current_track() -> tuple[str, float]:
 
 def cmd_mix(rest: list[str]) -> int:
     dry, rest = take_flag(rest, "--dry")
+    append, rest = take_flag(rest, "--append")
     o, rest = out_opts(rest)
     artist = None
     if "--artist" in rest:
@@ -4644,6 +5286,10 @@ def cmd_mix(rest: list[str]) -> int:
         emit_rows(items, o, ("id", "title", "artist", "duration"), lambda h, i: fmt(h, i))
         return 0
     ensure_daemon()
+    if append:
+        load(items, "append", src="mix")
+        print(f"Appended {len(items)} mix tracks after the current queue")
+        return 0
     load(items, "replace", "", False, start=(0, start_at) if start_at > 0 else None, autoplay=True, src="mix", mix_seed=seed)
     ipc(["set_property", "pause", False])
     remember_search("mix", [dict(x) for x in items])
@@ -4918,14 +5564,18 @@ HELP = """ytm: a terminal YouTube Music player (mpv + yt-dlp + ytmusicapi)
 
 PLAY
   ytm play "daft punk get lucky"       search, play the top hit (-n 5 queues five hits; -i to pick; --no-autoplay)
+  ytm play "https://music.youtube.com/..."   a link: video, playlist, radio or album (put links in quotes in cmd), or: ytm clip
+  ytm clip [--queue]                   play (or queue) the link or text on the clipboard (alias: ytm paste)
   ytm play 3                           play result #3 of your last `ytm search` (also: 1 4 6, 2-5)
   ytm playlist 2                       play playlist #2 from `ytm playlist` (or a name; --shuffle; needs ytm login)
   ytm liked --shuffle                  your liked songs   ytm play-playlist "<name or id>"
 
 QUEUE
-  ytm queue "song name"                add to the queue (numbers, ranges, -, -i work like play)
+  ytm queue "song name"                add to the queue (numbers, ranges, -, -i work like play; --next adds it after the current track)
   ytm queue                            show the queue (alias: ytm q, ytm list)
-  ytm jump 3 | ytm remove 3 | ytm clear
+  ytm jump 3 | ytm remove 3 | ytm clear [--after N | --before N]
+  ytm move 9 2 | move 9 next | move 9 top|bottom (alias mv) | ytm next-up 9      reorder (numbers as in ytm queue)
+  ytm shuffle [on|off] | ytm unshuffle   shuffle the upcoming tracks, or restore the original order
 
 CONTROL
   ytm play (no argument) | p            resume, or start the loaded queue, or point at another device's session
@@ -4963,11 +5613,11 @@ PIPES   ytm search "some artist" | head -3 | ytm queue -     ytm liked --ids | s
 ALIASES skip=next  back,previous=prev  np,now=status  q=list  ff/rw  restart  pl=playlist  viz=view
 """
 
-ALIASES = {"skip": "next", "back": "prev", "previous": "prev", "np": "status", "now": "status", "q": "list",
+ALIASES = {"shuf": "shuffle", "shuff": "shuffle", "mv": "move", "skip": "next", "back": "prev", "previous": "prev", "np": "status", "now": "status", "q": "list",
            "playpause": "toggle", "unpause": "resume", "pl": "playlist", "viz": "view", "ls": "list"}
 KNOWN = ["play", "queue", "search", "pause", "resume", "toggle", "next", "prev", "stop", "seek", "vol", "status", "list", "login", "lib",
          "playlists", "play-playlist", "playlist", "liked", "devices", "take", "send", "yield", "autoplay", "view", "help", "ff", "rw",
-         "restart", "jump", "remove", "clear", "doctor", "p", "skip", "back", "previous", "np", "now", "q", "pl", "viz", "library", "pause-all", "resume-all",
+         "restart", "jump", "remove", "clear", "doctor", "p", "clip", "paste", "shuffle", "unshuffle", "shuf", "shuff", "move", "mv", "next-up", "skip", "back", "previous", "np", "now", "q", "pl", "viz", "library", "pause-all", "resume-all",
          "ask", "mix", "history", "recap", "scrobble"]
 
 
@@ -4976,7 +5626,8 @@ def cmd_play_queue(cmd: str, rest: list[str]) -> int:
     autoplay = False if "--no-autoplay" in rest else None
     interactive = "-i" in rest
     force = "--search" in rest
-    rest = [a for a in rest if a not in ("--no-autoplay", "-i", "--search")]
+    play_next = "--next" in rest
+    rest = [a for a in rest if a not in ("--no-autoplay", "-i", "--search", "--next")]
     only = "song" if "--song" in rest else "playlist" if "--playlist" in rest else None
     shuffle = "--shuffle" in rest
     rest = [a for a in rest if a not in ("--song", "--playlist", "--shuffle")]
@@ -5005,18 +5656,174 @@ def cmd_play_queue(cmd: str, rest: list[str]) -> int:
             return 0
     if cmd == "play" and not rest and not piped_stdin():
         return play_bare()
+    if len(rest) == 1 and rest[0].startswith(("http://", "https://")):
+        u = parse_yt_url(rest[0])
+        if u:
+            return play_url(cmd, u, autoplay, shuffle)
+        if cut_url_hint(rest[0]):
+            print(TIP_CUT, file=sys.stderr)
     items, labels = pick_items(rest, n, interactive, force)
     if not items:
         raise SystemExit("ytm: no results")
     ensure_daemon()
     idle = bool(ipc(["get_property", "idle-active"]))
     replace = cmd == "play" or idle
+    before = int(ipc(["get_property", "playlist-count"]) or 0)
     load(items, "replace" if replace else "append", autoplay=autoplay if autoplay is not None else (True if replace else None), src="search")
     if replace:
         ipc(["set_property", "pause", False])
+    elif play_next:
+        cur = ipc(["get_property", "playlist-pos"])
+        cur = cur if isinstance(cur, int) and cur >= 0 else 0
+        for i in range(len(items)):
+            ipc(["playlist-move", before + i, cur + 1 + i])
+    else:
+        shuffle_additions(before)
     for i, h in enumerate(items):
         print(("Playing" if replace and i == 0 or cmd == "play" else "Queued") + (f" {labels[i]}" if labels[i] else "") + ": " + fmt(h))
     return 0
+
+
+def clear_plan(mode: str, h: int, cur: int, count: int) -> list[int]:
+    """0-based queue indices to remove (never the playing track): "after" the highlighted item h; "before" it (the tracks between the
+    current one and h, or the played history above h when h is not ahead of the current track); "all" every other track."""
+    if mode == "after":
+        return [i for i in range(h + 1, count) if i != cur]
+    if mode == "before":
+        return list(range(cur + 1, h)) if h > cur else list(range(0, min(h, cur)))
+    return [i for i in range(count) if i != cur]
+
+
+def apply_clear(mode: str, h: int) -> int:
+    """Remove the tracks `clear_plan` names from the live queue; returns how many."""
+    count = int(ipc(["get_property", "playlist-count"]) or 0)
+    cur = ipc(["get_property", "playlist-pos"])
+    cur = cur if isinstance(cur, int) and cur >= 0 else 0
+    drop = clear_plan(mode, max(0, min(h, count - 1)), cur, count)
+    if mode == "all":
+        ipc(["playlist-clear"])
+    else:
+        for i in sorted(drop, reverse=True):
+            ipc(["playlist-remove", i])
+    return len(drop)
+
+
+def plan_move(src: int, where, count: int, cur: int) -> tuple[int, int, int]:
+    """(source index, mpv playlist-move target, final index), all 0-based, for moving queue item `src`.
+    where: a final 0-based index (int) or "next" (right after the current track), "top", "bottom".
+    mpv's playlist-move inserts BEFORE the target index of the original list, so moving down needs final + 1."""
+    if not 0 <= src < count:
+        raise YtmError(f"the queue has {count} tracks, there is no #{src + 1}")
+    if where == "top":
+        dst = 0
+    elif where == "bottom":
+        dst = count - 1
+    elif where == "next":
+        if src == cur:
+            raise YtmError("that is the track playing now")
+        dst = cur + 1 if src > cur else cur
+    else:
+        dst = int(where)
+        if not 0 <= dst < count:
+            raise YtmError(f"the queue has {count} tracks, there is no #{dst + 1}")
+    return src, (dst if dst < src else dst + 1), dst
+
+
+def cmd_move(cmd: str, rest: list[str]) -> int:
+    if cmd == "next-up":
+        rest = rest[:1] + ["next"]
+    if len(rest) != 2:
+        raise YtmError("usage: ytm move <n> <to | next | top | bottom>   (numbers as in ytm queue; also: ytm next-up <n>)")
+    rows = queue_rows()
+    count = len(rows)
+    cur = next((i for i, r in enumerate(rows) if r["current"]), 0)
+    try:
+        src = int(rest[0]) - 1
+        where = rest[1] if rest[1] in ("next", "top", "bottom") else int(rest[1]) - 1
+    except ValueError:
+        raise YtmError("usage: ytm move <n> <to | next | top | bottom>   (numbers as in ytm queue)") from None
+    a, to, final = plan_move(src, where, count, cur)
+    if final != src:
+        ipc(["playlist-move", a, to])
+    r = rows[src]
+    print(f'moved #{src + 1} "{r["title"]}" to #{final + 1}')
+    return 0
+
+
+def meta_update(**kw) -> None:
+    m = read_meta()
+    m.update(kw)
+    try:
+        RUN.mkdir(parents=True, exist_ok=True)
+        META.write_text(json.dumps(m))
+    except OSError:
+        pass
+
+
+def reorder_upcoming(order: list[str]) -> None:
+    """Make the tracks after the current one follow `order` (video ids) using playlist-move; others stay where they are."""
+    for i, vid in enumerate(order):
+        q = queue_vids()
+        cur = ipc(["get_property", "playlist-pos"])
+        cur = cur if isinstance(cur, int) and cur >= 0 else 0
+        target = cur + 1 + i
+        if vid not in q:
+            continue
+        idx = q.index(vid, cur + 1) if vid in q[cur + 1:] else q.index(vid)
+        if idx != target and target < len(q):
+            ipc(["playlist-move", idx, target if target < idx else target + 1])
+
+
+def do_shuffle(mode: str = "on") -> str:
+    """shuffle / on: shuffle the upcoming tracks (current one keeps playing) and keep new additions shuffled; off: back to the original order."""
+    import random
+    q = queue_vids()
+    cur = ipc(["get_property", "playlist-pos"])
+    cur = cur if isinstance(cur, int) and cur >= 0 else 0
+    meta = read_meta()
+    if mode == "off":
+        orig = [v for v in meta.get("orig_order") or [] if isinstance(v, str)]
+        rest_ids = q[cur + 1:]
+        order = [v for v in orig if v in rest_ids] + [v for v in rest_ids if v not in orig]
+        reorder_upcoming(order)
+        meta_update(shuffle=False, orig_order=[])
+        return "shuffle off: original order restored"
+    rest_ids = q[cur + 1:]
+    if not meta.get("shuffle") or not meta.get("orig_order"):
+        meta_update(orig_order=q)
+    random.shuffle(rest_ids)
+    reorder_upcoming(rest_ids)
+    meta_update(shuffle=True)
+    return f"shuffled the {len(rest_ids)} upcoming tracks" + ("" if mode == "shuffle" else "; new additions stay shuffled")
+
+
+def shuffle_additions(count_before: int) -> None:
+    """After tracks were appended to a session that is in shuffle mode: put each at a random place among the upcoming ones."""
+    import random
+    if not read_meta().get("shuffle"):
+        return
+    cur = ipc(["get_property", "playlist-pos"])
+    cur = cur if isinstance(cur, int) and cur >= 0 else 0
+    total = int(ipc(["get_property", "playlist-count"]) or 0)
+    for idx in range(count_before, total):
+        to = random.randint(cur + 1, idx)
+        if to < idx:
+            ipc(["playlist-move", idx, to])
+
+
+def suggest_command(cmd: str) -> list[str]:
+    """Up to three commands the user may have meant: prefix matches first, then close names, short aliases last."""
+    import difflib
+    names = [k for k in KNOWN if k not in ALIASES and len(k) > 3 and k not in ("pause-all", "resume-all")]
+    out = sorted((n for n in names if n.startswith(cmd)), key=len)
+    out += [n for n in difflib.get_close_matches(cmd, names, n=3, cutoff=0.5) if n not in out]
+    out += [ALIASES.get(a, a) for a in difflib.get_close_matches(cmd, list(ALIASES) + ["ff", "rw"], n=2, cutoff=0.6)]
+    seen, res = set(), []
+    for n in out:
+        if n not in seen:
+            seen.add(n)
+            res.append(n)
+    return res[:3]
 
 
 def play_bare() -> int:
@@ -5183,6 +5990,8 @@ def dispatch(argv: list[str]) -> int:
         return cmd_view(rest)
     if cmd == "doctor":
         return cmd_doctor(rest)
+    if cmd in ("clip", "paste"):
+        return cmd_clip(rest)
     if cmd in ("ask", "mix", "history", "recap", "scrobble"):
         return {"ask": cmd_ask, "mix": cmd_mix, "history": cmd_history, "recap": cmd_recap, "scrobble": cmd_scrobble}[cmd](rest)
     if cmd in ("resume", "unpause") and not local_loaded():
@@ -5202,9 +6011,8 @@ def dispatch(argv: list[str]) -> int:
     if cmd in ("list",):
         return cmd_queue_list(rest)
     if cmd not in KNOWN:
-        import difflib
-        near = difflib.get_close_matches(cmd, KNOWN, n=1, cutoff=0.5)
-        raise SystemExit(f"ytm: unknown command {cmd!r}" + (f" (did you mean: {ALIASES.get(near[0], near[0])}?)" if near else " (try: ytm help)"))
+        near = suggest_command(cmd)
+        raise SystemExit(f"ytm: unknown command {cmd!r}" + (f" (did you mean: {', '.join(near)}?)" if near else " (try: ytm help)"))
     need_daemon()
     if cmd == "pause":
         if ipc(["get_property", "pause"]) and not ipc(["get_property", "idle-active"]):
@@ -5240,6 +6048,14 @@ def dispatch(argv: list[str]) -> int:
         return do_seek(("+" if cmd == "ff" else "-") + str(int(v)) + "s")
     elif cmd == "restart":
         ipc(["seek", 0, "absolute"])
+    elif cmd == "shuffle" or cmd == "unshuffle":
+        mode = "off" if cmd == "unshuffle" or rest[:1] == ["off"] else ("on" if rest[:1] == ["on"] else "shuffle")
+        if rest and rest[0] not in ("on", "off"):
+            raise SystemExit("usage: ytm shuffle [on|off]   (ytm unshuffle restores the original order)")
+        print(do_shuffle(mode))
+        return 0
+    elif cmd in ("move", "next-up"):
+        return cmd_move(cmd, rest)
     elif cmd == "vol":
         if not rest:
             raise SystemExit("usage: ytm vol <0-150 | +N | -N>")
@@ -5257,7 +6073,16 @@ def dispatch(argv: list[str]) -> int:
     elif cmd in ("jump", "remove", "clear"):
         count = int(ipc(["get_property", "playlist-count"]) or 0)
         if cmd == "clear":
-            pos = int(ipc(["get_property", "playlist-pos"]) or 0)
+            opt = rest[:1]
+            if opt in (["--after"], ["--before"]):
+                if len(rest) < 2:
+                    raise SystemExit(f"usage: ytm clear {opt[0]} <position>   (see: ytm queue)")
+                h = queue_index(rest[1], count)
+                removed = apply_clear(opt[0][2:], h)
+                print(f"removed {removed} tracks {opt[0][2:]} #{h + 1}")
+                return 0
+            if rest:
+                raise SystemExit("usage: ytm clear [--after N | --before N]")
             ipc(["playlist-clear"])      # keeps the track that is playing
             print(f"cleared {max(0, count - 1)} tracks from the queue")
             cur = status_fields()

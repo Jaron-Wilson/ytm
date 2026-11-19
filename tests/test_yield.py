@@ -170,7 +170,11 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(ytm.read_levels(None), (0.0, 0.0, 0.0))
 
     def test_paint_only_changed_rows(self):
-        self.assertNotIn("\x1b[1;1H", ytm.paint(["a", "b"], ["a", "c"]))
+        a = [[("", "a"), ("", " ")], [("", "b"), ("", " ")]]
+        b = [[("", "a"), ("", " ")], [("", "c"), ("", " ")]]
+        out = ytm.paint_grid(a, b, 3)
+        self.assertNotIn("\x1b[1;1H", out)
+        self.assertIn("\x1b[2;1H", out)
 
 
 if __name__ == "__main__":

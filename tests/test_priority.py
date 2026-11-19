@@ -14,17 +14,27 @@ import ytm  # noqa: E402
 class TitleTests(unittest.TestCase):
     TABLE = [
         (("Artist - Song (Official Video)", "ArtistVEVO"), ("Song", "Artist")),
-        (("Artist - Song [Label Official Music Video]", "Label Channel"), ("Song", "Artist")),
-        (("Artist - Song (Lyrics)", "Some Music"), ("Song", "Artist")),
-        (("Artist - Song (Audio)", "Artist - Topic"), ("Song", "Artist")),
+        (("Artist - Song [Label Official Music Video]", "Artist"), ("Song", "Artist")),
+        (("Artist - Song (Lyrics)", "Artist - Topic"), ("Song", "Artist")),
+        (("Song - Artist (Audio)", "Artist"), ("Song", "Artist")),                       # Y names the artist: title is X
         (("Band - Song (Animated Video)", "Band"), ("Song", "Band")),
         (("Song Title HD", "Someone"), ("Song Title", "Someone")),
-        (("Love - Part 2", "Some Artist"), ("Love - Part 2", "Some Artist")),             # a title that really contains " - "
+        (("Love - Part 2", "Some Artist"), ("Love - Part 2", "Some Artist")),            # a title that really contains " - "
+        (("Artist - Song [Label Official Music Video]", "Label Channel"), ("Artist - Song", "Label Channel")),   # neither matches: not guessed
         (("Song - Remastered 2011", "Band - Topic"), ("Song - Remastered 2011", "Band")),
         (("Plain Song", "Plain Artist"), ("Plain Song", "Plain Artist")),
-        (("歌手 - 曲名 (Official Audio)", "歌手 - Topic"), ("曲名", "歌手")),
-        (("Артист - Песня [Official Video]", "АртистVEVO"), ("Песня", "Артист")),
-        (("Song (Live at the Hall)", "Band"), ("Song (Live at the Hall)", "Band")),       # real parentheses are kept
+        (("\u6b4c\u624b - \u66f2\u540d (Official Audio)", "\u6b4c\u624b - Topic"), ("\u66f2\u540d", "\u6b4c\u624b")),
+        (("\u0410\u0440\u0442\u0438\u0441\u0442 - \u041f\u0435\u0441\u043d\u044f [Official Video]", "\u0410\u0440\u0442\u0438\u0441\u0442VEVO"), ("\u041f\u0435\u0441\u043d\u044f", "\u0410\u0440\u0442\u0438\u0441\u0442")),
+        (("Song (Live at the Hall)", "Band"), ("Song (Live at the Hall)", "Band")),      # real parentheses are kept
+        (("Song (feat. Guest)", "Band"), ("Song (feat. Guest)", "Band")),
+        (("Rihanna - Pon de Replay (Internet Version)", "Rihanna"), ("Pon de Replay (Internet Version)", "Rihanna")),
+        (("Song (Official Music Video)", "Band"), ("Song", "Band")),
+        (("Song (Official HD Video)", "Band"), ("Song", "Band")),
+        (("Song (VIDEO video version with Breakout Outro)", "Band"), ("Song", "Band")),
+        (("Song [Official Lyric Video]", "Band"), ("Song", "Band")),
+        (("Song (Official Visualizer)", "Band"), ("Song", "Band")),
+        (("Song (Remastered 2011)", "Band"), ("Song (Remastered 2011)", "Band")),
+        (("Artist - Song", "Artist, Guest"), ("Song", "Artist, Guest")),
         (("", "X"), ("", "X")),
     ]
 
