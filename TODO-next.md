@@ -107,3 +107,20 @@ Suspects, unverified: local queue ids never equal the hub queue in jam_follow (s
 racing a reload. Next: log the local ids and hub ids side by side in jam_follow, and run the two-fake-client test with the real
 playlist shape (a reload must not happen when the ids match).
 Laptop left in the jam, paused, not leaving it so the state can be inspected.
+
+## Public Jam: part 1 done (b09a9bf). Still open
+Built and tested (8 tests, `python3 -m unittest tests.test_relay_client`, starts `wrangler dev --local` on its own port with its own state folder):
+the Python relay client (ytm_relay.py: stdlib WebSocket, POST /api/rooms, HostLink, GuestLink). Host state goes out as video ids,
+text, positions and queue only. A guest cannot end the room or change settings. Caps and limits are the Worker's (approval,
+lock, max guests, join rate, per-guest rate limits, frame sizes).
+Still NOT done, in this order:
+1. Host bridge: the daemon's jam loop (or a small thread) publishes local playback and queue to the relay, and turns relay adds into
+   local queue appends; relay searches are answered with the host's ytm search and sent back as results. Settings from the viewer
+   (the Public choice) create the room and keep the secret in sync.json next to the sync token (same permissions, never printed again).
+2. `ytm jam start --public` and the viewer's Public choice: show the join link (the relay's /r/<code> page) and a QR code.
+   ytm_qr.py (pure Python QR encoder) is not written.
+3. Guest page: the relay already serves a page (jam-relay/src/page.js, YouTube IFrame, drift code). Not yet checked in a real browser;
+   the AI suggestion path (guest asks, host's machine answers, suggestions only) is not built.
+4. Auto-end of idle jams is the Worker's existing alarm (JAM_IDLE_HOURS); check it in a test.
+5. README deploy steps for Jaron's approval (not written). Tutorial section "join a jam from a friend's link" (not written).
+Untested on real Cloudflare: all of it. No deploy, no Cloudflare login.
