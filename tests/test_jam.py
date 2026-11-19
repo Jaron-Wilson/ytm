@@ -35,12 +35,13 @@ class Rules(unittest.TestCase):
     def test_drift_bands(self):
         self.assertEqual(ytm_jam.drift_action(10.1, 10.0), ("steady", 1.0))
         k, v = ytm_jam.drift_action(10.5, 10.0)
-        self.assertEqual((k, v), ("speed", 0.97))           # ahead: slow down
+        self.assertEqual((k, v), ("speed", 0.95))           # ahead: slow down
         k, v = ytm_jam.drift_action(9.5, 10.0)
-        self.assertEqual((k, v), ("speed", 1.03))           # behind: speed up
-        self.assertEqual(ytm_jam.drift_action(11.5, 10.0), ("seek", 10.0))   # more than 1 s: seek
-        self.assertEqual(ytm_jam.drift_action(8.9, 10.0), ("seek", 10.0))
-        self.assertEqual(ytm_jam.drift_action(9.0, 10.0), ("speed", 1.03))   # exactly 1 s is not over 1 s
+        self.assertEqual((k, v), ("speed", 1.05))           # behind: speed up
+        self.assertEqual(ytm_jam.drift_action(12.5, 10.0), ("seek", 10.0))   # more than 2 s: seek
+        self.assertEqual(ytm_jam.drift_action(7.9, 10.0), ("seek", 10.0))
+        self.assertEqual(ytm_jam.drift_action(8.0, 10.0), ("speed", 1.05))   # exactly 2 s is not over 2 s
+        self.assertEqual(ytm_jam.drift_action(11.5, 10.0), ("speed", 0.95))  # 1.5 s: still only a nudge
 
     def test_votes_needed(self):
         self.assertEqual(ytm_jam.votes_needed(3, 0), 0)      # 0 = anyone may skip at once
@@ -160,6 +161,16 @@ class HubRules(unittest.TestCase):
         self.assertEqual(self.hub.status("laptop")["skip_seq"], 1)
         self.assertTrue(self.hub.skip("server")["skipped"])
         self.assertEqual(self.hub.status("laptop")["skip_seq"], 2)
+
+    def test_view_carries_the_open_vote_for_the_panel_and_strip(self):
+        self.start_with_members("laptop", "pc")
+        self.publish(vid=VID)
+        self.assertEqual(self.hub.status("pc")["skip_votes"], 0)
+        self.hub.skip("laptop")
+        v = self.hub.status("server")
+        self.assertEqual((v["skip_votes"], v["skip_needed"]), (1, 2))
+        self.hub.skip("pc")                                   # it fired: no vote is open any more
+        self.assertEqual(self.hub.status("server")["skip_votes"], 0)
 
     def test_skip_is_free_when_vote_is_zero(self):
         self.start_with_members("laptop", "pc", vote=0)

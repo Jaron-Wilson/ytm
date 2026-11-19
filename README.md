@@ -55,6 +55,9 @@ Needs `python3` (with `venv`) and `mpv`. `playerctl` is optional.
 This creates a venv under `~/.local/share/ytm`, installs `ytmusicapi`, `yt-dlp`, `pillow` and `dbus-next`, copies the program, and
 writes a `~/.local/bin/ytm` launcher. Add `~/.local/bin` to your `PATH` if it is not there.
 
+After updating (a new `git pull` and `./install.sh`), the background player keeps running the old code until it restarts. Run `ytm reload`
+to restart it on the installed code: it keeps the queue, the current track, the position and the paused state.
+
 ### Windows
 
 Needs Python 3.10 or newer on `PATH`. No administrator rights are required.
@@ -85,7 +88,8 @@ and talks to mpv over a named pipe (`\\.\pipe\ytm-mpv`).
     ytm clip [--queue]                (alias paste) play or queue the link or text on the clipboard
     ytm pause | resume | toggle | next | prev | stop        (aliases: skip, back; prev restarts the track after 3 seconds)
     ytm vol 50 | +5 | -5
-    ytm seek 5s | -30s | 1m30s | 1:30 | @90 | 50%          ytm ff [s] | rw [s] | restart
+    ytm seek 5s | -30s | 1m30s | 1:30 | @90 | 50%          ytm ff [s] | rw [s] | restart (this song again)
+    ytm reload                        restart the background player on the installed code, keeping the queue, track, position and paused state
     ytm status [--json | --format '{state} {title} {pos}/{dur}' | -q | --local]
     ytm view [--mono]                 the ASCII viewer (alias viz)
     ytm autoplay [on|off]             related tracks when the queue ends (default on)
@@ -343,7 +347,7 @@ next to it (user-only permissions); the commands below hide that.
     ytm config path [--all]           the file in use (and every file that is read)
 
 Keys: `autoplay`, `history`, `scrobble`, `art_brightness`, `art_contrast`, `yield`, `device.name`, `sync.url`, `sync.token`,
-`ai.url`, `ai.model`, `ai.token_file`, `ai.token_env`, `ai.url_env`, `ai.reasoning_effort`, `ai.timeout`, `jam.relay`, `jam.vote`,
+`ai.url`, `ai.model`, `ai.token_file`, `ai.token_env`, `ai.url_env`, `ai.reasoning_effort`, `ai.timeout`, `jam.relay`, `jam.vote`, `jam.strip`,
 `jam.latency`. The older commands (`ytm autoplay off`, `ytm yield off`, `ytm history off`, `ytm scrobble on`, `ytm view --art-brightness`) change the same settings.
 
     ytm ai setup [--from-env]         asks for the gateway address and model (default auto) and the token with hidden input; or give
@@ -388,6 +392,14 @@ screen). `?` opens a box with every key, one section per panel, in two columns o
 - Search: `/` opens a prompt at the bottom (backspace, paste, UTF-8 and Ctrl+U work), Enter searches in the background while the player and bars keep running. In the results Enter plays now, `a` adds, `n` plays next, `m` starts a mix, Esc closes. Signed in, typing `liked` or one of your playlist names offers it as the first result.
 - Ask: `a` (Now playing and Queue panels) opens an input line, type a request such as `calm piano for studying`, Enter. It runs the same code path as `ytm ask` (the configured AI gateway, then YouTube Music search to resolve each song; set it up with `ytm ai setup`) in the background, shows `(thinking...)` while the rest of the viewer keeps running, then lists the tracks in the search panel: Enter plays one, `a` adds, `n` plays next, `m` mix, `P` plays all, `A` adds all to the queue, Esc cancels or closes. Errors show as one line. It works on a remote device's view too (the tracks are sent to it).
 - Devices: `D` or F2 lists every device and what it plays, sorted playing first (most recently active first), then paused, taken, stopped and offline; playing rows have a green play symbol and bright text, paused a dim pause symbol, offline are greyed, each with title, artist and position, and this machine is tagged `(this machine)`. The selection starts on the first playing device that is not this machine; Enter views it.
+
+- In a jam, local or public, a strip shows on this screen without opening `J`: the jam name, your role (HOSTING or LISTENING), the member
+  count, the join link (`C` copies it), the open skip vote (X of Y) and the settings at a glance. On a terminal 140 columns or wider it is a
+  column at the right; on a narrower one it is 1 to 3 lines above the footer. As host it also lists join requests and song requests or AI
+  suggestions: `Y` accepts the top one, `X` declines it, `Z` moves to the next (`N` is "next track" and Tab changes panels, so these are the
+  free keys); a new request shows a toast and the strip title blinks. `ytm config jam.strip off` hides the strip.
+- Skip keys in a jam: the host skips at once; a member (or a public guest who joined with `ytm jam join <link>`) casts a vote, the same as `ytm jam skip`,
+  and the toast says `vote counted: X of Y needed` or `skipped`. This covers `n` in the viewer, media keys through MPRIS, and the remote view keys.
 
 State words: a session that another device took shows `TAKEN by <device>` (and `v` follows it there, `t` takes it back); one the yield
 rule paused shows `YIELDED to <device>`; `PAUSED` is only a pause you made. `ytm status` and `ytm devices` use the same words, and

@@ -35,9 +35,9 @@ SEEN_TTL = 90.0        # a member that has not polled for this long is gone (mem
 HOST_TTL = 60.0        # the host publishes every 2 s; silent this long, the jam ends
 ASK_TTL = 600.0        # a join request nobody answers expires
 QUEUE_MAX = 2000
-SEEK_OVER = 1.0        # a follower this many seconds off is seeked
+SEEK_OVER = 2.0        # a follower this many seconds off is seeked (smaller gaps are closed by speed nudges, which are silent)
 NUDGE_OVER = 0.15      # a follower this far off (up to SEEK_OVER) plays a little faster or slower
-NUDGE = 0.03           # the speed change used for that
+NUDGE = 0.05           # the speed change used for that
 VID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 STATES = ("playing", "paused", "stopped")
@@ -259,6 +259,10 @@ class Hub:
                        queue=[dict(q) for q in jam["queue"]], skip_seq=jam["skip"]["seq"], skip_vid=jam["skip"]["vid"],
                        created=jam["created"], settings=dict(jam["settings"], vote=jam["vote"], locked=jam["locked"]),
                        asks=[dict(a) for a in jam["asks"]])
+            sk = jam["skip"]       # the open skip vote for the playing track (0 once it fired or the track changed)
+            cur = jam["state"].get("vid") or ""
+            out.update(skip_votes=len(sk["votes"]) if cur and sk["vid"] == cur else 0,
+                       skip_needed=votes_needed(len(jam["members"]), jam["vote"]))
             if role == "host":
                 out["pending"] = sorted(jam["pending"])
         elif self.asking.get(device) in self.jams:

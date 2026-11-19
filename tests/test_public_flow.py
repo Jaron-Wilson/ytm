@@ -31,7 +31,7 @@ class Base(unittest.TestCase):
         ytm.RELAY_STATUS, ytm.RELAY_ASKS, ytm.RELAY_CMD = ytm.RUN / "s.json", ytm.RUN / "a.json", ytm.RUN / "c.json"
         ytm.RELAY_GUEST_STATUS = ytm.RUN / "g.json"
         code = ytm_tunnel.new_code()
-        self.relay = ytm_tunnel.LocalRelay(code, SECRET, {"approval": True, "add": True, "listen": True, "vote": 50, "max": 10, "locked": False})
+        self.relay = ytm_tunnel.LocalRelay(code, SECRET, {"approval": True, "add": True, "review": True, "listen": True, "vote": 50, "max": 10, "locked": False})
         self.relay.start()
         self.code, self.base = code, f"http://127.0.0.1:{self.relay.port}"
         self.host = ytm_relay.HostLink(self.base, code, SECRET)

@@ -40,7 +40,8 @@ VID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,100}(:[0-9]{1,5})?$")
 TRY_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com")
 CTRL_RE = re.compile("[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
-DEFAULT_SETTINGS = {"listen": True, "add": True, "vote": 50, "approval": True, "max": 10, "locked": False}
+# approval: new guests wait for the host to let them in. review: songs guests add (search or AI) wait in the host's requests list.
+DEFAULT_SETTINGS = {"listen": True, "add": True, "vote": 50, "approval": True, "review": False, "max": 10, "locked": False}
 MODES = ("listen", "queue", "both")
 GUEST_FRAME_MAX = 8192
 HOST_FRAME_MAX = 65536
@@ -65,7 +66,7 @@ def sanitize_settings(inp, base: dict) -> dict | None:
         return out
     if not isinstance(inp, dict):
         return None
-    for k in ("listen", "add", "approval", "locked"):
+    for k in ("listen", "add", "approval", "review", "locked"):
         if k in inp:
             if not isinstance(inp[k], bool):
                 return None
@@ -395,7 +396,7 @@ class LocalRelay:
     def state_frame(self, g, host_online: bool, c: Conn) -> dict:
         s = self.settings
         return {"t": "state", "v": self.v, "now": int(time.time() * 1000), "host_online": host_online,
-                "settings": {"listen": s["listen"], "add": s["add"], "vote": s["vote"], "locked": s["locked"]},
+                "settings": {"listen": s["listen"], "add": s["add"], "review": s["review"], "vote": s["vote"], "locked": s["locked"]},
                 "members": [{"name": self.members.get(x.id, {}).get("name", ""), "mode": self.members.get(x.id, {}).get("mode", "both")} for x in g],
                 "play": self.play, "queue": self.queue,
                 "votes": {"n": self.vote_count(g), "needed": needed_votes(len(g), s["vote"]), "mine": c.id in self.votes},
@@ -661,11 +662,14 @@ class LocalRelay:
             return self.touch()
         if t == "ask":
             q = clean_str(m.get("text"), 120)
+            rid = clean_str(m.get("rid"), 16) if isinstance(m.get("rid"), str) else ""
+            if not self.settings["add"]:
+                return c.send({"t": "error", "msg": "the host is not taking requests"})
             if not q:
                 return c.send({"t": "error", "msg": "say what you want to hear"})
             if not self.win.hit("k:" + gid, 3, 600) or not self.win.hit("k:room", 20, 3600):
                 return c.send({"t": "error", "msg": "slow down, too many requests"})
-            if not self.send_host({"t": "askai", "id": gid, "name": mem["name"], "text": q}):
+            if not self.send_host({"t": "askai", "id": gid, "name": mem["name"], "text": q, "rid": rid}):
                 return c.send({"t": "error", "msg": "host is offline"})
             self.touch()
             return c.send({"t": "ack", "what": "ask"})

@@ -1,45 +1,67 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta name="color-scheme" content="dark"><title>ytm jam</title><style>
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html{-webkit-text-size-adjust:100%}
-body{margin:0;background:#0f1115;color:#e8eaed;font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:640px;margin:0 auto;padding:16px 16px 48px}
-h1{font-size:20px;margin:8px 0}
-h2{font-size:15px;margin:20px 0 8px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.06em}
-.code{font-family:ui-monospace,Menlo,Consolas,monospace;letter-spacing:.12em;color:#8ab4f8}
-button,input[type=text]{font:inherit;color:inherit}
-button{min-height:48px;min-width:48px;padding:0 18px;border-radius:12px;border:0;background:#2a2f3a;cursor:pointer}
-button.primary{background:#3b82f6;color:#fff;font-weight:600}
-button.danger{background:#3a2227;color:#ffb4b4}
-button:disabled{opacity:.5}
-input[type=text]{width:100%;min-height:48px;padding:0 14px;border-radius:12px;border:1px solid #3a4150;background:#171a21}
-label.chk{display:flex;align-items:center;gap:12px;min-height:48px}
-label.chk input{width:24px;height:24px}
-.card{background:#171a21;border-radius:14px;padding:14px;margin:12px 0}
-.row{display:flex;gap:8px;align-items:center}
-.row>input{flex:1}
-.muted{color:#9aa0a6;font-size:14px}
-.title{font-size:20px;font-weight:600;word-break:break-word}
-.bar{height:8px;background:#2a2f3a;border-radius:4px;overflow:hidden;margin:12px 0 4px}
-.fill{height:100%;width:0;background:#3b82f6}
-.times{display:flex;justify-content:space-between}
+:root{--bg:#0b0c10;--s1:#14161c;--s2:#1d2028;--tx:#eceef2;--mu:#8b909c;--ac:#8fa2ff;--bad:#ff8f8f}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:480px;margin:0 auto;padding:20px 20px 64px}
+button,input{font:inherit;color:inherit}
+button{min-height:44px;min-width:44px;padding:0 16px;border:0;border-radius:999px;background:var(--s2);cursor:pointer}
+button.primary{background:var(--ac);color:#0b0c10;font-weight:600}
+button.quiet{background:none;color:var(--mu)}
+button:disabled{opacity:.4;cursor:default}
+input[type=text]{width:100%;min-height:48px;padding:0 16px;border-radius:14px;border:1px solid transparent;background:var(--s1);outline:none}
+input[type=text]:focus{border-color:var(--ac)}
+.muted{color:var(--mu);font-size:14px}
+.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;color:var(--mu);font-size:13px;letter-spacing:.08em;text-transform:uppercase}
+.code{font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--ac)}
+.card{background:var(--s1);border-radius:20px;padding:20px;margin:12px 0}
+.stack>*+*{margin-top:12px}
+.chk{display:flex;align-items:center;gap:12px;min-height:44px}
+.chk input{width:22px;height:22px;accent-color:var(--ac)}
+.art{position:relative;width:100%;aspect-ratio:1;border-radius:22px;overflow:hidden;background:var(--s1)}
+.art img{width:100%;height:100%;object-fit:cover;display:block}
+#tap{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(11,12,16,.72);font-size:20px;font-weight:600;border:0;border-radius:0;width:100%;height:100%}
+#tap[hidden]{display:none}
+.title{font-size:26px;font-weight:700;line-height:1.2;margin:20px 0 4px;word-break:break-word}
+.artist{color:var(--mu);font-size:17px;word-break:break-word;min-height:1.4em}
+.bar{height:4px;background:var(--s2);border-radius:2px;overflow:hidden;margin:20px 0 6px}
+.fill{height:100%;width:0;background:var(--ac)}
+.times{display:flex;justify-content:space-between;align-items:center;color:var(--mu);font-size:13px;font-variant-numeric:tabular-nums}
+.sync{display:flex;align-items:center;gap:6px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mu)}
+.dot.on{background:var(--ac)}
+.dot.busy{background:#f5c26b}
+.controls{display:flex;align-items:center;gap:12px;margin:20px 0}
+.controls input[type=range]{flex:1;accent-color:var(--ac);min-width:0}
+.sbox{display:flex;gap:8px;margin-top:28px}
+.sbox input{flex:1}
 ul{list-style:none;margin:0;padding:0}
-li.item{display:flex;gap:8px;align-items:center;min-height:56px;padding:6px 0;border-bottom:1px solid #232834}
-li.item .txt{flex:1;min-width:0}
-li.item .t{word-break:break-word}
-li.item.cur{border-left:4px solid #3b82f6;padding-left:8px;background:#1b2130}
-.tag{font-size:12px;color:#8ab4f8;text-transform:uppercase}
-a{color:#8ab4f8}
-#toast{position:fixed;left:12px;right:12px;bottom:12px;background:#3a2227;color:#ffd6d6;padding:12px;border-radius:12px;display:none}
-.note{font-size:13px;color:#9aa0a6}
-.names span{display:inline-block;background:#232834;border-radius:999px;padding:6px 12px;margin:0 6px 6px 0}
-#yt{width:100%;aspect-ratio:16/9;max-height:240px;background:#000;border-radius:12px;overflow:hidden}
+h2{font-size:13px;margin:28px 0 8px;color:var(--mu);font-weight:600;letter-spacing:.08em;text-transform:uppercase}
+li.row{display:flex;gap:12px;align-items:center;padding:8px 0}
+li.row img,li.row .ph{width:48px;height:48px;border-radius:10px;object-fit:cover;background:var(--s2);flex:none}
+li.row .txt{flex:1;min-width:0}
+li.row .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+li.row .muted{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+li.row.wait{opacity:.6}
+li.row button.add{width:44px;padding:0;font-size:22px;line-height:1;background:var(--s2);color:var(--ac)}
+.tag{font-size:12px;color:var(--mu);border:1px solid var(--s2);border-radius:999px;padding:2px 10px;white-space:nowrap}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chips span{background:var(--s1);border-radius:999px;padding:4px 12px;font-size:14px;color:var(--mu)}
+.foot{margin-top:36px;text-align:center}
+.off{color:var(--bad);font-size:14px;margin-top:8px}
+a{color:var(--ac)}
+#toast{position:fixed;left:16px;right:16px;bottom:16px;max-width:448px;margin:0 auto;background:var(--s2);padding:12px 16px;border-radius:14px;display:none;text-align:center}
+#yt-wrap{position:fixed;left:-9999px;top:0;width:200px;height:200px;overflow:hidden}
+#yt-err{color:var(--bad);font-size:14px;margin-top:8px}
+@media (min-width:900px){main{padding-top:48px}}
 </style></head><body>
 <main>
-<h1>Jam <span class="code" id="code"></span></h1>
+<div class="head"><span>Jam</span><span class="code" id="code"></span></div>
 
 <section id="v-join" hidden>
-  <div class="card">
-    <label for="name" class="muted">Your display name</label>
+  <div class="card stack">
+    <div class="muted">Your display name</div>
     <input type="text" id="name" maxlength="24" autocomplete="nickname" placeholder="Name">
     <label class="chk"><input type="checkbox" id="c-listen" checked> Listen along</label>
     <label class="chk"><input type="checkbox" id="c-add" checked> Add songs</label>
@@ -48,53 +70,46 @@ a{color:#8ab4f8}
 </section>
 
 <section id="v-wait" hidden>
-  <div class="card"><div class="title">Waiting for the host to accept</div><div class="muted">Keep this page open.</div>
-  <button id="b-cancel" style="margin-top:12px">Cancel</button></div>
+  <div class="card stack"><div class="title" style="margin:0">Waiting for the host</div><div class="muted">Keep this page open.</div>
+  <button class="quiet" id="b-cancel">Cancel</button></div>
 </section>
 
 <section id="v-end" hidden>
-  <div class="card"><div class="title" id="end-msg"></div></div>
+  <div class="card"><div class="title" id="end-msg" style="margin:0"></div></div>
 </section>
 
 <section id="v-main" hidden>
-  <div class="card">
-    <div class="tag" id="np-tag">Now playing</div>
-    <div class="title" id="np-title"></div>
-    <div class="muted" id="np-artist"></div>
-    <div class="bar"><div class="fill" id="np-fill"></div></div>
-    <div class="times muted"><span id="np-pos">0:00</span><span id="np-dur">0:00</span></div>
-    <div class="muted" id="host-off" hidden>The host is offline right now.</div>
-    <div style="margin-top:8px"><a id="np-link" target="_blank" rel="noopener noreferrer" hidden>Open in YouTube Music</a></div>
+  <div class="art"><img id="np-art" alt="" referrerpolicy="no-referrer" hidden><button id="tap" hidden>Tap to start</button></div>
+  <div class="title" id="np-title"></div>
+  <div class="artist" id="np-artist"></div>
+  <div class="bar"><div class="fill" id="np-fill"></div></div>
+  <div class="times"><span id="np-pos">0:00</span><span class="sync" id="sync"><i class="dot" id="sync-dot"></i><span id="sync-state"></span></span><span id="np-dur">0:00</span></div>
+  <div class="off" id="host-off" hidden>The host is offline right now.</div>
+  <div id="yt-err" hidden></div>
+
+  <div class="controls">
+    <button class="primary" id="b-listen" hidden aria-label="Play or mute">Play</button>
+    <input type="range" id="vol" min="0" max="100" value="100" aria-label="Volume" hidden>
+    <button id="b-vote">Skip</button>
   </div>
 
-  <div class="card" id="listen-card" hidden>
-    <button class="primary" id="b-listen" style="width:100%">Listen along</button>
-    <div id="yt-wrap" hidden><div id="yt"></div></div>
-    <div id="yt-err" class="muted" hidden></div>
-    <p class="note">Honest limits: some videos do not allow embedding. Without YouTube Premium you may hear ads, which breaks sync for that track. Phones may need a tap to start audio. Sync is approximate, about a second.</p>
+  <div class="sbox" id="search-card">
+    <input type="text" id="q" maxlength="120" placeholder="Search songs" enterkeyhint="search" aria-label="Search or ask">
+    <button id="b-mode" aria-label="Switch between search and ask the AI" title="Search or ask the AI">Search</button>
+    <button class="primary" id="b-search" aria-label="Go">Go</button>
   </div>
+  <div class="muted" id="add-rule" style="margin-top:8px"></div>
+  <ul id="results"></ul>
 
-  <div class="row" style="margin:12px 0">
-    <button id="b-vote" style="flex:1"></button>
-    <button id="b-leave" class="danger">Leave</button>
-  </div>
+  <h2>Up next</h2>
+  <ul id="queue"></ul>
+  <div class="muted" id="queue-empty" hidden>Nothing queued.</div>
 
   <h2>In the jam</h2>
-  <div class="names" id="members"></div>
-
-  <div id="search-card">
-    <h2>Add a song</h2>
-    <div class="row"><input type="text" id="q" maxlength="100" placeholder="Search songs" enterkeyhint="search"><button id="b-search" class="primary">Search</button></div>
-    <ul id="results"></ul>
-    <h2>Ask the host</h2>
-    <div class="row"><input type="text" id="ask-q" maxlength="120" placeholder="e.g. calm piano to read to"><button id="b-ask">Ask</button></div>
-    <p class="muted">The host's AI suggests songs, and the host approves them before anything plays.</p>
-  </div>
-
-  <h2>Queue</h2>
-  <ul id="queue"></ul>
-  <div class="muted" id="queue-empty" hidden>The queue is empty.</div>
+  <div class="chips" id="members"></div>
+  <div class="foot"><button class="quiet" id="b-leave">Leave jam</button></div>
 </main>
+<div id="yt-wrap"><div id="yt"></div></div>
 <div id="toast"></div>
 <script>
 function computeOffset(samples) {
@@ -116,11 +131,49 @@ function targetPos(play, relayNow) {
   return p;
 }
 function driftAction(err) {
-  // err = player position minus target position, in seconds
+  // err = player position minus target position, in seconds. Small gaps are closed by a playback-rate nudge (silent);
+  // only a gap of 2 s or more is a seek.
   var a = Math.abs(err);
   if (a < 0.15) return { kind: "none", rate: 1 };
-  if (a < 1) return { kind: "rate", rate: err > 0 ? 0.95 : 1.05 };
+  if (a < 2) return { kind: "rate", rate: err > 0 ? 0.95 : 1.05 };
   return { kind: "seek", rate: 1 };
+}
+// Joining (and every track change): load muted, let it buffer, pause, ONE seek to the host position plus a lead for the time the
+// seek and the start take, play, fade in. Nothing is audible until the fade. Afterwards only rate nudges (see driftAction).
+// s = {phase, since, lead, locked}; i = {now (ms), ps (YT player state), cur (player seconds), target (host seconds), hostPaused}.
+// Returns the new s plus acts: [{a: "load", pos} | {a: "pause"} | {a: "seek", pos} | {a: "play"} | {a: "fade"} | {a: "unmute"} | {a: "rate", rate}].
+function joinStep(s, i) {
+  var n = { phase: s.phase, since: s.since, lead: s.lead || 0.3, locked: !!s.locked, acts: [] };
+  if (n.phase !== "idle" && n.phase !== "run" && i.now - s.since > 15000) n.phase = "idle";      // stuck: start over
+  if (n.phase === "idle") {
+    n.acts.push({ a: "load", pos: i.target });
+    n.phase = "load"; n.since = i.now; n.locked = false;
+  } else if (n.phase === "load") {
+    if (i.ps === 1) {                       // buffered enough to play (muted): hold it
+      n.acts.push({ a: "pause" });
+      n.lead = Math.min(0.6, 0.3 + (i.now - s.since) / 10000);     // a slower load means a slower seek and start
+      n.phase = "buffer";
+    }
+  } else if (n.phase === "buffer") {
+    if (i.ps === 1) n.acts.push({ a: "pause" });
+    else if (i.ps === 2) {
+      if (i.hostPaused) {
+        n.acts.push({ a: "seek", pos: i.target }, { a: "unmute" });
+        n.phase = "run"; n.locked = true;
+      } else {
+        n.acts.push({ a: "seek", pos: i.target + n.lead }, { a: "play" });
+        n.phase = "settle"; n.since = i.now;
+      }
+    }
+  } else if (n.phase === "settle") {
+    if (i.ps === 1) { n.acts.push({ a: "fade" }); n.phase = "run"; n.since = i.now; }
+  } else if (n.phase === "run") {
+    var d = driftAction(i.cur - i.target);
+    n.locked = Math.abs(i.cur - i.target) < 0.4;
+    if (d.kind === "seek") n.acts.push({ a: "seek", pos: i.target + 0.2 });
+    n.acts.push({ a: "rate", rate: d.rate });
+  }
+  return n;
 }
 function fmtTime(s) {
   s = Math.max(0, Math.floor(s || 0));
@@ -140,6 +193,13 @@ function fmtTime(s) {
     if (cls) e.className = cls;
     if (text !== undefined) e.textContent = text;
     return e;
+  }
+  function thumb(id) {
+    if (!VID.test(String(id || ""))) return el("div", "ph");
+    var im = el("img");
+    im.src = "https://i.ytimg.com/vi/" + id + "/mqdefault.jpg";
+    im.alt = ""; im.loading = "lazy"; im.referrerPolicy = "no-referrer";
+    return im;
   }
   function show(id) {
     ["v-join", "v-wait", "v-end", "v-main"].forEach(function (v) { $(v).hidden = v !== id; });
@@ -166,7 +226,9 @@ function fmtTime(s) {
   var offset = 0, samples = [], clockTimer = 0, clockBusy = false;
   var S = null; // last full state
   var myMode = "both";
-  var addButtons = [];
+  var addButtons = [];   // buttons waiting for the relay's answer to an add
+  var waiting = [];      // songs this guest sent that wait for the host: {id, title, artist}
+  var mode = "search";   // what the box does: search, or ask the host's AI
 
   function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 
@@ -219,12 +281,18 @@ function fmtTime(s) {
       case "state": onState(m); break;
       case "results": renderResults(m); break;
       case "ack":
-        if (m.what === "add") { var b = addButtons.shift(); if (b) { b.textContent = "Added"; b.disabled = true; } }
-        if (m.what === "ask") toast("Your request reached the host.");
+        if (m.what === "add") {
+          var b = addButtons.shift();
+          if (b) {
+            b.textContent = "✓"; b.disabled = true;
+            if (S && S.settings && S.settings.review && b._song) { waiting.push(b._song); renderQueue(); }
+          }
+        }
+        if (m.what === "ask") toast("Asking the host's AI...");
         break;
       case "error":
         var b2 = addButtons.shift();
-        if (b2) { b2.textContent = "Add"; b2.disabled = false; }
+        if (b2) { b2.textContent = "+"; b2.disabled = false; }
         toast(String(m.msg || "Something went wrong"));
         break;
     }
@@ -272,48 +340,77 @@ function fmtTime(s) {
     return -1;
   }
 
+  function renderQueue() {
+    var q = $("queue");
+    q.textContent = "";
+    var cur = curIndex();
+    var items = (S && S.queue) || [];
+    var ids = {};
+    items.forEach(function (it) { ids[it.id] = true; });
+    waiting = waiting.filter(function (w) { return !ids[w.id]; });      // it made it in: no longer waiting
+    var n = 0;
+    items.forEach(function (it, i) {
+      if (i <= cur) return;
+      n++;
+      var li = el("li", "row");
+      li.appendChild(thumb(it.id));
+      var txt = el("div", "txt");
+      txt.appendChild(el("div", "t", it.title || it.id));
+      txt.appendChild(el("div", "muted", (it.artist ? it.artist + " · " : "") + (it.by ? "added by " + it.by : "from the host")));
+      li.appendChild(txt);
+      q.appendChild(li);
+    });
+    waiting.forEach(function (w) {
+      n++;
+      var li = el("li", "row wait");
+      li.appendChild(thumb(w.id));
+      var txt = el("div", "txt");
+      txt.appendChild(el("div", "t", w.title || w.id));
+      txt.appendChild(el("div", "muted", w.artist || ""));
+      li.appendChild(txt);
+      li.appendChild(el("span", "tag", "waiting for host"));
+      q.appendChild(li);
+    });
+    $("queue-empty").hidden = n > 0;
+  }
+
   function renderAll() {
     renderNow();
     var mem = $("members");
     mem.textContent = "";
     (S.members || []).forEach(function (x) {
-      var s = el("span", "", x.name + (x.mode === "queue" ? " (queue)" : x.mode === "listen" ? " (listening)" : ""));
-      mem.appendChild(s);
+      mem.appendChild(el("span", "", x.name + (x.mode === "queue" ? " (queue)" : x.mode === "listen" ? " (listening)" : "")));
     });
-    var q = $("queue");
-    q.textContent = "";
-    var cur = curIndex();
-    (S.queue || []).forEach(function (it, i) {
-      var li = el("li", "item" + (i === cur ? " cur" : ""));
-      var txt = el("div", "txt");
-      txt.appendChild(el("div", "t", it.title || it.id));
-      var sub = (it.artist || "") + (it.artist ? " - " : "") + (it.by ? "added by " + it.by : "from the host");
-      txt.appendChild(el("div", "muted", sub));
-      li.appendChild(txt);
-      if (i === cur) li.appendChild(el("span", "tag", "now"));
-      q.appendChild(li);
-    });
-    $("queue-empty").hidden = (S.queue || []).length > 0;
+    renderQueue();
     var v = S.votes || { n: 0, needed: 0, mine: false };
-    var vb = $("b-vote");
-    vb.textContent = (v.mine ? "Voted skip" : "Vote skip") + " (" + v.n + "/" + v.needed + ")";
-    $("search-card").hidden = !(S.settings && S.settings.add) || myMode === "listen";
-    $("listen-card").hidden = !(S.settings && S.settings.listen);
-    if ($("listen-card").hidden) stopListening();
+    $("b-vote").textContent = (v.mine ? "Voted" : "Skip") + (v.n ? " · " + v.n + " of " + v.needed : "");
+    var canAdd = !!(S.settings && S.settings.add);
+    $("search-card").hidden = myMode === "listen";
+    ["q", "b-search", "b-mode"].forEach(function (id) {
+      $(id).disabled = !canAdd;
+      $(id).title = canAdd ? "" : "The host is not taking requests right now";
+    });
+    $("add-rule").textContent = !canAdd ? "The host is not taking requests right now."
+      : (S.settings.review ? "Songs you add wait for the host to approve them." : "");
+    var canListen = !!(S.settings && S.settings.listen) && myMode !== "queue";
+    $("b-listen").hidden = !canListen;
+    $("vol").hidden = !canListen;
+    if (!canListen) stopListening();
+    else if (!listening && !autoTried) { autoTried = true; startListening(); }
   }
 
   function renderNow() {
     if (!S || !S.play) return;
     var p = S.play;
     $("np-title").textContent = p.vid ? (p.title || p.vid) : "Nothing playing";
-    $("np-artist").textContent = p.artist || "";
-    $("np-tag").textContent = p.state === "paused" ? "Paused" : p.state === "stopped" ? "Stopped" : "Now playing";
+    $("np-artist").textContent = (p.artist || "") + (p.state === "paused" ? (p.artist ? " · " : "") + "paused" : "");
     $("host-off").hidden = !!S.host_online;
-    var link = $("np-link");
+    var art = $("np-art");
     if (VID.test(p.vid || "")) {
-      link.href = "https://music.youtube.com/watch?v=" + p.vid;
-      link.hidden = false;
-    } else link.hidden = true;
+      var u = "https://i.ytimg.com/vi/" + p.vid + "/hqdefault.jpg";
+      if (art.getAttribute("src") !== u) art.src = u;
+      art.hidden = false;
+    } else art.hidden = true;
     updateBar();
   }
 
@@ -328,21 +425,26 @@ function fmtTime(s) {
   setInterval(updateBar, 250);
 
   function renderResults(m) {
-    if (m.rid !== lastRid) return;
+    if (m.rid !== lastRid && m.rid !== lastAskRid) return;
     var ul = $("results");
     ul.textContent = "";
     var items = Array.isArray(m.items) ? m.items : [];
-    if (!items.length) { ul.appendChild(el("li", "muted", "No results.")); return; }
+    if (!items.length) { ul.appendChild(el("li", "muted", "Nothing found.")); return; }
+    var canAdd = !!(S && S.settings && S.settings.add);
     items.forEach(function (it) {
       if (!it || !VID.test(String(it.id))) return;
-      var li = el("li", "item");
+      var li = el("li", "row");
+      li.appendChild(thumb(it.id));
       var txt = el("div", "txt");
       txt.appendChild(el("div", "t", String(it.title || it.id)));
-      txt.appendChild(el("div", "muted", String(it.artist || "") + (it.duration ? " - " + fmtTime(it.duration) : "")));
+      txt.appendChild(el("div", "muted", String(it.artist || "") + (it.duration ? (it.artist ? " · " : "") + fmtTime(it.duration) : "")));
       li.appendChild(txt);
-      var b = el("button", "", "Add");
+      var b = el("button", "add", "+");
+      b.setAttribute("aria-label", "Add " + String(it.title || it.id));
+      if (!canAdd) { b.disabled = true; b.title = "The host is not taking requests right now"; }
       b.onclick = function () {
-        b.disabled = true; b.textContent = "Adding";
+        b.disabled = true; b.textContent = "…";
+        b._song = { id: it.id, title: String(it.title || ""), artist: String(it.artist || "") };
         addButtons.push(b);
         send({ t: "add", vid: it.id, title: String(it.title || ""), artist: String(it.artist || "") });
       };
@@ -352,22 +454,29 @@ function fmtTime(s) {
   }
 
   // ---------- actions ----------
-  var lastRid = "";
-  function doSearch() {
+  var lastRid = "", lastAskRid = "";
+  function go() {
     var q = $("q").value.trim();
     if (!q) return;
-    lastRid = Math.random().toString(36).slice(2, 10);
+    var rid = Math.random().toString(36).slice(2, 10);
     $("results").textContent = "";
-    $("results").appendChild(el("li", "muted", "Searching..."));
-    send({ t: "search", q: q.slice(0, 100), rid: lastRid });
+    if (mode === "ask") {
+      lastAskRid = rid;
+      $("results").appendChild(el("li", "muted", "The host's AI is thinking..."));
+      send({ t: "ask", text: q.slice(0, 120), rid: rid });
+    } else {
+      lastRid = rid;
+      $("results").appendChild(el("li", "muted", "Searching..."));
+      send({ t: "search", q: q.slice(0, 100), rid: rid });
+    }
   }
-  $("b-search").onclick = doSearch;
-  $("q").onkeydown = function (e) { if (e.key === "Enter") doSearch(); };
-  $("b-ask").onclick = function () {
-    var t = $("ask-q").value.trim();
-    if (!t) return;
-    send({ t: "ask", text: t.slice(0, 120) });
-    $("ask-q").value = "";
+  $("b-search").onclick = go;
+  $("q").onkeydown = function (e) { if (e.key === "Enter") go(); };
+  $("b-mode").onclick = function () {
+    mode = mode === "search" ? "ask" : "search";
+    $("b-mode").textContent = mode === "search" ? "Search" : "Ask AI";
+    $("q").placeholder = mode === "search" ? "Search songs" : "Ask the host's AI, e.g. calm piano to read to";
+    $("q").focus();
   };
   $("b-vote").onclick = function () { send({ t: "vote" }); };
   $("b-leave").onclick = function () {
@@ -384,31 +493,38 @@ function fmtTime(s) {
     myMode = l && a ? "both" : l ? "listen" : "queue";
     joining = true;
     sendHello(null);
+    wantAudio = l;                         // the tap on this button is the gesture that lets the page start audio
   };
   $("name").value = ls("ytm_jam_name") || "";
 
   // ---------- listen along ----------
   var player = null, playerReady = false, listening = false, curVid = "", loadedAt = 0, seekedAt = 0, apiLoading = false;
-  var driftTimer = 0, curRate = 1;
+  var driftTimer = 0, curRate = 1, autoTried = false, wantAudio = true, userMuted = false, userVol = 100;
+
+  function setPlayLabel() {
+    var b = $("b-listen");
+    b.textContent = !listening ? "Play" : userMuted ? "Unmute" : "Mute";
+  }
 
   function stopListening() {
     listening = false;
     clearInterval(driftTimer);
     if (player && player.destroy) { try { player.destroy(); } catch (e) {} }
     player = null; playerReady = false; curVid = "";
-    $("yt-wrap").hidden = true;
+    join = { phase: "idle", since: 0, lead: 0.3, locked: false };
+    clearInterval(fadeTimer);
+    setSync("");
+    $("tap").hidden = true;
     $("yt-err").hidden = true;
-    var b = $("b-listen");
-    if (b) b.textContent = "Listen along";
+    setPlayLabel();
     // the destroyed player removes its target node, so put it back
     if (!$("yt")) { var d = el("div"); d.id = "yt"; $("yt-wrap").appendChild(d); }
   }
 
-  $("b-listen").onclick = function () {
-    if (listening) { stopListening(); return; }
+  function startListening() {
+    if (listening) return;
     listening = true;
-    $("b-listen").textContent = "Stop listening";
-    $("yt-wrap").hidden = false;
+    setPlayLabel();
     if (window.YT && window.YT.Player) makePlayer();
     else if (!apiLoading) {
       apiLoading = true;
@@ -417,6 +533,22 @@ function fmtTime(s) {
       s.src = "https://www.youtube.com/iframe_api";
       document.head.appendChild(s);
     }
+  }
+
+  $("b-listen").onclick = function () {
+    if (!listening) { userMuted = false; startListening(); return; }
+    userMuted = !userMuted;
+    try { if (userMuted) player.mute(); else if (join.phase === "run") { player.unMute(); player.setVolume(userVol); } } catch (e) {}
+    setPlayLabel();
+  };
+  $("vol").oninput = function () {
+    userVol = +$("vol").value;
+    try { if (player && join.phase === "run") player.setVolume(userVol); } catch (e) {}
+  };
+  $("tap").onclick = function () {
+    $("tap").hidden = true;
+    join = { phase: "idle", since: 0, lead: 0.3, locked: false };       // start the join again, this time from a tap
+    try { if (player) { player.mute(); player.playVideo(); } } catch (e) {}
   };
 
   function makePlayer() {
@@ -427,11 +559,12 @@ function fmtTime(s) {
       playerVars: { playsinline: 1, controls: 0, rel: 0, modestbranding: 1, disablekb: 1 },
       events: {
         onReady: function () { playerReady = true; curVid = vid || ""; loadedAt = Date.now(); },
+        onAutoplayBlocked: function () { if (listening) $("tap").hidden = false; },
         onError: onPlayerError
       }
     });
     clearInterval(driftTimer);
-    driftTimer = setInterval(driftTick, 500);
+    driftTimer = setInterval(driftTick, 250);
   }
 
   function onPlayerError(e) {
@@ -450,6 +583,34 @@ function fmtTime(s) {
     box.hidden = false;
   }
 
+  var join = { phase: "idle", since: 0, lead: 0.3, locked: false }, fadeTimer = 0;
+  function setSync(txt) {
+    $("sync-state").textContent = txt;
+    $("sync-dot").className = "dot" + (txt === "in sync" ? " on" : txt === "syncing..." ? " busy" : "");
+  }
+
+  function doAct(x) {
+    try {
+      if (x.a === "load") { player.mute(); player.setVolume(100); curRate = 1; player.loadVideoById({ videoId: curVid, startSeconds: Math.max(0, x.pos) }); }
+      else if (x.a === "pause") player.pauseVideo();
+      else if (x.a === "seek") { player.seekTo(Math.max(0, x.pos), true); seekedAt = Date.now(); }
+      else if (x.a === "play") player.playVideo();
+      else if (x.a === "unmute") { if (!userMuted) player.unMute(); player.setVolume(userVol); }
+      else if (x.a === "rate") setRate(x.rate);
+      else if (x.a === "fade") {
+        clearInterval(fadeTimer);
+        var v = 0;
+        player.setVolume(0);
+        if (!userMuted) player.unMute();
+        fadeTimer = setInterval(function () {
+          v += 10;
+          try { player.setVolume(Math.min(userVol, v)); } catch (e) {}
+          if (v >= userVol) clearInterval(fadeTimer);
+        }, 50);
+      }
+    } catch (e) {}
+  }
+
   function driftTick() {
     if (!listening || !player || !playerReady || !S || !S.play) return;
     var p = S.play, now = Date.now();
@@ -458,29 +619,30 @@ function fmtTime(s) {
     try { ps = player.getPlayerState(); } catch (e) { return; }
     if (!VID.test(p.vid || "") || p.state === "stopped") {
       if (ps === 1 || ps === 3) player.pauseVideo();
+      join.phase = "idle"; curVid = "";
+      setSync("");
       return;
     }
     if (p.vid !== curVid) {
       curVid = p.vid; loadedAt = now; curRate = 1;
       $("yt-err").hidden = true;
-      player.loadVideoById({ videoId: p.vid, startSeconds: target });
-      if (p.state === "paused") setTimeout(function () { try { player.pauseVideo(); } catch (e) {} }, 300);
-      return;
+      join = { phase: "idle", since: 0, lead: 0.3, locked: false };
     }
-    if (p.state === "paused") {
+    if (join.phase === "load" && now - join.since > 6000 && ps !== 1 && ps !== 3) $("tap").hidden = false;   // nothing starts: the browser wants a tap
+    else if (join.phase === "run" || ps === 1) $("tap").hidden = true;
+    if (p.state === "paused" && join.phase === "run") {
       if (ps === 1 || ps === 3) player.pauseVideo();
+      setSync("in sync");
       return;
     }
-    if (ps === 2 || ps === 5 || ps === -1 || ps === 0) { player.playVideo(); return; }
-    if (ps !== 1) return;
-    if (now - loadedAt < 2500 || now - seekedAt < 2500) return;
-    var err = player.getCurrentTime() - target;
-    var act = driftAction(err);
-    if (act.kind === "seek") {
-      player.seekTo(target, true); seekedAt = now; setRate(1);
-    } else if (act.kind === "rate") {
-      if (!setRate(act.rate) && Math.abs(err) > 0.5) { player.seekTo(target, true); seekedAt = now; }
-    } else setRate(1);
+    if (join.phase === "run" && p.state === "playing" && (ps === 2 || ps === 5 || ps === -1 || ps === 0)) { player.playVideo(); return; }
+    var cur = 0;
+    try { cur = player.getCurrentTime(); } catch (e) {}
+    if (join.phase === "run" && (now - seekedAt < 1500 || ps !== 1)) return;
+    var r = joinStep(join, { now: now, ps: ps, cur: cur, target: target, hostPaused: p.state === "paused" });
+    join = { phase: r.phase, since: r.since, lead: r.lead, locked: r.locked };
+    r.acts.forEach(doAct);
+    setSync(join.phase === "run" && join.locked ? "in sync" : "syncing...");
   }
 
   function setRate(r) {

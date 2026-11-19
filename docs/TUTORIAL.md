@@ -24,6 +24,10 @@ README (`ytm help` prints it too).
 
 Check that it works with `ytm doctor`. It lists what is missing.
 
+**After an update:** the background player keeps running the old code until it restarts. Run `ytm reload` and it restarts on the
+installed code, keeping your queue, the current track, the position and whether it was paused. (`ytm restart` is different: it plays the
+current song again from the start.)
+
 ## 2. First play
 
 1. Run `ytm play "daft punk get lucky"`. It searches, plays the top hit, and returns to the prompt.
@@ -98,6 +102,10 @@ Your machines can share one sync service. It runs on one machine, reachable over
 
 Easiest way: press `J` in `ytm view` and use the keys shown in the panel (no typing needed for the common cases).
 The commands below do the same thing from a terminal.
+
+In a jam the main viewer screen also shows a small strip (name, role, members, join link, open skip vote, settings). As host, `Y` accepts the
+top request, `X` declines it and `Z` moves to the next one, without opening `J`. As a member or public guest, `n` casts a skip vote instead of
+skipping at once. `ytm config jam.strip off` hides the strip.
 
 **Hosting from the viewer:** press `J`, then `S`. Choose `1` for a local jam (your own devices, over your private network)
 or `2` for a public jam. A public jam needs `cloudflared`, which the installer downloads for you; if it is missing, `2` asks (y/N, one key) whether to fetch it now.
