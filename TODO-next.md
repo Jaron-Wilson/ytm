@@ -88,3 +88,11 @@ Still to do, in order (each needs its own tests against `wrangler dev --local`, 
 5. README deploy steps for Jaron to approve (no deploy done, no Cloudflare login).
 6. Tutorial section "join a jam from a friend's link".
 Untested on real Cloudflare: everything in the relay.
+
+## Jam fixes (b23c19f): NOT installed yet
+- Drift: jam_follow raised NameError (expected_pos not qualified) and the jam loop died silently, so listeners never resynced. Fixed; the loop now logs unexpected errors and keeps going. Test: two fake clients (real hub + follower), 25 s ahead is seeked back to 87 s; 0.5 s ahead is nudged, not seeked.
+- Accepted join: "Asked to join" message cleared when the member view arrives.
+- Lock and add: separate lines ("Who may add: ...", "Lock: on/off") from the same settings.
+- Layout: panel lines wrapped to the narrow box; pyte test at 120 columns, no "~" cut.
+- Viewer shows the jam track, position and "in jam: <name>" when nothing plays here; the queue panel falls back to the jam queue.
+Not verified on real devices. Daemons on laptop and PC still run the old code until reinstalled and restarted (the drift bug is in the daemon).
