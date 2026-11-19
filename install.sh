@@ -14,6 +14,8 @@ for f in ytm.py ytm_sync.py ytm_external.py ytm_jam.py ytm_relay.py ytm_qr.py yt
   [ -f "$DEST/$f" ] && cp "$DEST/$f" "$DEST/$f.bak-install"
   cp "$SRC/$f" "$DEST/$f"
 done
+# cloudflared for public jams: kept in the ytm folder, no sudo, a system one is left alone. A failure here never stops the install.
+"$DEST/venv/bin/python" "$DEST/ytm.py" update-cloudflared --if-missing || echo "note: cloudflared was not installed (public jams will say so); retry later with: ytm update-cloudflared"
 cat > "$BIN/ytm" <<WRAP
 #!/bin/sh
 exec "$DEST/venv/bin/python" "$DEST/ytm.py" "\$@"

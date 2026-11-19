@@ -378,7 +378,7 @@ class Tunnel(unittest.TestCase):
         self.assertEqual(ytm_tunnel.parse_tunnel_url(line), "https://quiet-river-fish-ab.trycloudflare.com")
         self.assertIsNone(ytm_tunnel.parse_tunnel_url("INF Requesting new quick Tunnel on trycloudflare.com..."))
 
-    def test_missing_cloudflared_is_reported_not_downloaded(self):
+    def test_find_never_downloads(self):
         import tempfile
         import os
         old = os.environ.get("PATH", "")
@@ -390,7 +390,7 @@ class Tunnel(unittest.TestCase):
                 self.assertTrue(ytm_tunnel.find_cloudflared(Path(d)).endswith("cloudflared"))
         finally:
             os.environ["PATH"] = old
-        self.assertIn("winget install Cloudflare.cloudflared", ytm_tunnel.install_hint())
+        self.assertIn("ytm update-cloudflared", ytm_tunnel.install_hint())
 
 
 if __name__ == "__main__":

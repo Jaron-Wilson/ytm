@@ -100,7 +100,7 @@ Easiest way: press `J` in `ytm view` and use the keys shown in the panel (no typ
 The commands below do the same thing from a terminal.
 
 **Hosting from the viewer:** press `J`, then `S`. Choose `1` for a local jam (your own devices, over your private network)
-or `2` for a public jam. A public jam needs `cloudflared` installed (Windows: `winget install Cloudflare.cloudflared`); without it `2` says so and does not start.
+or `2` for a public jam. A public jam needs `cloudflared`, which the installer downloads for you; if it is missing, `2` asks (y/N, one key) whether to fetch it now.
 Nothing else to set up: the link is temporary and stops when you end the jam.
 Once you host, the top of the panel shows the jam name, the join code and who is in it. `R` renames the jam,
 `E` stops hosting, and `O` opens Host settings, which you can also change before you start:
@@ -144,9 +144,9 @@ Local jams work over the private network only, for your own devices. For friends
 
 ### Start a public jam
 
-1. Install `cloudflared` once (Windows: `winget install Cloudflare.cloudflared`). `ytm doctor` shows whether it is found.
+1. `cloudflared` comes with ytm (the installer downloads it into the ytm folder). `ytm doctor` shows its version and path; `ytm update-cloudflared` refreshes it.
 2. Run `ytm jam start --public`, or press `J`, `S`, `2` in `ytm view`. ytm prints a link such as
-   `https://some-random-words.trycloudflare.com/r/<code>` and a QR code (in the viewer press `I` for the QR).
+   `https://some-random-words.trycloudflare.com/r/<code>` and a QR code (in the viewer the link sits on one line under the Jam box: `C` copies it, `I` shows the QR). The panel lists who is in, who is waiting, and song requests: `Y` accepts, `N` declines.
 3. Send the link to your friends. When someone asks to join, accept with `ytm jam accept <name>` (or Y in the Jam panel).
 4. The link is temporary. It stops when you run `ytm jam end`, when you quit ytm on this machine, or after 30 minutes
    with nothing happening. Next time you start a new jam you get a new link.
@@ -170,3 +170,7 @@ jam, the page says the jam has ended, and the link stops working.
 - `ytm config path` shows the config file. The settings file for the sync service is kept beside it.
 - `ytm help` lists every command. `ytm doctor` checks this machine.
 - The README has the details for each part: Library, Ask, Mix, History, Resume on another device, the phone page and Troubleshooting.
+
+### Join someone's public jam from your own ytm
+
+Run `ytm jam join <link>` with the link they sent. They accept the request; your ytm then plays their queue in sync. `ytm jam leave` stops it.

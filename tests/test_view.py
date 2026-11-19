@@ -228,8 +228,6 @@ class KeyParseTests(unittest.TestCase):
         self.assertEqual(p(raw[:1], dec) + p(raw[1:], dec), ["é"])      # a character split across two reads
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ArtBrightnessReset(unittest.TestCase):
@@ -268,6 +266,9 @@ def fake_post(op, body=None):
     return dict(JP["view"])
 ytm.jam_post = fake_post
 ytm.daemon_alive = lambda: True
+import ytm_tunnel
+ytm_tunnel.find_cloudflared = lambda *a: None      # a public jam must never really start from a test
+ytm.relay_base = lambda: ""
 """
 JAM_CHILD = CHILD.replace("sys.exit(ytm.cmd_view([]))", JAM_STUBS + "sys.exit(ytm.cmd_view([]))")
 
@@ -316,11 +317,20 @@ class JamPanelTests(unittest.TestCase):
         self.assertIn("Not in a jam. Press S to start one (host),", text)
         self.assertIn("Hosting stopped", text)
 
-    def test_public_is_refused_and_says_it_is_not_built(self):
+    def test_public_without_cloudflared_offers_the_download_and_n_cancels(self):
         for cols in (120, 70):
-            state, text = self.screen_after(["J", "S", "2", "q"], cols=cols)
+            state, text = self.screen_after(["J", "S", "2", "n", "q"], cols=cols)
             self.assertEqual(state.get("posts", []), [], cols)
-            self.assertIn("Public jam: not set up yet (no relay address", text, cols)
+            self.assertIn("No public jam without cloudflared", text, cols)
+
+    def test_fetch_prompt_text(self):
+        sys.path.insert(0, str(ROOT))
+        import ytm
+        V = ytm.ViewState()
+        V.jam_mode = "fetchcf"
+        text = "\n".join(ytm.jam_panel_lines(V, "me")["lines"])
+        self.assertIn("needs cloudflared", text)
+        self.assertIn("y  download and start the public jam", text)
 
     def test_rename_and_settings_while_hosting(self):
         state, text = self.screen_after(["J", "S", "1", "R", "x", "y", "\r", "O", "5", "\x1b", "q"], cols=120)
@@ -411,3 +421,64 @@ class JamNowPlayingTests(unittest.TestCase):
             self.assertIn("in jam: Friday drive", text, cols)
             self.assertNotIn("Nothing is playing on this machine", text, cols)
             self.assertIn("0:42", text, cols)
+
+
+PUB_STUBS = r"""
+ytm.RELAY_STATUS, ytm.RELAY_ASKS, ytm.RELAY_CMD = ytm.RUN / "relay-status.json", ytm.RUN / "relay-asks.json", ytm.RUN / "relay-cmd.json"
+LINK = "https://tale-seating-depends-bobby.trycloudflare.com"
+ytm.relay_host_cfg = lambda: {"code": "nb5ff872a2b6", "secret": "s", "url": "http://127.0.0.1:1", "public_url": LINK}
+ytm.save_json(ytm.RELAY_STATUS, {"pending": [{"id": "g1", "name": "Mia", "mode": "both"}], "members": [{"id": "g0", "name": "Zed"}],
+                                 "settings": {"add": True, "approval": True}})
+ytm.save_json(ytm.RELAY_ASKS, [{"id": "aaaaaaaaaaa", "title": "Song A", "artist": "Band", "by": "Mia"}])
+ytm.write_clipboard = lambda t: (P.setdefault("clip", []).append(t), dump(), True)[2]
+_orig_decide = ytm.relay_decide
+def _rd(item, yes):
+    P.setdefault("dec", []).append([item["kind"], item.get("id") or item.get("n"), yes]); dump()
+    return _orig_decide(item, yes)
+ytm.relay_decide = _rd
+"""
+PUB_CHILD = JAM_CHILD.replace("sys.exit(ytm.cmd_view([]))", PUB_STUBS + "sys.exit(ytm.cmd_view([]))")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs a pty")
+class PublicJamPanelTests(JamPanelTests):
+    def screen_after(self, script, cols=120):
+        import pyte
+        state, buf, _b, _a = ViewPtyTests.run_view(self, script, cols=cols, child=PUB_CHILD)
+        screen = pyte.Screen(cols, 30)
+        pyte.ByteStream(screen).feed(buf.encode("utf-8"))
+        return state, "\n".join(screen.display)
+
+    def test_public_host_state_members_pending_and_one_line_link(self):
+        link = "https://tale-seating-depends-bobby.trycloudflare.com"
+        for cols in (120, 70):
+            _state, text = self.screen_after(["J", "q"], cols=cols)
+            self.assertIn("HOSTING (public)", text, cols)
+            self.assertNotIn("Not in a jam", text, cols)
+            self.assertIn("Members: Zed", text, cols)
+            self.assertIn("Mia wants to join", text, cols)
+            self.assertIn("Mia asks to add: Song A - Band", text, cols)
+            row = [x for x in text.split("\n") if "trycloudflare.com" in x]
+            self.assertEqual(len(row), 1, (cols, row))
+            self.assertIn(link, row[0].strip(), cols)          # whole link on one unbroken row, outside the border
+            self.assertNotIn("\u2502", row[0], cols)
+
+    def test_y_accepts_then_the_song_request_is_next(self):
+        state, _t = self.screen_after(["J", "Y", "q"], cols=120)
+        self.assertEqual(state["dec"][0], ["join", "g1", True])
+        state, _t = self.screen_after(["J", "N", "q"], cols=70)
+        self.assertEqual(state["dec"][0], ["join", "g1", False])
+
+    def test_c_copies_the_link(self):
+        state, text = self.screen_after(["J", "c", "q"], cols=70)
+        self.assertEqual(state["clip"], ["https://tale-seating-depends-bobby.trycloudflare.com/r/nb5ff872a2b6"])
+        self.assertIn("Join link copied", text)
+
+    # the plain-jam tests of the parent do not apply while a public jam is hosted here
+    test_not_in_a_jam_says_what_to_press = test_host_message_is_wrapped_not_cut_at_120_columns = None
+    test_host_flow_start_see_code_then_end = test_end_returns_to_the_host_line = None
+    test_public_without_cloudflared_offers_the_download_and_n_cancels = test_fetch_prompt_text = test_rename_and_settings_while_hosting = None
+
+
+if __name__ == "__main__":
+    unittest.main()

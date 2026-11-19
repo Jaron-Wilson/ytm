@@ -46,6 +46,7 @@ import asyncio
 import json
 import math
 import os
+import platform
 import re
 import threading
 import shutil
@@ -955,6 +956,33 @@ def read_clipboard() -> str:
     raise YtmError("cannot read the clipboard (Linux needs wl-paste, xclip or xsel)")
 
 
+def write_clipboard(text: str) -> bool:
+    """Copy text to the clipboard: clip.exe on Windows, pbcopy on macOS, wl-copy, xclip or xsel on Linux. False when no tool works."""
+    if WIN:
+        cmds = [["clip.exe"]]
+    elif sys.platform == "darwin":
+        cmds = [["pbcopy"]]
+    else:
+        cmds = [["wl-copy"], ["xclip", "-selection", "clipboard", "-i"], ["xsel", "-b", "-i"]]
+    for c in cmds:
+        if shutil.which(c[0]) is None:
+            continue
+        try:
+            pr = subprocess.Popen(c, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  creationflags=0x08000000 if WIN else 0)
+            pr.stdin.write(text.encode("utf-8"))
+            pr.stdin.close()
+        except (OSError, ValueError):
+            continue
+        try:
+            if pr.wait(timeout=3) != 0:
+                continue
+        except subprocess.TimeoutExpired:
+            pass                 # xclip and wl-copy stay running to serve the selection: that is a success
+        return True
+    return False
+
+
 def cmd_clip(rest: list[str]) -> int:
     queue, rest = take_flag(rest, "--queue")
     text = next((ln.strip() for ln in read_clipboard().splitlines() if ln.strip()), "")[:2000]
@@ -1393,6 +1421,7 @@ async def daemon_main() -> None:
                         import traceback
                         traceback.print_exc()
     threading.Thread(target=relay_thread, args=(props,), daemon=True, name="relay").start()
+    threading.Thread(target=relay_guest_thread, args=(props,), daemon=True, name="relay-guest").start()
     pt = asyncio.create_task(pump())
     logger = HistoryLogger()
     side = [asyncio.create_task(sync_publisher(props)), asyncio.create_task(sync_commands()),
@@ -2246,6 +2275,9 @@ async def jam_loop(props: dict) -> None:
     """Every 2 s (a long-poll, so changes arrive at once): a host publishes its playback and queue, a member follows
     the host. The hub answers with this device's role, so a player that is not in a jam costs one idle poll."""
     while True:
+        if JAM.get("relay_guest"):          # following a public jam: its own bridge owns the player, the hub has nothing to say
+            await asyncio.sleep(2)
+            continue
         cfg = sync_cfg()
         if not cfg:
             JAM["role"] = "none"
@@ -2403,11 +2435,54 @@ def jam_public_check() -> None:
         raise YtmError("Public jam: " + ytm_tunnel.install_hint() + ". A local jam works now.")
 
 
+def cmd_update_cloudflared(rest: list[str]) -> int:
+    """ytm update-cloudflared [--if-missing]: download the official cloudflared into the ytm folder (what the installers run too).
+    --if-missing does nothing when ytm already has one (its own copy, or one on PATH). Never touches a system cloudflared."""
+    have = ytm_tunnel.find_cloudflared()
+    if "--if-missing" in rest and have:
+        print(f"cloudflared: {have} ({ytm_tunnel.cloudflared_version(have) or 'does not run'})")
+        return 0
+    try:
+        path = ytm_tunnel.fetch_cloudflared(say=lambda m: print(m, flush=True))
+    except RuntimeError as exc:
+        print(f"cloudflared was not installed: {exc}. Public jams will say it is missing; local jams are not affected. "
+              "Try again later with: ytm update-cloudflared", file=sys.stderr)
+        return 1
+    print(f"cloudflared: {path} ({ytm_tunnel.cloudflared_version(path)})")
+    return 0
+
+
+def offer_cloudflared_cli() -> None:
+    """Before a public jam starts at the terminal: if cloudflared is missing, offer to download it now (y/N)."""
+    if relay_base() or ytm_tunnel.find_cloudflared() or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    try:
+        ans = input("cloudflared (needed for public jams) is not installed. Download it into the ytm folder now? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if ans.strip().lower() in ("y", "yes"):
+        cmd_update_cloudflared([])
+
+
 def jam_quiet_refresh(V) -> None:
     """The jam state for the now-playing view while the panel is closed. Silent when there is no sync service."""
     if sync_cfg() is None:
         return
     jam_fetch(V)
+
+
+def scrollback_note(V, text: str) -> None:
+    """Print one line to the terminal's own scrollback from inside the viewer (which runs on the alternate screen): leave it,
+    print, come back, and have the viewer redraw everything. Quietly nothing when stdout is not a terminal."""
+    try:
+        if not sys.stdout.isatty():
+            return
+        sys.stdout.write("\x1b[?1049l" + text + "\n\x1b[?1049h\x1b[?25l\x1b[2J")
+        sys.stdout.flush()
+        V.redraw = True
+    except (OSError, ValueError):
+        pass
 
 
 def jam_do(V, op: str, body: dict | None = None) -> None:
@@ -2416,13 +2491,17 @@ def jam_do(V, op: str, body: dict | None = None) -> None:
     try:
         if op == "start":
             if (body or {}).get("kind") == "public":
+                if not relay_base() and not ytm_tunnel.find_cloudflared() and ytm_tunnel.cloudflared_asset(platform.system(), platform.machine()):
+                    V.jam_mode = "fetchcf"      # one-key prompt; y downloads it and then starts the jam
+                    return
                 jam_public_check()
                 room = relay_start(int(jam_setting_values(V).get("vote", 50)))
                 try:
                     ensure_daemon()           # the bridge runs inside the player
                 except SystemExit:
                     pass
-                V.jam_msg = f"Public jam ready. Join link: {relay_join_link(room['code'])}  (press I for the QR code)"
+                V.jam_msg = "Public jam ready. The join link is below the box: C copies it, I shows the QR code."
+                scrollback_note(V, "ytm public jam join link: " + relay_join_link(room["code"]))
                 jam_load(V)
                 return
             vote = int(jam_setting_values(V).get("vote", 50))
@@ -2509,9 +2588,27 @@ def jam_panel_key(V, k: str, hooks: dict) -> bool:
     if V.jam_qr and k in ("i", "I", "ESC"):
         V.jam_qr = False
         return False
+    if V.jam_qr and k in ("c", "C") and relay_host_cfg():
+        write_clipboard(relay_join_link(relay_host_cfg()["code"]))
+        return False
     if k == "CTRL_C" or (k in ("q", "Q") and V.jam_mode in ("list", "settings", "start")):
         V.jam_on = False
         return True
+    if V.jam_mode == "fetchcf":
+        V.jam_mode = "list"
+        if k in ("y", "Y"):
+            V.jam_msg = "Downloading cloudflared (about 40 MB) ..."
+            def _go():
+                try:
+                    ytm_tunnel.fetch_cloudflared(say=lambda m: None)
+                except RuntimeError as exc:
+                    V.jam_msg = f"cloudflared was not installed: {exc}"
+                    return
+                hooks["jam_do"]("start", {"kind": "public"})
+            threading.Thread(target=_go, daemon=True).start()
+        else:
+            V.jam_msg = "No public jam without cloudflared. A local jam works now."
+        return False
     if V.jam_mode == "start":
         if k in ("1", "ENTER"):
             V.jam_mode = "list"
@@ -2551,6 +2648,10 @@ def jam_panel_key(V, k: str, hooks: dict) -> bool:
         V.jam_mode = "settings"
     elif k in ("i", "I") and relay_host_cfg():
         V.jam_qr = True
+    elif k in ("c", "C") and relay_host_cfg():
+        link = relay_join_link(relay_host_cfg()["code"])
+        V.jam_msg = ("Join link copied to the clipboard." if write_clipboard(link)
+                     else "No clipboard tool found (Linux: wl-clipboard, xclip or xsel). Select the link below the box instead.")
     elif k in ("r", "R"):
         if role == "host":
             V.jam_mode = "rename"
@@ -2558,6 +2659,10 @@ def jam_panel_key(V, k: str, hooks: dict) -> bool:
         else:
             hooks["jam_load"]()
     elif k in ("y", "Y", "n", "N"):
+        if relay_host_cfg():
+            items = relay_waiting()
+            V.jam_msg = relay_decide(items[0], k in ("y", "Y")) if items else "Nobody is waiting."
+            return False
         waiting = (V.jam_view or {}).get("pending") or []
         if role != "host" or not waiting:
             V.jam_msg = "Nobody is waiting to join."
@@ -2577,6 +2682,54 @@ def jam_wrap(lines: list[str], sel: int | None, width: int = 60) -> dict:
         parts = textwrap.wrap(line, width, subsequent_indent="  ", break_on_hyphens=False) if len(line) > width else [line]
         out.extend(parts or [""])
     return {"lines": out, "sel": new_sel}
+
+
+def relay_waiting() -> list[dict]:
+    """What a public jam waits on the host for, in one list: join requests first (from the room, through the bridge's status file),
+    then song adds and AI suggestions (the bridge's asks file). Each: {kind: join|add, id, name, title, n}."""
+    st = load_json(RELAY_STATUS)
+    st = st if isinstance(st, dict) else {}
+    out = [{"kind": "join", "id": str(p.get("id") or ""), "name": str(p.get("name") or "guest")}
+           for p in st.get("pending") or [] if isinstance(p, dict) and p.get("id")]
+    asks = load_json(RELAY_ASKS)
+    for n, a in enumerate(asks if isinstance(asks, list) else []):
+        if isinstance(a, dict):
+            out.append({"kind": "add", "n": n, "name": str(a.get("by") or "guest"),
+                        "title": str(a.get("title") or a.get("id") or "") + (f" - {a['artist']}" if a.get("artist") else "")})
+    return out
+
+
+def relay_members() -> list[dict]:
+    st = load_json(RELAY_STATUS)
+    return [m for m in (st or {}).get("members") or [] if isinstance(m, dict)] if isinstance(st, dict) else []
+
+
+def relay_decide(item: dict, yes: bool) -> str:
+    """Accept or decline one waiting item through the bridge. Returns what to tell the host."""
+    if item["kind"] == "join":
+        save_json(RELAY_CMD, {"op": "accept" if yes else "decline", "id": item["id"]})
+        return f"{'Accepted' if yes else 'Declined'} {item['name']}."
+    save_json(RELAY_CMD, {"op": "approve_add" if yes else "drop_add", "n": item["n"]})
+    return f"{'Added' if yes else 'Dropped'}: {item['title']} (asked by {item['name']})."
+
+
+def relay_pick(who: str, sub: str) -> dict:
+    """A guest by name (or number in `ytm jam requests`, or the raw id) for accept, decline or kick. Returns {id, name}."""
+    pool = ([{"id": w["id"], "name": w["name"]} for w in relay_waiting() if w["kind"] == "join"] if sub != "kick"
+            else [{"id": str(m.get("id") or ""), "name": str(m.get("name") or "guest")} for m in relay_members()])
+    for g in pool:
+        if who.lower() in (g["name"].lower(), g["id"].lower()):
+            return g
+    if who.isdigit() and sub != "kick":
+        items = relay_waiting()
+        if 1 <= int(who) <= len(items) and items[int(who) - 1]["kind"] == "join":
+            w = items[int(who) - 1]
+            return {"id": w["id"], "name": w["name"]}
+    raise YtmError(f"nobody called {who!r} here ({'waiting' if sub != 'kick' else 'in the jam'}: " + (", ".join(g["name"] for g in pool) or "nobody") + ")")
+
+
+def relay_waiting_text(w: dict) -> str:
+    return f"{w['name']} wants to join" if w["kind"] == "join" else f"{w['name']} asks to add: {w['title']}"
 
 
 def jam_panel_lines(V, me: str) -> dict:
@@ -2614,19 +2767,42 @@ def jam_panel_lines(V, me: str) -> dict:
         if V.jam_msg:
             lines.append(V.jam_msg)
         return jam_wrap(lines, None)
+    if V.jam_mode == "fetchcf":
+        lines.append("A public jam needs cloudflared, which is not installed.")
+        lines.append("Download it from Cloudflare into the ytm folder now? (about 40 MB, nothing else changes)")
+        lines.append("y  download and start the public jam      any other key  cancel")
+        return jam_wrap(lines, None)
     if V.jam_mode == "rename":
         lines.append("Rename the jam (Enter saves, Esc cancels):")
         lines.append(f"> {V.jam_name_input}_")
         return jam_wrap(lines, None)
     if relay_host_cfg() and V.jam_qr:
-        lines.append("Public jam: scan this with a phone camera, or open the link. I goes back.")
-        lines.append(relay_join_link(relay_host_cfg()["code"]))
+        lines.append("Public jam: scan this with a phone camera, or use the link below the box (C copies it). I goes back.")
         lines.append("")
         lines.extend(relay_qr_text(relay_host_cfg()["code"]).split("\n"))
-        return jam_wrap(lines, None)
+        return dict(jam_wrap(lines, None), link=relay_join_link(relay_host_cfg()["code"]))
     if relay_host_cfg():
-        lines.append(f"PUBLIC JAM: join link {relay_join_link(relay_host_cfg()['code'])}   (I shows the QR code)")
-    if role == "host":
+        lines.append("PUBLIC JAM: the join link is below the box   (C copies it, I shows the QR code)")
+    pub = relay_host_cfg()
+    if pub:
+        role = "host"                 # the public jam lives in the relay and the bridge, not the hub: its state comes from the bridge's files
+        mem = relay_members()
+        wait = relay_waiting()
+        stt = (load_json(RELAY_STATUS) or {}).get("settings") or {}
+        lines.append(f"HOSTING (public): code {pub['code']}")
+        lines.append("Members: " + (", ".join(str(m.get("name") or "guest") for m in mem) if mem else "none yet"))
+        if wait:
+            lines.append(f"Waiting for you ({len(wait)}):")
+            for i, w in enumerate(wait[:6]):
+                lines.append(("> " if i == 0 else "  ") + relay_waiting_text(w))
+            if len(wait) > 6:
+                lines.append(f"  (+{len(wait) - 6} more)")
+            lines.append("Y accept the first   N decline it")
+        else:
+            lines.append("Nobody is waiting. Join requests and song requests show here.")
+        lines.append("Who may add: " + ("everyone" if stt.get("add", True) and not stt.get("approval", True) else "approval needed" if stt.get("add", True) else "host only"))
+        lines.append("Lock: " + ("on" if stt.get("locked") else "off"))
+    elif role == "host":
         lines.append(f"HOSTING: {v.get('name') or 'your jam'}   code {v.get('code')}")
         lines.append(f"Join: ytm jam join {v.get('code')}   (or pick it in the Jam list on another device)")
         lines.append("Members: " + (", ".join(members) if members else "none yet"))
@@ -2641,7 +2817,7 @@ def jam_panel_lines(V, me: str) -> dict:
         # two lines, so the whole sentence also fits the narrow box (about 62 columns inside)
         lines.append("Not in a jam. Press S to start one (host),")
         lines.append("or pick a jam below and press Enter to join.")
-    if role in ("host", "member"):
+    if role in ("host", "member") and not pub:
         st = v.get("state") or {}
         if st.get("title") or st.get("vid"):
             lines.append(f"Playing: {st.get('title') or st.get('vid')} ({st.get('state')}, {mmss(st.get('pos') or 0)}/{mmss(st.get('duration') or 0)})")
@@ -2681,20 +2857,43 @@ def jam_panel_lines(V, me: str) -> dict:
         lines.append("L leave   Enter join another   O settings   Esc close")
     else:
         lines.append("S host from this song   Enter join   O settings   Esc close")
-    return jam_wrap(lines, sel_line)
+    out = jam_wrap(lines, sel_line)
+    if relay_host_cfg():
+        out["link"] = relay_join_link(relay_host_cfg()["code"])
+    return out
 
 
 def cmd_jam(rest: list[str]) -> int:
     sub = rest[0] if rest else "status"
     args = rest[1:]
+    if sub == "join" and args and (parse_public_link(args[0]) or "://" in args[0]):
+        return cmd_jam_join_link(args[0])
+    if sub == "join" and args and (relay_host_cfg() or {}).get("code") == args[0]:
+        raise YtmError("this machine hosts that public jam; others join with the link " + relay_join_link(args[0]))
+    if relay_guest_cfg() and sub in ("leave", "status", "show"):
+        g = relay_guest_cfg()
+        if sub == "leave":
+            relay_guest_set(None)
+            print("left the public jam (your own queue comes back, paused)")
+        else:
+            stt = load_json(RELAY_GUEST_STATUS) or {}
+            print(f"public jam {g['code']} ({g['url']}): {stt.get('state', 'starting')}" + (f" ({stt['error']})" if stt.get("error") else ""))
+        return 0
     cfg = sync_cfg()
-    if not cfg:
+    if not cfg and not (relay_host_cfg() and sub in ("requests", "accept", "decline", "kick", "approve-add", "end", "status", "show")):
         raise YtmError(f"jam needs the sync service; set it up first (ytm sync setup). Settings file: {SYNC_FILE}")
-    me = cfg["device"]
+    me = (cfg or {}).get("device", "")
 
     def post(op: str, body: dict | None = None) -> dict:
         return sync_req("POST", f"/v1/jam/{op}", dict(body or {}, device=me), 6, cfg)
 
+    if sub in ("status", "show") and relay_host_cfg():
+        print(f"hosting a public jam, code {relay_host_cfg()['code']}: {relay_join_link(relay_host_cfg()['code'])}")
+        mem = relay_members()
+        print("members: " + (", ".join(str(m.get("name") or "guest") for m in mem) or "none yet"))
+        for w in relay_waiting():
+            print("waiting: " + relay_waiting_text(w))
+        return 0
     if sub in ("status", "show"):
         for line in jam_lines(sync_req("GET", "/v1/jam/status?device=" + quote(me, safe=""), None, 6, cfg), me):
             print(line)
@@ -2708,6 +2907,7 @@ def cmd_jam(rest: list[str]) -> int:
     if sub == "start":
         v = setting_value("jam.vote")[0]
         if "--public" in args:
+            offer_cloudflared_cli()
             jam_public_check()
             room = relay_start(int(50 if v is None else v))
             ensure_daemon()               # the bridge runs inside the player
@@ -2748,12 +2948,29 @@ def cmd_jam(rest: list[str]) -> int:
         view = post("join", {"code": args[0]})
         print(f"asked to join jam {view.get('code')} on {view.get('host')}. On {view.get('host')}, accept with: ytm jam accept {me}")
         return 0
+    if sub == "requests" and relay_host_cfg():
+        items = relay_waiting()
+        if not items:
+            print("nobody is waiting (no join requests, no song requests)")
+        for i, w in enumerate(items, 1):
+            print(f"{i}. {relay_waiting_text(w)}" + ("   (ytm jam accept " + w["name"] + ")" if w["kind"] == "join" else f"   (ytm jam approve-add {w['n'] + 1})"))
+        mem = relay_members()
+        if mem:
+            print("in the jam: " + ", ".join(str(m.get("name") or "guest") for m in mem))
+        return 0
+    if sub in ("accept", "decline", "kick", "approve-add") and relay_host_cfg() and not args and sub in ("accept", "decline"):
+        joins = [w for w in relay_waiting() if w["kind"] == "join"]
+        if not joins:
+            raise YtmError("nobody is waiting to join")
+        print(relay_decide(joins[0], sub == "accept"))
+        return 0
     if sub in ("accept", "decline", "kick", "approve-add"):
         if not args:
             raise YtmError(f"usage: ytm jam {sub} <device or number>" if sub != "approve-add" else "usage: ytm jam approve-add <number in the list>")
         if relay_host_cfg() and sub != "approve-add":
-            save_json(RELAY_CMD, {"op": sub, "id": args[0]})      # a public room: the bridge tells the relay
-            print(f"{sub} sent to the public room: {args[0]}")
+            who = relay_pick(args[0], sub)
+            save_json(RELAY_CMD, {"op": sub, "id": who["id"]})      # a public room: the bridge tells the relay
+            print(f"{sub} sent to the public room: {who['name']}")
             return 0
         if sub == "approve-add":
             save_json(RELAY_CMD, {"op": "approve_add", "n": int(args[0]) - 1})
@@ -2793,6 +3010,8 @@ def cmd_jam(rest: list[str]) -> int:
         if public:
             relay_end()
             print("public jam ended (the link no longer works)")
+            if not cfg:
+                return 0
         try:
             post("end")
             print("jam ended")
@@ -3003,6 +3222,13 @@ def relay_apply_cmd(link) -> None:
         link.send({"t": "lock", "on": True})
     elif op == "unlock":
         link.send({"t": "lock", "on": False})
+    elif op == "drop_add":
+        asks = load_json(RELAY_ASKS)
+        asks = asks if isinstance(asks, list) else []
+        n = int(cmd.get("n") or 0)
+        if 0 <= n < len(asks):
+            asks.pop(n)
+            save_json(RELAY_ASKS, asks)
     elif op == "approve_add":
         asks = load_json(RELAY_ASKS)
         asks = asks if isinstance(asks, list) else []
@@ -3020,6 +3246,192 @@ def cfg_insert_mode() -> str:
         return str(setting_value("jam.insert")[0] or "end")
     except (KeyError, TypeError):
         return "end"
+
+
+# ---------------------------------------------------------------- joining a public jam as a guest (ytm jam join <link>)
+
+RELAY_GUEST_STATUS = RUN / "relay-guest.json"   # what the guest bridge is doing: {state, code, host, updated}; read by `ytm jam join` and `ytm jam status`
+LINK_PATH_RE = re.compile(r"^/r/([A-Za-z0-9]{6,40})/?$")
+
+
+def parse_public_link(text: str) -> tuple[str, str] | None:
+    """A public jam link (https://<host>/r/<room>, the trycloudflare address or a Worker relay) as (base url, room code), or
+    None when it is not one. Plain http is accepted for loopback only (tests, a relay on this machine)."""
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(text.strip())
+    except ValueError:
+        return None
+    m = LINK_PATH_RE.match(u.path or "")
+    if not m or not u.hostname or u.username or u.password or u.query or u.fragment:
+        return None
+    if u.scheme != "https" and not (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1")):
+        return None
+    return f"{u.scheme}://{u.netloc}", m.group(1)
+
+
+def relay_guest_cfg() -> dict | None:
+    v = read_sync_raw().get("relay_guest")
+    return v if isinstance(v, dict) and v.get("url") and v.get("code") else None
+
+
+def relay_guest_set(v: dict | None) -> None:
+    raw = read_sync_raw()
+    if v is None:
+        raw.pop("relay_guest", None)
+    else:
+        raw["relay_guest"] = v
+    write_sync_raw(raw)
+
+
+def relay_guest_status(**kw) -> None:
+    kw["updated"] = time.time()
+    try:
+        save_json(RELAY_GUEST_STATUS, kw)
+    except OSError:
+        pass
+
+
+def relay_guest_thread(props: dict) -> None:
+    """The guest bridge (daemon thread): joins the public room named in sync.json ("relay_guest"), waits for the host to accept,
+    then plays the host's queue and position here with the same follower the sync jam uses. Reconnects with the room token;
+    ends (and gives back this player's own queue, paused) when the host ends the room, declines or kicks, or `ytm jam leave` runs."""
+    import ytm_relay
+    fails = 0
+    joined_code = ""
+    while True:
+        cfg = relay_guest_cfg()
+        if not cfg:
+            if joined_code:
+                joined_code = ""
+                JAM["relay_guest"] = False
+                try:
+                    jam_apply_role({"role": "none"}, props)
+                except (OSError, RuntimeError, YtmError):
+                    pass
+            time.sleep(1.5)
+            continue
+        code = cfg["code"]
+        try:
+            link = ytm_relay.GuestLink(cfg["url"], code, timeout=10)
+            link.hello(str(cfg.get("name") or "guest"), "both", str(cfg.get("token") or ""))
+        except ytm_relay.RelayError as exc:
+            fails += 1
+            relay_guest_status(state="connecting", code=code, error=str(exc)[:120])
+            dlog(f"relay guest: cannot reach the room ({exc}); retrying")
+            time.sleep(min(30, 3 * 2 ** min(fails, 3)))
+            continue
+        fails = 0
+        end_reason = ""
+        try:
+            relay_guest_status(state="pending", code=code)
+            st: dict = {"play": {}, "queue": [], "offset": 0.0}
+            last_ping = last_follow = 0.0
+            joined = False
+            while True:
+                cur = relay_guest_cfg()
+                if not cur or cur.get("code") != code:
+                    break
+                if time.time() - last_ping >= 15:
+                    last_ping = time.time()
+                    link.ws.send_json({"t": "ping", "c": int(time.time() * 1000)})
+                f = link.next_frame(0.5)
+                if f:
+                    t = f.get("t")
+                    if t == "joined":
+                        joined = True
+                        cfg = dict(cur, token=f.get("token") or "")
+                        relay_guest_set(cfg)
+                        JAM["relay_guest"] = True
+                        joined_code = code
+                        relay_guest_status(state="joined", code=code)
+                        dlog(f"relay guest: joined public room {code}")
+                    elif t == "state":
+                        if f.get("play") is not None:
+                            st["play"] = f["play"]
+                        if "queue" in f:
+                            st["queue"] = f["queue"]
+                        if f.get("now"):
+                            st["offset"] = float(f["now"]) / 1000.0 - time.time()
+                    elif t in ("denied", "kicked", "full", "locked", "ended"):
+                        end_reason = t
+                        break
+                    elif t == "error":
+                        dlog(f"relay guest: {f.get('msg')}")
+                if joined and time.time() - last_follow >= 1.0 and st["play"] and st["queue"]:
+                    last_follow = time.time()
+                    pl = st["play"]
+                    queue = [{"id": q["id"], "title": q.get("title") or ""} for q in st["queue"] if q.get("id")]
+                    view = {"role": "member", "code": code, "host": "the host",
+                            "state": {"state": pl.get("state"), "pos": pl.get("pos"), "t": float(pl.get("t") or 0) / 1000.0},
+                            "queue": queue, "index": max(0, int(pl.get("idx", 0) if pl.get("idx", -1) >= 0 else 0))}
+                    JAM["offset"] = st["offset"]
+                    try:
+                        jam_apply_role(view, props)
+                        jam_follow(view, props)
+                    except (OSError, RuntimeError, YtmError):
+                        pass
+        except ytm_relay.RelayClosed as exc:
+            dlog(f"relay guest: {exc}")
+            fails += 1
+        except ytm_relay.RelayError as exc:
+            dlog(f"relay guest: {exc}")
+            fails += 1
+        except Exception as exc:  # noqa: BLE001 - the bridge must not die silently
+            dlog(f"relay guest: {exc.__class__.__name__}: {exc}")
+            fails += 1
+        finally:
+            link.close()
+        if end_reason:
+            relay_guest_set(None)
+            relay_guest_status(state=end_reason, code=code)
+            dlog(f"relay guest: the room says {end_reason}")
+        elif relay_guest_cfg():
+            time.sleep(min(30, 2 * 2 ** min(fails, 4)))
+
+
+def cmd_jam_join_link(text: str) -> int:
+    """ytm jam join <public link>: ask the host to let this machine in, then follow the host's playback here."""
+    parsed = parse_public_link(text)
+    if not parsed:
+        raise YtmError("that is not a public jam link (it looks like https://<name>.trycloudflare.com/r/<room>)")
+    base, code = parsed
+    host = relay_host_cfg()
+    if host and host.get("code") == code:
+        raise YtmError("this machine hosts that jam; others join with the link " + relay_join_link(code))
+    if relay_guest_cfg():
+        raise YtmError("this machine is already in a public jam (ytm jam leave first)")
+    cfg = sync_cfg()
+    name = (cfg or {}).get("device") or socket.gethostname().split(".")[0] or "guest"
+    RELAY_GUEST_STATUS.unlink(missing_ok=True)
+    relay_guest_set({"url": base, "code": code, "name": name[:24]})
+    try:
+        ensure_daemon()
+        t0 = time.time()
+        while time.time() - t0 < 12 and not RELAY_GUEST_STATUS.exists():
+            time.sleep(0.3)
+        if not RELAY_GUEST_STATUS.exists():
+            raise YtmError("the player here is running an older version and cannot join a public jam yet: run  ytm restart  when it is not playing, then try again")
+        print(f"asked to join public jam {code}. The host sees a request and accepts it (Y in the Jam panel, or ytm jam accept). Waiting ...", flush=True)
+        shown = ""
+        while time.time() - t0 < 135:
+            stt = load_json(RELAY_GUEST_STATUS) or {}
+            state = stt.get("state")
+            if state == "joined":
+                print("joined: playing the host's queue here, in sync. Leave with: ytm jam leave")
+                return 0
+            if state in ("denied", "kicked", "full", "locked", "ended"):
+                raise YtmError({"denied": "the host declined the request", "full": "the jam is full", "locked": "the host is not letting anyone in right now",
+                                "ended": "that jam has ended", "kicked": "the host removed this device"}[state])
+            if state == "connecting" and stt.get("error") and stt["error"] != shown:
+                shown = stt["error"]
+                print("cannot reach the room yet: " + shown, flush=True)
+            time.sleep(0.5)
+        raise YtmError("no answer from the host yet; the request stays open for a while, check with ytm jam status")
+    except (YtmError, KeyboardInterrupt):
+        if (load_json(RELAY_GUEST_STATUS) or {}).get("state") != "joined":
+            relay_guest_set(None)
+        raise
 
 
 def relay_thread(props: dict) -> None:
@@ -4429,7 +4841,15 @@ def overlays(grid: list, d: dict, color: bool) -> None:
         w = min(cols - 4, 92)
         lines, sel = d["jam"]["lines"], d["jam"]["sel"]
         lines = [fit(x, w - 4) for x in lines]
-        draw_box(grid, max(0, (rows - len(lines) - 2) // 2), max(0, (cols - w) // 2), w, "jam", lines, sel, color, rounded=not d.get("mono_box"))
+        link = d["jam"].get("link")
+        top = max(0, (rows - len(lines) - 2 - (1 if link else 0)) // 2)
+        draw_box(grid, top, max(0, (cols - w) // 2), w, "jam", lines, sel, color, rounded=not d.get("mono_box"))
+        if link and rows:
+            r = min(rows - 1, top + len(lines) + 2)       # the link sits below the border, whole on one row, so it can be selected and copied
+            cells = to_cells(link, len(link))
+            c0 = max(0, (cols - len(link)) // 2) if len(link) < cols else 0
+            grid[r][c0:c0 + len(cells)] = cells[:cols - c0]
+            del grid[r][cols:]
         return
     if d.get("panel") == "devices":
         rowsd = d.get("devices") or []
@@ -5900,7 +6320,7 @@ def cmd_doctor(rest: list[str]) -> int:
     if relay_base():
         line("ok", "public jam", f"through your relay {relay_base()}")
     elif cf:
-        line("ok", "cloudflared", f"{cf} (public jams use a temporary quick tunnel)")
+        line("ok", "cloudflared", f"{cf}, {ytm_tunnel.cloudflared_version(cf) or 'does not run'} (public jams use a temporary quick tunnel)")
     else:
         line("WARN", "cloudflared", ytm_tunnel.install_hint() + " (needed for public jams only)")
     line("ok", "yield", yield_line().split(": ", 1)[1])
@@ -7458,6 +7878,7 @@ SETTINGS (everything can be set from the command line; no file needs editing)
   ytm jam start | join [code] | leave | status | end        listen together: one host, the others follow (same track, same position)
                                        host: ytm jam accept|decline|kick <device>, lock | unlock, skip; anyone: add <song>, skip (a vote)
   ytm doctor            self-check of this machine (tools, audio output, player, sync service, publisher, yield)
+  ytm update-cloudflared  download or refresh cloudflared in the ytm folder (public jams need it)
   ytm yield [on|off]    pause when another of your sessions starts playing
   ytm autoplay [on|off] keep going with related tracks when the queue runs out
 
@@ -7470,7 +7891,7 @@ ALIASES = {"shuf": "shuffle", "shuff": "shuffle", "mv": "move", "skip": "next", 
 KNOWN = ["play", "queue", "search", "pause", "resume", "toggle", "next", "prev", "stop", "seek", "vol", "status", "list", "login", "lib",
          "playlists", "play-playlist", "playlist", "liked", "devices", "take", "send", "yield", "autoplay", "view", "help", "ff", "rw",
          "restart", "jump", "remove", "clear", "doctor", "p", "clip", "paste", "shuffle", "unshuffle", "shuf", "shuff", "move", "mv", "next-up", "skip", "back", "previous", "np", "now", "q", "pl", "viz", "library", "pause-all", "resume-all",
-         "ask", "mix", "history", "recap", "scrobble", "config", "ai", "sync", "jam"]
+         "ask", "mix", "history", "recap", "scrobble", "config", "ai", "sync", "jam", "update-cloudflared"]
 
 
 def cmd_play_queue(cmd: str, rest: list[str]) -> int:
@@ -7848,6 +8269,8 @@ def dispatch(argv: list[str]) -> int:
         return {"config": cmd_config, "ai": cmd_ai, "sync": cmd_sync}[cmd](rest)
     if cmd == "doctor":
         return cmd_doctor(rest)
+    if cmd == "update-cloudflared":
+        return cmd_update_cloudflared(rest)
     if cmd in ("clip", "paste"):
         return cmd_clip(rest)
     if cmd in ("ask", "mix", "history", "recap", "scrobble"):

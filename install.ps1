@@ -28,6 +28,11 @@ if (-not (Test-Path "$d\mpv\mpv.exe")) {
 
 # 3. the program and the launcher
 foreach ($f in "ytm.py", "ytm_sync.py", "ytm_external.py", "ytm_jam.py", "ytm_relay.py", "ytm_qr.py", "ytm_tunnel.py", "ytm_jam_page.html") { Copy-Item "$src\$f" "$d\$f" -Force }
+
+# 4. cloudflared for public jams: the official release, downloaded into %LOCALAPPDATA%\ytm (no winget, no admin, PATH untouched).
+#    Checked against the SHA-256 GitHub publishes and run with --version. A failure here never stops the install.
+try { & "$d\venv\Scripts\python.exe" "$d\ytm.py" update-cloudflared --if-missing; if ($LASTEXITCODE -ne 0) { throw "exit $LASTEXITCODE" } }
+catch { Write-Host "note: cloudflared was not installed (public jams will say so); retry later with: ytm update-cloudflared" }
 Set-Content -Path "$bin\ytm.cmd" -Encoding ascii -Value "@echo off`r`n`"%LOCALAPPDATA%\ytm\venv\Scripts\python.exe`" `"%LOCALAPPDATA%\ytm\ytm.py`" %*`r`n"
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (($userPath -split ';') -notcontains $bin) { [Environment]::SetEnvironmentVariable("Path", "$userPath;$bin", "User"); Write-Host "added $bin to your user PATH (open a new terminal)" }

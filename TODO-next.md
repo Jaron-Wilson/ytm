@@ -135,4 +135,9 @@ detached process (`ytm.py _jamtunnel`, status file RUN/jam-tunnel.json) that end
 (server test daemon + sync on :18996 with YTM_AO=null, Edge on the PC through the trycloudflare URL: join, search, add, end; URL then 530).
 Gotchas found: a ~/.cloudflared/config.yml makes quick tunnels answer 404, so the tunnel runs with its own config file; a fresh trycloudflare
 name can take a few seconds to resolve and a resolver that asked too early may cache the miss.
-Open: guest AI path through the tunnel not exercised live (host-approve flow is unit tested); Windows tunnel run not live tested (cloudflared is not installed on the PC).
+Open: guest AI path through the tunnel not exercised live (host-approve flow is unit tested); Windows tunnel run not live tested.
+
+## Update (2026-11-19, cloudflared ships with ytm, public jam panel and guest join)
+- cloudflared: `ytm_tunnel.fetch_cloudflared` (official GitHub release, API digest checked, PE/ELF/Mach-O magic, `--version`, atomic replace); installers call `ytm update-cloudflared --if-missing`; lookup order ytm folder, then PATH; `ytm doctor` shows version and path; y/N offer in `jam start --public`, one-key prompt in the viewer. Windows ARM uses the amd64 build (no arm64 release file). Tests: tests/test_cloudflared.py.
+- Root cause of "Not in a jam" while hosting public: the Jam panel only read the hub view (V.jam_view); the public room's members, join requests and asks live in the bridge's RELAY_STATUS and RELAY_ASKS files, which only the CLI read. The panel now reads them (HOSTING (public), Y/N accept or decline, C copies the link, link on one line under the box). CLI: `ytm jam requests`, accept/decline by name. Tests: tests/test_public_flow.py, PublicJamPanelTests in tests/test_view.py (pyte, 120 and 70 columns).
+- `ytm jam join <link>` joins a public jam as a guest (daemon thread relay_guest_thread, state in sync.json "relay_guest"); the host accepts as usual. Open: a running daemon needs one restart to get the guest thread; not tried with real mpv on two machines.

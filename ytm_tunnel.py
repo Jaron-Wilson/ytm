@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import platform
 import re
 import secrets
 import shutil
@@ -903,19 +904,127 @@ class _Handler(BaseHTTPRequestHandler):
 
 # ---------------------------------------------------------------- cloudflared and the process that runs it
 
+def _exe_name(system: str | None = None) -> str:
+    return "cloudflared.exe" if (system or platform.system()).lower().startswith("win") else "cloudflared"
+
+
 def find_cloudflared(folder: Path | None = None) -> str | None:
-    """cloudflared from PATH, or next to ytm. Never downloaded."""
-    exe = "cloudflared.exe" if os.name == "nt" else "cloudflared"
-    found = shutil.which("cloudflared")
-    if found:
-        return found
-    p = (folder or Path(__file__).resolve().parent) / exe
-    return str(p) if p.is_file() else None
+    """The cloudflared that ytm uses: the copy in the ytm folder first (the one ytm installs and refreshes), then PATH.
+    Nothing is downloaded here, and a system cloudflared (its service, its config) is never touched."""
+    p = (folder or Path(__file__).resolve().parent) / _exe_name()
+    if p.is_file():
+        return str(p)
+    return shutil.which("cloudflared")
 
 
 def install_hint() -> str:
-    return ("cloudflared not found: install it (Windows: winget install Cloudflare.cloudflared; Linux: the cloudflared package) "
-            "or put it in the ytm folder, then try again")
+    return ("cloudflared not found: run  ytm update-cloudflared  to download it into the ytm folder (or install it yourself "
+            "and put it on PATH), then try again")
+
+
+CF_RELEASE_API = "https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
+CF_LATEST_URL = "https://github.com/cloudflare/cloudflared/releases/latest/download/"
+
+
+def cloudflared_asset(system: str, machine: str) -> str | None:
+    """The release file for a platform (platform.system(), platform.machine()), or None when there is no build.
+    Windows on ARM runs the amd64 build under Windows' own emulation: Cloudflare publishes no windows-arm64 file."""
+    s, m = system.lower(), machine.lower()
+    x64, a64 = m in ("x86_64", "amd64", "x64"), m in ("aarch64", "arm64", "armv8l", "armv8b")
+    x86, arm = m in ("i386", "i686", "x86"), m.startswith("armv") or m == "arm"
+    if s.startswith("win"):
+        return "cloudflared-windows-amd64.exe" if (x64 or a64) else "cloudflared-windows-386.exe" if x86 else None
+    if s == "linux":
+        return ("cloudflared-linux-amd64" if x64 else "cloudflared-linux-arm64" if a64
+                else "cloudflared-linux-arm" if arm else "cloudflared-linux-386" if x86 else None)
+    if s == "darwin":
+        return "cloudflared-darwin-amd64.tgz" if x64 else "cloudflared-darwin-arm64.tgz" if a64 else None
+    return None
+
+
+def _looks_executable(head: bytes, system: str) -> bool:
+    s = system.lower()
+    if s.startswith("win"):
+        return head[:2] == b"MZ"
+    if s == "linux":
+        return head[:4] == b"\x7fELF"
+    return head[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce")
+
+
+def cloudflared_version(path: str) -> str | None:
+    """`cloudflared --version` first line (for example "cloudflared version 2026.9.0 (built ...)"), or None when it does not run."""
+    try:
+        r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+    return out[0].strip() if r.returncode == 0 and out and "cloudflared" in out[0].lower() else None
+
+
+def _http_get(url: str, limit: int = 120 * 1024 * 1024) -> bytes:
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "ytm-install"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise RuntimeError("download is larger than expected")
+    return data
+
+
+def fetch_cloudflared(folder: Path | None = None, say=print, system: str | None = None, machine: str | None = None) -> str:
+    """Download the official cloudflared release from Cloudflare's GitHub releases into the ytm folder (no admin, no package
+    manager, PATH untouched). Checks the SHA-256 GitHub publishes for the file, that it is a real executable for this platform,
+    and that it runs. Returns the path; raises RuntimeError with a plain message when anything is wrong. An existing copy in the
+    ytm folder is replaced only after the new one passed every check."""
+    system, machine = system or platform.system(), machine or platform.machine()
+    asset = cloudflared_asset(system, machine)
+    if not asset:
+        raise RuntimeError(f"no cloudflared build for {system} {machine}")
+    folder = folder or Path(__file__).resolve().parent
+    dest = folder / _exe_name(system)
+    digest, url = None, CF_LATEST_URL + asset
+    try:
+        rel = json.loads(_http_get(CF_RELEASE_API, 4 * 1024 * 1024))
+        for a in rel.get("assets") or []:
+            if a.get("name") == asset:
+                digest, url = a.get("digest"), a.get("browser_download_url") or url
+    except Exception as exc:                          # rate limit or offline API: the download below still works, just unchecked
+        say(f"note: could not read the release checksum ({exc.__class__.__name__}); relying on the executable check")
+    say(f"downloading {asset} from Cloudflare's GitHub releases ...")
+    try:
+        data = _http_get(url)
+    except Exception as exc:
+        raise RuntimeError(f"download failed: {exc}") from exc
+    if digest:
+        got = "sha256:" + hashlib.sha256(data).hexdigest()
+        if got != digest:
+            raise RuntimeError("download does not match the published SHA-256 digest; nothing was installed")
+        say("sha256 matches the published digest")
+    if asset.endswith(".tgz"):
+        import io
+        import tarfile
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+                m = next((x for x in tf.getmembers() if x.isfile() and x.name.split("/")[-1] == "cloudflared"), None)
+                data = tf.extractfile(m).read() if m else b""
+        except (tarfile.TarError, OSError) as exc:
+            raise RuntimeError(f"could not unpack the download: {exc}") from exc
+    if not _looks_executable(data[:4], system):
+        raise RuntimeError("the download is not an executable for this platform; nothing was installed")
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / (_exe_name(system) + ".part")
+    tmp.write_bytes(data)
+    try:
+        if not system.lower().startswith("win"):
+            tmp.chmod(0o755)
+        if system.lower() == platform.system().lower() and not cloudflared_version(str(tmp)):
+            raise RuntimeError("the downloaded file does not run (--version failed); nothing was installed")
+        os.replace(tmp, dest)
+    except OSError as exc:
+        raise RuntimeError(f"could not put cloudflared in {folder}: {exc}") from exc
+    finally:
+        tmp.unlink(missing_ok=True)
+    return str(dest)
 
 
 def parse_tunnel_url(line: str) -> str | None:

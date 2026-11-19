@@ -292,9 +292,21 @@ deploy: `ytm jam start --public` starts a small relay on your own machine (bound
 Cloudflare quick tunnel to it. The link looks like `https://<random words>.trycloudflare.com/r/<room code>`. It needs no account,
 and it dies with the process: it stops when you run `ytm jam end`, when the host quits, or after 30 minutes with nothing happening.
 
-Needs `cloudflared` (from PATH, or a copy in the ytm folder; ytm never downloads it). Windows: `winget install Cloudflare.cloudflared`.
-Linux: the cloudflared package. `ytm doctor` says whether it is found. The URL and the QR code show in the terminal and in the
-viewer's Jam panel (`J`, then `I` for the QR).
+Needs `cloudflared`, which comes with ytm: the installers (`install.ps1`, `install.sh`) download the official release from
+Cloudflare's GitHub releases into the ytm folder (`%LOCALAPPDATA%\ytm` or `~/.local/share/ytm`), check the SHA-256 GitHub publishes for
+the file, and run `--version`. No admin, no sudo, no package manager, PATH untouched, and a cloudflared you installed yourself is
+never touched (ytm prefers its own copy in the ytm folder, then PATH). If the download fails the install carries on and public jams say it
+is missing. `ytm update-cloudflared` fetches or refreshes it later; `ytm jam start --public` offers to fetch it (y/N) when it is
+missing, and the viewer asks with a one-key prompt. `ytm doctor` shows the version and the path.
+The link shows in the terminal (once, in your scrollback, when the jam starts) and in the viewer's Jam panel on one unbroken line
+below the box, so it can be selected; `C` copies it (clip.exe, pbcopy, wl-copy or xclip), `I` shows the QR code.
+
+Hosting shows in the panel as "HOSTING (public)" with the members, the join requests and the songs or AI suggestions waiting for you;
+`Y` accepts the first one and `N` declines it. In a terminal: `ytm jam requests`, `ytm jam accept <name>`, `ytm jam decline <name>`.
+
+Joining a public jam from another machine: `ytm jam join <link>` (the trycloudflare address or a Worker relay link ending in `/r/<room>`).
+The host sees a join request and accepts; then this machine plays the host's queue in sync with mpv. `ytm jam leave` ends it and gives you
+your own queue back, paused. (A running player needs one restart to learn this.)
 
 What the relay carries is jam state only: video ids, titles, positions, the queue, names, adds and searches. It never sees your
 sync token or any command, and the AI token stays on the host. Guests can listen, ask for songs and search; you approve joins
