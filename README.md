@@ -291,6 +291,9 @@ is excluded by its bus name. This feature needs flowlink's `mediactl.py` (set `Y
 
 ## Public jam: anyone with a link
 
+Hand the jam to another ytm member with `ytm jam transfer <name>` (they accept with `Y` in their viewer; guests follow to the new link by themselves; see docs/TUTORIAL.md).
+
+
 A public jam lets people outside your network join with a link or a QR code, with no login. By default there is nothing to
 deploy: `ytm jam start --public` starts a small relay on your own machine (bound to 127.0.0.1 on a random port) and opens a
 Cloudflare quick tunnel to it. The link looks like `https://<random words>.trycloudflare.com/r/<room code>`. It needs no account,

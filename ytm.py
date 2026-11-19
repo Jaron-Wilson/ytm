@@ -51,6 +51,7 @@ import platform
 import re
 import threading
 import shutil
+import secrets
 import socket
 import subprocess
 import sys
@@ -2877,8 +2878,11 @@ def jam_strip_data(V) -> dict | None:
                              f"skip votes: {cfg.get('vote', 50)}%", f"lock: {'on' if cfg.get('locked') else 'off'}", "AI requests: this computer"]}
     if relay_guest_joined():
         g = relay_guest_cfg() or {}
-        vt = (load_json(RELAY_GUEST_STATUS) or {}).get("votes") or {}
-        return {"title": "public jam", "role": "LISTENING (public)", "members": 0, "code": g.get("code"), "link": "", "requests": [], "host": False,
+        gst = load_json(RELAY_GUEST_STATUS) or {}
+        vt = gst.get("votes") or {}
+        offer = gst.get("offer") if isinstance(gst.get("offer"), dict) and not gst["offer"].get("starting") else None
+        reqs = [{"src": "offer", "kind": "offer", "label": f"{offer.get('from') or 'the host'} wants to hand you the jam"}] if offer else []
+        return {"title": "public jam", "role": "LISTENING (public)", "members": 0, "code": g.get("code"), "link": "", "requests": reqs, "host": bool(offer), "offer": bool(offer),
                 "votes": (int(vt.get("n") or 0), int(vt.get("needed") or 0)) if vt.get("n") else None, "settings": []}
     v = V.jam_view or {}
     role = v.get("role")
@@ -2979,7 +2983,10 @@ def jam_strip_decide(V, yes: bool) -> None:
 
     def work() -> None:
         try:
-            if r["src"] == "relay":
+            if r["src"] == "offer":
+                save_json(RELAY_GUEST_CMD, {"op": "offer", "yes": yes})
+                V.say("accepted: starting your own public jam, the others follow you" if yes else "declined the hand-over")
+            elif r["src"] == "relay":
                 V.say(relay_decide(r, yes))
             elif r["kind"] == "join":
                 jam_post("accept" if yes else "decline", {"member": r["name"]})
@@ -3219,7 +3226,7 @@ def cmd_jam(rest: list[str]) -> int:
             print(f"public jam {g['code']} ({g['url']}): {stt.get('state', 'starting')}" + (f" ({stt['error']})" if stt.get("error") else ""))
         return 0
     cfg = sync_cfg()
-    if not cfg and not (relay_host_cfg() and sub in ("requests", "accept", "decline", "kick", "approve-add", "end", "status", "show")):
+    if not cfg and not (relay_host_cfg() and sub in ("requests", "accept", "decline", "kick", "approve-add", "end", "status", "show", "transfer")):
         raise YtmError(f"jam needs the sync service; set it up first (ytm sync setup). Settings file: {SYNC_FILE}")
     me = (cfg or {}).get("device", "")
 
@@ -3336,6 +3343,33 @@ def cmd_jam(rest: list[str]) -> int:
         view = post("add", {"vid": vid, "title": title})
         print(f"added to the jam queue: {title} ({len(view.get('queue') or [])} in the jam queue)")
         return 0
+    if sub == "transfer":
+        if not relay_host_cfg():
+            raise YtmError("transfer is for public jams you host (a local jam keeps its host on the sync service)")
+        if args and args[0] == "--cancel":
+            save_json(RELAY_CMD, {"op": "cancel_offer"})
+            print("hand-over cancelled")
+            return 0
+        if not args:
+            raise YtmError("usage: ytm jam transfer <member name> | --cancel   (only ytm members can take over; they get 60 s to accept)")
+        RELAY_XFER.unlink(missing_ok=True)
+        save_json(RELAY_CMD, {"op": "offer", "name": " ".join(args)})
+        shown, end = "", time.time() + 140
+        while time.time() < end:
+            st = load_json(RELAY_XFER) or {}
+            state = st.get("state") or ""
+            if state != shown:
+                shown = state
+                print({"offered": f"offered the jam to {st.get('to')}; waiting for them to accept (60 s)", "accepted": "accepted; they are starting their own public jam",
+                       "moved": "everyone was sent to the new link; stepping down", "done": f"done: you are now a member of {st.get('to')}'s jam"}.get(state, state), flush=True)
+            if state == "failed":
+                raise YtmError(str(st.get("error") or "the hand-over failed"))
+            if state in ("declined", "expired", "cancelled"):
+                raise YtmError(f"the hand-over was {state}; you are still the host")
+            if state == "done":
+                return 0
+            time.sleep(0.5)
+        raise YtmError("no answer from the bridge (is the player running here?)")
     if sub in ("skip", "unskip"):
         r = post(sub)
         if r.get("withdrawn"):
@@ -3410,7 +3444,7 @@ def relay_start(vote: int = 50) -> dict:
 TUNNEL_STATUS = RUN / "jam-tunnel.json"     # progress of the tunnel process: {state, url, port, pid, error}
 
 
-def tunnel_start(vote: int = 50) -> dict:
+def tunnel_start(vote: int = 50, settings: dict | None = None, preapproved: dict | None = None) -> dict:
     """The default public jam: a relay on this machine (127.0.0.1, random port) behind a Cloudflare quick tunnel. Both live in one
     detached process that ends with the jam. The room's secret goes to that process on stdin and into sync.json, never to a command line."""
     if relay_host_cfg():
@@ -3420,8 +3454,9 @@ def tunnel_start(vote: int = 50) -> dict:
     RUN.mkdir(parents=True, exist_ok=True)
     TUNNEL_STATUS.unlink(missing_ok=True)
     code, secret = ytm_tunnel.new_code(), ytm_tunnel.new_secret()
-    spec = json.dumps({"code": code, "secret": secret,
-                       "settings": {"approval": True, "review": False, "add": True, "listen": True, "vote": max(1, min(100, vote)), "max": 10, "locked": False}})
+    base_settings = {"approval": True, "review": False, "add": True, "listen": True, "vote": max(1, min(100, vote)), "max": 10, "locked": False}
+    spec = json.dumps({"code": code, "secret": secret, "settings": dict(base_settings, **(settings or {})),
+                       "preapproved": preapproved or {}})
     log = open(LOG, "ab")
     kw: dict = {"creationflags": 0x8 | 0x200 | 0x08000000} if WIN else {"start_new_session": True}
     exe = sys.executable
@@ -3460,6 +3495,81 @@ def tunnel_kill(pid: int | None) -> None:
             os.kill(int(pid), 15)
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+# ---------------------------------------------------------------- host transfer (public jams)
+RELAY_XFER = RUN / "relay-xfer.json"    # host side: {state: offered|accepted|moved|declined|expired|cancelled|failed, to, until, error}
+XFER = {"to": "", "name": "", "tokens": {}, "until": 0.0, "state": ""}
+XFER_OFFER_S = 60.0
+
+
+def xfer_status(**kw) -> None:
+    kw["updated"] = time.time()
+    try:
+        save_json(RELAY_XFER, kw)
+    except OSError:
+        pass
+
+
+def relay_xfer_offer(link, name: str) -> None:
+    """Host bridge: offer the jam to the ytm member `name`. One ticket per member (and one for this machine) is made now; they
+    travel only to the room, the new room and each member, never to a screen."""
+    mem = next((m for m in relay_members() if str(m.get("name") or "").lower() == name.lower()), None)
+    if not mem:
+        return xfer_status(state="failed", error=f"{name} is not in the jam")
+    if not mem.get("ytm"):
+        return xfer_status(state="failed", error=f"{mem.get('name')} joined from a browser; only ytm members can take over a jam")
+    if XFER["state"] in ("offered", "accepted"):
+        return xfer_status(state="failed", error="a hand-over is already in progress (ytm jam transfer --cancel)")
+    tokens = {str(m["id"]): secrets.token_urlsafe(12) for m in relay_members() if m.get("id")}
+    tokens["__host__"] = secrets.token_urlsafe(12)
+    rs = (load_json(RELAY_STATUS) or {}).get("settings")
+    XFER.update(to=str(mem["id"]), name=str(mem.get("name")), tokens=tokens, until=time.time() + XFER_OFFER_S, state="offered")
+    link.send({"t": "relay", "to": XFER["to"], "msg": {"t": "offer", "from": (sync_cfg() or {}).get("device") or socket.gethostname().split(".")[0],
+                                                      "tokens": tokens, "settings": rs if isinstance(rs, dict) else {}, "ttl": XFER_OFFER_S}})
+    xfer_status(state="offered", to=XFER["name"], until=XFER["until"])
+
+
+def relay_xfer_tick(link) -> None:
+    """Called from the bridge loop: the offer lapses after 60 s."""
+    if XFER["state"] in ("offered", "accepted") and time.time() > XFER["until"] + (XFER_OFFER_S if XFER["state"] == "accepted" else 0):
+        link.send({"t": "relay", "to": XFER["to"], "msg": {"t": "cancel"}})
+        XFER["state"] = "expired"
+        xfer_status(state="expired", to=XFER["name"])
+
+
+def relay_xfer_from_guest(link, f: dict) -> None:
+    msg = f.get("msg") if isinstance(f.get("msg"), dict) else {}
+    if f.get("id") != XFER["to"] or XFER["state"] not in ("offered", "accepted"):
+        return
+    kind = msg.get("t")
+    if kind == "decline":
+        XFER["state"] = "declined"
+        xfer_status(state="declined", to=XFER["name"])
+    elif kind == "accept":
+        XFER["state"] = "accepted"
+        XFER["until"] = time.time()          # now they start their own room: allow up to another minute for it
+        xfer_status(state="accepted", to=XFER["name"])
+    elif kind == "ready":
+        parsed = parse_public_link(str(msg.get("url") or ""))
+        if not parsed:
+            XFER["state"] = "failed"
+            return xfer_status(state="failed", error="the new host sent a bad link")
+        base, code = parsed
+        link.send({"t": "move", "url": f"{base}/r/{code}", "tokens": XFER["tokens"]})
+        XFER["state"] = "moved"
+        xfer_status(state="moved", to=XFER["name"])
+        threading.Thread(target=relay_xfer_finish, args=(base, code, XFER["tokens"].get("__host__", "")), daemon=True, name="relay-xfer").start()
+
+
+def relay_xfer_finish(base: str, code: str, ticket: str) -> None:
+    """The old host steps down: its tunnel ends and it follows the new link as a member (its own ticket lets it in)."""
+    time.sleep(4.0)                          # the room has told everyone; it ends itself a moment after
+    name = (sync_cfg() or {}).get("device") or socket.gethostname().split(".")[0] or "host"
+    relay_end()
+    relay_guest_set({"url": base, "code": code, "name": name[:24], "xt": ticket})
+    xfer_status(state="done", to=XFER["name"])
+    XFER["state"] = ""
 
 
 def relay_end() -> None:
@@ -3508,6 +3618,8 @@ def relay_handle(link, f: dict) -> None:
     t = f.get("t")
     if t == "roster":
         relay_write_status(f.get("pending") or [], f.get("members") or [], f.get("settings") or {}, f.get("votes") if isinstance(f.get("votes"), dict) else {})
+    elif t == "from_guest":
+        relay_xfer_from_guest(link, f)
     elif t == "skip":
         # enough guests voted: the room asks this player to move on
         threading.Thread(target=go_next, daemon=True, name="relay-skip").start()
@@ -3584,6 +3696,13 @@ def relay_apply_cmd(link) -> None:
         link.send({"t": op, "id": cmd["id"][:32]})
     elif op == "settings" and isinstance(cmd.get("settings"), dict):
         link.send({"t": "settings", "settings": cmd["settings"]})
+    elif op == "offer":
+        relay_xfer_offer(link, str(cmd.get("name") or ""))
+    elif op == "cancel_offer":
+        if XFER["state"] in ("offered", "accepted"):
+            link.send({"t": "relay", "to": XFER["to"], "msg": {"t": "cancel"}})
+            XFER["state"] = "cancelled"
+            xfer_status(state="cancelled", to=XFER["name"])
     elif op == "lock":
         link.send({"t": "lock", "on": True})
     elif op == "unlock":
@@ -3658,6 +3777,32 @@ def relay_guest_status(**kw) -> None:
         pass
 
 
+GUEST_XFER: dict = {"offer": None, "until": 0.0, "heir": False}
+
+
+def relay_become_host(link, offer: dict) -> None:
+    """The member that accepted the hand-over: start this machine's own public room (its own secret, the old host's tickets let the
+    members in without a request, the settings carry over), tell the old host where it is, then leave the old room as a guest."""
+    try:
+        settings = {k: v for k, v in (offer.get("settings") or {}).items() if k in ("listen", "add", "review", "search", "ask", "vote", "locked", "max", "approval")}
+        tickets = {t: "member" for k, t in (offer.get("tokens") or {}).items() if isinstance(t, str)}
+        tunnel_start(int(settings.get("vote") or 50), settings, tickets)
+        room = relay_host_cfg() or {}
+        url = relay_join_link(room["code"])
+        link.ws.send_json({"t": "to_host", "msg": {"t": "ready", "url": url}})
+        time.sleep(1.0)
+        relay_guest_set(None)             # the guest loop ends; this player's bridge now hosts the new room
+        ensure_daemon()
+    except Exception as exc:  # noqa: BLE001 - say why, tell the old host to stay
+        dlog(f"relay: hand-over failed here: {exc}")
+        try:
+            link.ws.send_json({"t": "to_host", "msg": {"t": "decline"}})
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        GUEST_XFER.update(offer=None, heir=False)
+
+
 def relay_guest_thread(props: dict) -> None:
     """The guest bridge (daemon thread): joins the public room named in sync.json ("relay_guest"), waits for the host to accept,
     then plays the host's queue and position here with the same follower the sync jam uses. Reconnects with the room token;
@@ -3668,7 +3813,12 @@ def relay_guest_thread(props: dict) -> None:
     while True:
         cfg = relay_guest_cfg()
         if not cfg:
-            if joined_code:
+            if joined_code and relay_host_cfg():
+                joined_code = ""          # this machine took over as the host: its player keeps the queue and keeps playing
+                JAM["relay_guest"] = False
+                JAM["role"] = "none"
+                JAM_SAVED.unlink(missing_ok=True)
+            elif joined_code:
                 joined_code = ""
                 JAM["relay_guest"] = False
                 try:
@@ -3680,7 +3830,7 @@ def relay_guest_thread(props: dict) -> None:
         code = cfg["code"]
         try:
             link = ytm_relay.GuestLink(cfg["url"], code, timeout=10)
-            link.hello(str(cfg.get("name") or "guest"), "both", str(cfg.get("token") or ""))
+            link.hello(str(cfg.get("name") or "guest"), "both", str(cfg.get("token") or ""), xt=str(cfg.get("xt") or ""), client="ytm")
         except ytm_relay.RelayError as exc:
             fails += 1
             relay_guest_status(state="connecting", code=code, error=str(exc)[:120])
@@ -3715,6 +3865,23 @@ def relay_guest_thread(props: dict) -> None:
                         else:                    # the room toggles: a second vote takes the first back
                             waiting_vote = (seq, time.time(), bool(v0.get("mine")))
                             link.ws.send_json({"t": "vote"})
+                if isinstance(gcmd, dict) and gcmd.get("op") == "offer" and GUEST_XFER["offer"]:
+                    RELAY_GUEST_CMD.unlink(missing_ok=True)
+                    offer = GUEST_XFER["offer"]
+                    if time.time() > GUEST_XFER["until"] or not gcmd.get("yes"):
+                        link.ws.send_json({"t": "to_host", "msg": {"t": "decline"}})
+                        GUEST_XFER.update(offer=None)
+                        extra.pop("offer", None)
+                        relay_guest_status(state="joined", code=code, **extra)
+                    else:
+                        link.ws.send_json({"t": "to_host", "msg": {"t": "accept"}})
+                        GUEST_XFER.update(heir=True)
+                        extra["offer"] = {"from": str(offer.get("from") or "")[:24], "starting": True}
+                        relay_guest_status(state="joined", code=code, **extra)
+                        threading.Thread(target=relay_become_host, args=(link, offer), daemon=True, name="relay-heir").start()
+                if time.time() > GUEST_XFER["until"] and GUEST_XFER["offer"] and not GUEST_XFER["heir"]:
+                    GUEST_XFER.update(offer=None)
+                    extra.pop("offer", None)
                 if waiting_vote and time.time() - waiting_vote[1] > 1.5 and not (extra.get("votes") or {}).get("mine"):
                     extra["vote_result"] = {"seq": waiting_vote[0], "skipped": not waiting_vote[2], "withdrawn": waiting_vote[2], "n": (extra.get("votes") or {}).get("n", 0),
                                             "needed": (extra.get("votes") or {}).get("needed")}
@@ -3725,7 +3892,7 @@ def relay_guest_thread(props: dict) -> None:
                     t = f.get("t")
                     if t == "joined":
                         joined = True
-                        cfg = dict(cur, token=f.get("token") or "")
+                        cfg = dict(cur, token=f.get("token") or "", xt="")      # a ticket works once
                         relay_guest_set(cfg)
                         JAM["relay_guest"] = True
                         joined_code = code
@@ -3751,6 +3918,24 @@ def relay_guest_thread(props: dict) -> None:
                                 waiting_vote = None
                             if joined:
                                 relay_guest_status(state="joined", code=code, **extra)
+                    elif t == "moved":
+                        # the host handed the jam to someone: follow it to the new link with the one-time ticket from the room
+                        parsed = parse_public_link(str(f.get("url") or ""))
+                        if parsed and not GUEST_XFER["heir"]:
+                            relay_guest_set(dict(cur, url=parsed[0], code=parsed[1], token="", xt=str(f.get("xt") or "")[:32]))
+                            relay_guest_status(state="connecting", code=parsed[1], moved=True)
+                            dlog("relay guest: the jam moved to a new host; following it")
+                        continue
+                    elif t == "from_host":
+                        msg = f.get("msg") if isinstance(f.get("msg"), dict) else {}
+                        if msg.get("t") == "offer":
+                            GUEST_XFER.update(offer=msg, until=time.time() + float(msg.get("ttl") or 60), heir=False)
+                            extra["offer"] = {"from": str(msg.get("from") or "the host")[:24], "until": GUEST_XFER["until"]}
+                            relay_guest_status(state="joined", code=code, **extra)
+                        elif msg.get("t") == "cancel":
+                            GUEST_XFER.update(offer=None)
+                            extra.pop("offer", None)
+                            relay_guest_status(state="joined", code=code, **extra)
                     elif t in ("denied", "kicked", "full", "locked", "ended"):
                         end_reason = t
                         break
@@ -3867,6 +4052,7 @@ def relay_thread(props: dict) -> None:
                 relay_apply_cmd(link)
                 while RELAY_OUT:
                     link.send(RELAY_OUT.pop(0))
+                relay_xfer_tick(link)
                 f = link.next_frame(0.5)
                 if f:
                     relay_handle(link, f)
@@ -8340,7 +8526,7 @@ SETTINGS (everything can be set from the command line; no file needs editing)
   ytm ai setup [--from-env]            set up the AI gateway for ytm ask (asks for url, model and the token, hidden); ytm ai status | test | off
   ytm sync setup --url <address> [--device NAME] [--token-file F]      join your devices' sync service; ytm sync status | off
   ytm jam start | join [code] | leave | status | end        listen together: one host, the others follow (same track, same position)
-                                       host: ytm jam accept|decline|kick <device>, lock | unlock, skip; anyone: add <song>, skip (a vote)
+                                       host: ytm jam accept|decline|kick <device>, lock | unlock, transfer <name> (public jam: hand it over); anyone: add <song>, skip (a vote, again takes it back), unskip
   ytm doctor            self-check of this machine (tools, audio output, player, sync service, publisher, yield)
   ytm update-cloudflared  download or refresh cloudflared in the ytm folder (public jams need it)
   ytm yield [on|off]    pause when another of your sessions starts playing

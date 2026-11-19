@@ -179,6 +179,16 @@ jam, the page says the jam has ended, and the link stops working.
 - `ytm help` lists every command. `ytm doctor` checks this machine.
 - The README has the details for each part: Library, Ask, Mix, History, Resume on another device, the phone page and Troubleshooting.
 
+### Hand a public jam to someone else
+
+Leaving would end the jam for everyone, because the temporary link lives on your machine. Instead hand it over: `ytm jam transfer <name>`
+(`ytm jam transfer --cancel` stops it). Only members who joined with ytm can take over, not browser guests. They see
+"<you> wants to hand you the jam" in their viewer and press `Y` to accept or `X` to decline (nothing moves until they accept, and the offer lapses
+after 60 seconds). Their ytm then starts its own public link, you send the settings across, and every guest page and every ytm guest jumps to the
+new link by itself, already approved, at the same place in the song. You become a member, and your old tunnel stops. The tickets that let people
+into the new room work once, expire after 2 minutes, and are never shown on any screen; the new host makes its own room secret. This works for
+public jams; a local jam keeps its host on the sync service.
+
 ### Join someone's public jam from your own ytm
 
 Run `ytm jam join <link>` with the link they sent. They accept the request; your ytm then plays their queue in sync. `ytm jam leave` stops it.

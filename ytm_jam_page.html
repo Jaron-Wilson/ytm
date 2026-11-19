@@ -254,7 +254,7 @@ function fmtTime(s) {
       backoff = 1000;
       startClock();
       var tok = ss("jam_token_" + code);
-      if (tok || joining) sendHello(tok);
+      if (tok || joining || xt) sendHello(tok);
       else if (!joined) { show("v-join"); }
     };
     ws.onmessage = function (ev) {
@@ -271,9 +271,13 @@ function fmtTime(s) {
     };
   }
 
+  // a host transfer sends the guest here with a one-time ticket in the address (#xt=...): it lets them in without a request
+  var xt = ((location.hash || "").match(/xt=([A-Za-z0-9_-]{1,32})/) || [])[1] || "";
+  if (xt) { try { history.replaceState(null, "", location.pathname); } catch (e) {} }
   function sendHello(tok) {
-    var m = { t: "hello", name: ($("name").value || ls("ytm_jam_name") || "").slice(0, 24), mode: myMode };
+    var m = { t: "hello", name: ($("name").value || ls("ytm_jam_name") || "guest").slice(0, 24), mode: myMode };
     if (tok) m.token = tok;
+    if (xt) { m.xt = xt; xt = ""; }
     send(m);
   }
 
@@ -292,6 +296,14 @@ function fmtTime(s) {
       case "kicked": ss("jam_token_" + code, ""); ended("You were removed from this jam."); break;
       case "ended": ss("jam_token_" + code, ""); ended("This jam has ended or does not exist."); break;
       case "state": onState(m); break;
+      case "moved":
+        // the host handed the jam to someone else: go to the new link, already approved, and pick up at the same place
+        if (/^https?:\/\/[A-Za-z0-9.:_\/-]{4,200}$/.test(String(m.url || ""))) {
+          wantOpen = false;
+          toast("The jam moved to a new host. Following...");
+          location.replace(m.url + (m.xt ? "#xt=" + encodeURIComponent(String(m.xt).slice(0, 32)) : ""));
+        }
+        break;
       case "results": renderResults(m); break;
       case "ack":
         if (m.what === "add") {
