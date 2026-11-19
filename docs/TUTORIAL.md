@@ -95,7 +95,7 @@ Easiest way: press `J` in `ytm view` and use the keys shown in the panel (no typ
 The commands below do the same thing from a terminal.
 
 **Hosting from the viewer:** press `J`, then `S`. Choose `1` for a local jam (your own devices, over your private network)
-or `2` for a public jam. A public jam needs a relay address first; until one is set up, `2` says so and does not start.
+or `2` for a public jam. A public jam is not built yet: `2` says so and does not start. Local jams work now.
 Once you host, the top of the panel shows the jam name, the join code and who is in it. `R` renames the jam,
 `E` stops hosting, and `O` opens Host settings, which you can also change before you start:
 

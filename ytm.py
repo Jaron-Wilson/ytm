@@ -2371,9 +2371,7 @@ def jam_setting_values(V) -> dict:
 
 def jam_public_check() -> None:
     """A public jam (anyone with the link, through the relay) needs jam.relay set; the relay client is not built yet."""
-    if not setting_value("jam.relay")[0]:
-        raise YtmError("Public jam: not set up yet (it needs a relay address, see the README). Local jam works now.")
-    raise YtmError("Public jam: the relay client is not in this version yet. Local jam works now.")
+    raise YtmError("Public jam: not built yet. Local jam works now.")
 
 
 def jam_do(V, op: str, body: dict | None = None) -> None:
@@ -2545,7 +2543,7 @@ def jam_panel_lines(V, me: str) -> dict:
     if V.jam_mode == "start":
         lines.append("Start a jam. Which kind?")
         lines.append("1  Local jam: your own devices over your private network (Enter does this)")
-        lines.append("2  Public jam: anyone with the link, through the relay" + ("" if setting_value("jam.relay")[0] else "  (not set up yet)"))
+        lines.append("2  Public jam: anyone with the link, through the relay  (not built yet)")
         lines.append("Esc goes back")
         if V.jam_msg:
             lines.append(V.jam_msg)

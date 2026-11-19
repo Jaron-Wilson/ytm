@@ -310,10 +310,11 @@ class JamPanelTests(unittest.TestCase):
         self.assertIn("Not in a jam. Press S to start one (host),", text)
         self.assertIn("Hosting stopped", text)
 
-    def test_public_is_refused_when_no_relay_is_set_up(self):
-        state, text = self.screen_after(["J", "S", "2", "q"], cols=120)
-        self.assertEqual(state.get("posts", []), [])
-        self.assertIn("not set up yet", text)
+    def test_public_is_refused_and_says_it_is_not_built(self):
+        for cols in (120, 70):
+            state, text = self.screen_after(["J", "S", "2", "q"], cols=cols)
+            self.assertEqual(state.get("posts", []), [], cols)
+            self.assertIn("Public jam: not built yet. Local jam works now.", text, cols)
 
     def test_rename_and_settings_while_hosting(self):
         state, text = self.screen_after(["J", "S", "1", "R", "x", "y", "\r", "O", "5", "\x1b", "q"], cols=120)

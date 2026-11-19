@@ -53,7 +53,7 @@ Nothing deployed; no Cloudflare login. The installs on server, laptop and PC are
 
 ## Update (latest): panel hosting, connection handling (cc3e563, 1ebd5e3); hub settings 00675f3
 Done and tested (42 tests in test_view JamPanel/JamConnection + test_jam, all OK under /tmp/pytevenv with pyte; system python skips the pyte ones):
-- Jam panel: not in a jam: "[S] Host a jam from this song (local or public)"; S then 1 = local, 2 = public (public refused: "not set up yet", until jam.relay is set and the relay client exists).
+- Jam panel: not in a jam: "[S] Host a jam from this song (local or public)"; S then 1 = local, 2 = public (public refused: "Public jam: not built yet. Local jam works now.").
   Hosting: name, code, join line, members, pending Y/N, E stop hosting, R rename, O settings. Host settings screen (O) works before you start (values sent with the start).
 - CLI: `ytm jam start [--local|--public]` (public refused the same way). Hub rename (host only).
 - Connection: JamLink (ytm_jam.py): 10 s silence = drop, backoff 1 to 10 s, "reconnecting..." in the panel, toasts for drop and return and for leaving the jam, history in RUN/jam-status.json; `ytm jam status` prints it. Hub status view no longer consumes kick/end notes (the daemon's poll does).
@@ -70,3 +70,6 @@ When not in a jam, the Jam panel's first line reads "Not in a jam. Press S to st
 
 ## Installed (28bdb2c)
 All three machines run 28bdb2c's files (hashes checked; install.sh on server and laptop, install.ps1 on the PC). Daemons restarted; ytm-sync restarted on the server. Doctor: ok on all three (server has no audio output, as before). Next time the PC player is idle, nothing else is needed.
+
+## Public jam wording (latest)
+The panel and CLI now say "Public jam: not built yet. Local jam works now." (the relay client and guest page are not built, and the relay is not deployed).
