@@ -96,3 +96,14 @@ Untested on real Cloudflare: everything in the relay.
 - Layout: panel lines wrapped to the narrow box; pyte test at 120 columns, no "~" cut.
 - Viewer shows the jam track, position and "in jam: <name>" when nothing plays here; the queue panel falls back to the jam queue.
 Not verified on real devices. Daemons on laptop and PC still run the old code until reinstalled and restarted (the drift bug is in the daemon).
+
+## Laptop jam test (HEAD, after b23c19f): audio starts, follow is NOT stable yet
+Laptop installed at HEAD (ytm.py f49a1029...), daemon restarted, joined PC's jam JHCUTP (accepted on the PC). The laptop did play
+"Pt. 8: Starry dream" from the jam position (0:09 vs PC 0:10 at first). Then the laptop daemon log showed:
+- repeated playlist reloads (start/end reason=stop every ~2 s), so start_session runs on most polls;
+- seeks every 2 s with the local position running ahead by 6 s per 2 s between seeks (not explained yet);
+- a pause from the jam loop ("paused (unknown ...)") at 05:58:58, then the laptop sat paused.
+Suspects, unverified: local queue ids never equal the hub queue in jam_follow (so start_session replaces every poll); and seeks
+racing a reload. Next: log the local ids and hub ids side by side in jam_follow, and run the two-fake-client test with the real
+playlist shape (a reload must not happen when the ids match).
+Laptop left in the jam, paused, not leaving it so the state can be inspected.
