@@ -73,6 +73,12 @@ and talks to mpv over a named pipe (`\\.\pipe\ytm-mpv`).
     ytm search <query> [-n 8]         numbered results; `ytm play 3`, `ytm queue 1 4 6` and `ytm queue 2-5` use the last search
     ytm queue [<query>]               add to the queue; with no argument show it (alias q, list). [radio] marks autoplayed tracks
     ytm jump 3 | remove 3 | clear     act on queue positions as numbered by `ytm queue`
+    ytm clear --after N | --before N  remove the tracks after (or before) queue position N; the playing track is never removed
+    ytm move <n> <to | next | top | bottom>  (alias mv)   move a queue item; `ytm next-up <n>` plays it right after the current track
+    ytm queue "song" --next           add a search result right after the current track
+    ytm shuffle [on|off] | unshuffle  shuffle the upcoming tracks (the playing one stays); off restores the original order; on also
+                                      keeps new additions shuffled; the state shows in status, the viewer and the phone page
+    ytm clip [--queue]                (alias paste) play or queue the link or text on the clipboard
     ytm pause | resume | toggle | next | prev | stop        (aliases: skip, back; prev restarts the track after 3 seconds)
     ytm vol 50 | +5 | -5
     ytm seek 5s | -30s | 1m30s | 1:30 | @90 | 50%          ytm ff [s] | rw [s] | restart
@@ -83,6 +89,19 @@ and talks to mpv over a named pipe (`\\.\pipe\ytm-mpv`).
     ytm play | ytm p                  with no argument: resume, or start the loaded queue, or point at another device's session
     ytm doctor                        self-check of this machine
     ytm ask | mix | history | recap | scrobble     see the sections below
+
+Links work for play and queue: `watch?v=` (with an optional `list=` and `&t=` start time), `youtu.be/...`, `playlist?list=` (playlists,
+radio and album ids such as RDCLAK..., OLAK5uy_..., RDAMVM..., PL...), and `music.youtube.com/browse/...` album pages. A video shows its
+real title and artist, a playlist loads all its tracks (`Playing playlist "<title>" (N tracks)`), tracking parameters are ignored. Public
+and radio playlists need no login; private ones use your sign-in. Windows cmd cuts an unquoted link at every `&` and tries to run the
+rest as commands, which ytm cannot prevent: put links in quotes, or copy the link and run `ytm clip`. When ytm sees a link that looks
+cut it prints that tip.
+
+Music video titles are cleaned for display and matching: decorations such as `(Official Video)`, `[Official Lyric Video]` or `(HD)` are
+dropped, `Artist - Song` is split into artist and song when one side names the known artist (VEVO and `- Topic` are ignored), and a title
+where neither side matches is left alone. Real parentheses like `(feat. X)`, `(Live)` or `(Remastered 2011)` are kept, and the video id is never changed.
+
+If you mistype a command ytm suggests up to three, preferring prefix matches (`ytm shuff` suggests `shuffle`).
 
 Numbers refer to your last `ytm search`. To search for a song whose title is a number use `ytm queue --search 3`. Text arguments are
 first matched against the titles of the last search, then searched afresh. With `--no-autoplay`, `ytm play` stops at the end of the
@@ -285,9 +304,10 @@ space pause  n/p next prev  +/- vol  </> or arrows seek  Tab panels  / search  D
 ```
 
 Panels (Tab cycles now playing, queue, search; on a wide terminal the queue sits under the player, on a small one each panel gets the
-screen). `?` shows every key.
-- Now playing: space pause, n next, p previous, plus and minus volume, left and right (or `<` `>`) seek 10 s, `t` take from the most recent other device.
-- Queue: up and down (or j and k) select, Enter jumps, `d` or Delete removes, `K` and `J` (or Shift+up and down) move the item, `c` clears the upcoming tracks after a y/n.
+screen). `?` opens a box with every key, one section per panel, in two columns on a wide terminal and scrollable (up and down) when it does not fit; the viewer stays visible, dimmed, behind it. `--mono` draws the box with plain ASCII.
+- Now playing: space pause, n next, p previous, plus and minus volume, left and right (or `<` `>`) seek 10 s, `t` take from the most recent other device, `m` start a mix from the current track (`M` adds the mix to the end of the queue).
+- Everywhere (except while typing in the search prompt): `s` shuffles the upcoming tracks on or off (the header shows `SHUFFLE`), `r` or Ctrl+L redraws the screen (re-detects the terminal, refetches the art, rereads the queue), `?` opens the key help.
+- Queue: up and down (or j and k) select, Enter jumps, `d` or Delete removes, `K` and `J` (or Shift+up and down) move the item, `m` starts a mix from the highlighted track (replacing the upcoming queue, after a y/n when more than 10 hand-picked tracks would go; `M` adds the mix to the end instead), `c` asks `[a] after this song  [b] before this song  [u] all upcoming` with the number of tracks each would remove (the playing track is never removed). The list keeps the playing track near the top, with `more above` and `more below` lines.
 - Search: `/` opens a prompt at the bottom (backspace, paste, UTF-8 and Ctrl+U work), Enter searches in the background while the player and bars keep running. In the results Enter plays now, `a` adds, `n` plays next, `m` starts a mix, Esc closes. Signed in, typing `liked` or one of your playlist names offers it as the first result.
 - Devices: `D` or F2 lists every device and what it plays; Enter views that one.
 
