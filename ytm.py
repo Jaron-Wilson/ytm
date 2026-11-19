@@ -115,16 +115,59 @@ def ytdlp_path() -> str:
 
 # ---------------------------------------------------------------- auth (your library)
 
+def _merge_dicts(base: dict, over: dict) -> dict:
+    """base with over laid on top (nested dicts merge, anything else in over wins)."""
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _merge_dicts(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def migrate_legacy(new: Path, old: Path) -> list[str]:
+    """Windows used to keep settings in %USERPROFILE%\\.config\\ytm. Merge config.json into the one place (%APPDATA%\\ytm; the
+    values already there win, the old file is kept as config.json.migrated) and copy every other file that is missing there.
+    Idempotent. Returns what it did, one short phrase each, and prints one notice on stderr when it did anything."""
+    done: list[str] = []
+    try:
+        if not old.is_dir() or new.resolve() == old.resolve():
+            return done
+        new.mkdir(parents=True, exist_ok=True)
+        for f in sorted(old.iterdir()):
+            if not f.is_file() or f.suffix in (".tmp", ".migrated") or f.name.endswith(".migrated"):
+                continue
+            dst = new / f.name
+            if f.name == "config.json":
+                try:
+                    theirs = json.loads(f.read_text())
+                    mine = json.loads(dst.read_text()) if dst.is_file() else {}
+                except ValueError:
+                    continue
+                if isinstance(theirs, dict) and isinstance(mine, dict):
+                    dst.write_text(json.dumps(_merge_dicts(theirs, mine), indent=2))
+                    f.replace(f.with_name("config.json.migrated"))
+                    done.append("merged config.json" if mine else "moved config.json")
+            elif not dst.exists():
+                shutil.copy2(f, dst)
+                done.append("copied " + f.name)
+    except OSError:
+        return done
+    if done:
+        print(f"ytm: settings now live in {new} only ({', '.join(done)} from {old}; the old config.json is kept as config.json.migrated)", file=sys.stderr)
+    return done
+
+
 def _auth_dir() -> Path:
     if os.environ.get("YTM_AUTH_DIR"):
         return Path(os.environ["YTM_AUTH_DIR"])
-    if WIN:   # %APPDATA%\ytm, unless a sync.json already lives in the older %USERPROFILE%\.config\ytm
+    if WIN:   # one place: %APPDATA%\ytm; older installs used %USERPROFILE%\.config\ytm and are merged in once
         new, old = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "ytm", Path.home() / ".config/ytm"
-        return old if (old / "sync.json").is_file() and not (new / "sync.json").is_file() else new
+        migrate_legacy(new, old)
+        return new
     return Path.home() / ".config/ytm"
 
 
 AUTH_DIR = _auth_dir()
+CONFIG_FILE = Path(os.path.expanduser(os.environ["YTM_CONFIG"])) if os.environ.get("YTM_CONFIG") else AUTH_DIR / "config.json"
 BROWSER_FILE = AUTH_DIR / "browser.json"       # from `ytm login` (request headers)
 OAUTH_FILE = AUTH_DIR / "oauth.json"           # from `ytm login --oauth` (refreshing token)
 OAUTH_CLIENT = AUTH_DIR / "oauth-client.json"  # his Google Cloud client id + secret
@@ -1729,17 +1772,13 @@ async def sync_publisher(props: dict) -> None:
 
 # ---------------------------------------------------------------- autoplay ("radio": keep going with related tracks)
 
-CONFIG_FILE = AUTH_DIR / "config.json"   # {"autoplay": true}
 RADIO_BATCH = 20
 RADIO_LEAD = 30.0   # with nothing queued after the current track, radio is fetched when it is this close to ending (or on `next`)
 RADIO = {"ids": set(), "mix": set(), "src": {}, "info": {}, "last_fail": 0.0}
 
 
 def autoplay_enabled() -> bool:
-    try:
-        return json.loads(CONFIG_FILE.read_text()).get("autoplay", True) is not False
-    except (OSError, ValueError, AttributeError):
-        return True
+    return cfg_get("autoplay", True) is not False
 
 
 def read_meta() -> dict:
@@ -1907,19 +1946,12 @@ async def autoplay_loop(props: dict) -> None:
 
 
 def cmd_toggle_config(rest: list[str], key: str, blurb: str) -> int:
-    path = CONFIG_FILE
-    try:
-        cur = json.loads(path.read_text())
-    except (OSError, ValueError):
-        cur = {}
     if not rest:
-        print(f"{key}: " + ("off" if cur.get(key, True) is False else "on") + f" ({blurb}; ytm {key} on|off)")
+        print(f"{key}: " + ("off" if cfg_get(key, True) is False else "on") + f" ({blurb}; ytm {key} on|off)")
         return 0
     if rest[0] not in ("on", "off"):
         raise YtmError(f"usage: ytm {key} [on|off]")
-    cur[key] = rest[0] == "on"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cur))
+    cfg_set(key, rest[0] == "on")
     print(f"{key}: {rest[0]}")
     return 0
 
@@ -2856,10 +2888,10 @@ def hint_line(panel: str, cols: int, disabled=(), color: bool = True) -> str:
 
 HELP_SECTIONS = [
     ("Everywhere", [("Space", "Play or pause"), ("+ -", "Volume up / down"), ("s", "Shuffle the upcoming tracks on / off"), ("Tab", "Next panel"), ("/", "Search"),
-                    ("D F2", "Devices"), ("r Ctrl+L", "Redraw the screen"), ("[ ]", "Art darker / brighter (saved)"), ("?", "This help"), ("q", "Quit")]),
+                    ("D F2", "Devices"), ("a", "Ask the AI for songs (Now playing and Queue panels)"), ("r Ctrl+L", "Redraw the screen"), ("[ ]", "Art darker / brighter (saved)"), ("?", "This help"), ("q", "Quit")]),
     ("Now playing", [("n p", "Next / previous track"), ("< >", "Seek 10 s back / forward"), ("Left Right", "Seek (this panel)"), ("m M", "Mix from this track (M: add it to the end)"), ("t", "Take from another device")]),
-    ("Queue", [("Up Down", "Select (or j k)"), ("Enter", "Jump to it"), ("d Del", "Remove"), ("K J", "Move up / down (or Shift+Up/Down)"), ("c", "Clear after / before / all upcoming"), ("m M", "Mix from the highlighted track (M: add to the end)")]),
-    ("Search", [("/", "New search (Enter runs it, Esc cancels)"), ("Enter", "Play now"), ("a", "Add to the queue"), ("n", "Play next"), ("m", "Start a mix"), ("Esc", "Close")]),
+    ("Queue", [("Up Down", "Select (or j k)"), ("Enter", "Jump to it"), ("d Del", "Remove"), (". Home", "Jump back to the current track (the list follows it by itself)"), ("K J", "Move up / down (or Shift+Up/Down)"), ("c", "Clear after / before / all upcoming"), ("m M", "Mix from the highlighted track (M: add to the end)")]),
+    ("Search", [("/", "New search (Enter runs it, Esc cancels)"), ("Enter", "Play now"), ("a", "Add to the queue"), ("n", "Play next"), ("m", "Start a mix"), ("P A", "Ask answers: play all / add all to the queue"), ("Esc", "Close")]),
     ("Devices", [("Enter", "View that device (its keys then control it)"), ("Esc", "Back")]),
     ("Taken", [("v", "View the device that took it"), ("t", "Take it back")]),
 ]
@@ -2917,9 +2949,9 @@ def parse_keys(data: bytes, dec=None) -> list[str]:
                     break
                 params, final = data[i + 2:j].decode("ascii", "ignore"), chr(data[j])
                 shift = params.endswith(";2") or params == "2"
-                name = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "Z": "STAB"}.get(final, "")
+                name = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "Z": "STAB", "H": "HOME"}.get(final, "")
                 if final == "~":
-                    name = {"3": "DEL", "12": "F2"}.get(params.split(";")[0], "")
+                    name = {"3": "DEL", "12": "F2", "1": "HOME", "7": "HOME"}.get(params.split(";")[0], "")
                 elif data[i + 1:i + 2] == b"O" and final == "Q":
                     name = "F2"
                 if shift and name in ("UP", "DOWN"):
@@ -3026,11 +3058,13 @@ def panel_lines(d: dict, rw: int, room: int, color: bool) -> list[str]:
     if room <= 0:
         return out
     if panel == "search":
-        head = "Search: " + (d.get("input") if d.get("input") is not None else d.get("query") or "")
+        head = ("Ask: " if d.get("ask") else "Search: ") + (d.get("input") if d.get("input") is not None else d.get("query") or "")
         if d.get("searching"):
-            head += "   (searching...)"
+            head += "   (thinking...)" if d.get("ask") else "   (searching...)"
         out.append(B + fit(head, rw) + R)
         res = d.get("results") or []
+        if d.get("ask") and res and not d.get("searching"):
+            out.append(DIM + fit(f'"{d.get("ask_title") or "answer"}": {len(res)} tracks   [P] play all  [A] queue all  Enter play  a add  n next', rw) + R)
         if d.get("perr"):
             out.append(fit(str(d["perr"]), rw))
         elif not res and not d.get("searching"):
@@ -3052,7 +3086,10 @@ def panel_lines(d: dict, rw: int, room: int, color: bool) -> list[str]:
         return out[:room]
     rows = d.get("queue") or []
     after, left = q_total(rows, d.get("cur_left") or 0.0)
-    out.append(B + fit(f"Queue: {len(rows)} tracks, {after} after the current one" + (f", {left}" if left else ""), rw) + R)
+    n = len(rows)
+    cur = next((i for i, r in enumerate(rows) if r.get("current")), 0)
+    head = f"Queue: {n} tracks" + (f", {cur} played above" if cur and n else "") + f", {after} after the current one" + (f", {left}" if left else "")
+    out.append(B + fit(head, rw) + R)
     if d.get("confirm") in ("clear", "mix"):
         cc = d.get("clear_counts") or (0, 0, 0)
         q_txt = (f"Clear: [a] after this song ({cc[0]})  [b] before this song ({cc[1]})  [u] all upcoming ({cc[2]})  Esc cancel"
@@ -3064,23 +3101,27 @@ def panel_lines(d: dict, rw: int, room: int, color: bool) -> list[str]:
     if not rows:
         out.append(DIM + fit("(the queue is empty)", rw) + R)
         return out[:room]
+    r0 = rows[cur]
+    now_txt = f" > now playing: {r0['title'] or '(loading title)'}" + (f" - {r0['artist']}" if r0.get("artist") else "")
+    hint = "   ('.' or Home: jump to current)" if d.get("qhint") else ""
+    out.append(B + fit(now_txt, max(10, rw - swidth(hint))) + R + (DIM + hint + R if hint else ""))
     vis = room - len(out)
-    cur = next((i for i, r in enumerate(rows) if r.get("current")), 0)
+    if vis <= 0:
+        return out[:room]
     sel = d.get("qsel")
-    focus = cur if sel is None else sel
-    start0 = d.get("qstart")
-    if start0 is None or not (start0 <= cur < start0 + vis) and sel is None:
-        start0 = max(0, cur - vis // 3)             # the playing track sits in the top third
-    n = len(rows)
-    st, eff = start0, vis
+    auto = d.get("qauto", True)
+    focus = (min(cur + 1, n - 1) if sel is None else sel)
+    st = min(cur + 1, max(0, n - 1)) if auto else (d.get("qstart") or 0)
+    eff = vis
     for _ in range(3):                              # leave room for the "more above/below" lines, keep the focus on screen
-        eff = vis - (1 if st > 0 else 0) - (1 if st + vis - (1 if st > 0 else 0) < n else 0)
-        st = list_window(n, focus, st, max(1, eff))
+        eff = vis - (1 if (st > 0 and not auto) else 0) - (1 if st + vis - (1 if (st > 0 and not auto) else 0) < n else 0)
+        if not auto:
+            st = list_window(n, focus, st, max(1, eff))
     d["qstart"] = st
     end = min(n, st + max(1, eff))
     width = len(str(n))
-    if st > 0:
-        out.append(DIM + fit(f"   ... {st} more above", rw) + R)
+    if st > 0 and not auto:
+        out.append(DIM + fit(f"   ... {st} more above" + (f" ({min(st, cur)} played)" if st <= cur + 1 else ""), rw) + R)
     for i in range(st, end):
         r = rows[i]
         flags = (" [mix]" if r.get("mix") else "") + (" [radio]" if r.get("radio") else "") + (" [ask]" if r.get("source") == "ask" else "")
@@ -3381,15 +3422,21 @@ def overlays(grid: list, d: dict, color: bool) -> None:
                  rounded=not d.get("mono_box"))
         return
     if d.get("panel") == "devices":
-        devs = [x["line"] for x in d.get("devices") or []] or ["(no devices)"]
-        lines = [fit(x, cols - 6) for x in devs][:max(1, rows - 4)]
-        w = min(cols - 2, max(swidth(x) for x in lines) + 4, 100)
-        w = max(w, 30)
+        rowsd = d.get("devices") or []
+        w = min(cols - 2, 100)
+        if rowsd and "state" in rowsd[0]:
+            plain = [x["line"] for x in rowsd][:max(1, rows - 4)]
+            w = max(30, min(w, max(swidth(p) for p in plain) + 12))
+            lines = [device_line(x, w - 4, color, bool(d.get("mono_box"))) for x in rowsd][:max(1, rows - 4)]
+        else:
+            lines = [fit(x["line"], cols - 6) for x in rowsd][:max(1, rows - 4)] or ["(no devices)"]
+            w = max(30, min(cols - 2, max(swidth(x) for x in lines) + 4, 100))
         draw_box(grid, max(0, (rows - len(lines) - 2) // 2), max(0, (cols - w) // 2), w, "devices", lines, min(d.get("dsel", 0), len(lines) - 1), color)
     if d.get("input") is not None:
         w = min(cols - 4, 70)
-        txt = fit("/ " + d["input"] + "_", w - 4) if swidth("/ " + d["input"] + "_") <= w - 4 else "..." + "".join(list("/ " + d["input"] + "_")[-(w - 8):])
-        draw_box(grid, max(0, rows - 5), max(0, (cols - w) // 2), w, "search", [txt], None, color)
+        pre = "ask: " if d.get("input_kind") == "ask" else "/ "
+        txt = fit(pre + d["input"] + "_", w - 4) if swidth(pre + d["input"] + "_") <= w - 4 else "..." + "".join(list(pre + d["input"] + "_")[-(w - 8):])
+        draw_box(grid, max(0, rows - 5), max(0, (cols - w) // 2), w, "ask the AI" if d.get("input_kind") == "ask" else "search", [txt], None, color)
 
 
 def local_state() -> dict:
@@ -3409,12 +3456,20 @@ class ViewState:
         self.prev_panel = "now"
         self.qsel = 0
         self.qstart = 0
+        self.qauto = True              # the list follows the track: the next song at the top
+        self.qmanual_until = 0.0       # no auto-follow until this time after a manual move
+        self.q_last = None             # (video id, index) of the current track at the last frame
         self.rsel = 0
         self.rstart = 0
         self.dsel = 0
+        self.dsel_auto = False         # the selection follows the first playing device until a key moves it
         self.input: str | None = None
         self.query = ""
         self.results: list[dict] = []
+        self.input_kind = "search"      # what the input line at the bottom is for: search or ask
+        self.is_ask = False             # the search panel currently shows the answer to an ask
+        self.ask_id = 0                 # bumped to discard an answer that is no longer wanted
+        self.ask_title = ""
         self.searching = False
         self.perr = ""
         self.confirm = ""
@@ -3490,20 +3545,105 @@ def remote_display(V: ViewState, now_t: float) -> dict:
     return d
 
 
+DEV_RANK = {"playing": 0, "paused": 1, "taken": 2, "stopped": 3, "offline": 4}
+
+
 def device_rows(V: ViewState) -> list[dict]:
-    rows = [{"line": "this machine (local)", "target": None}]
+    """The device switcher rows: playing first (most recently active first), then paused, taken, stopped, offline.
+    Each row: line (plain text), target (None = this machine), state, name, title, artist, pos, me, since."""
+    rows = []
+    loc = local_state() if daemon_alive() else {"status": "stopped"}
+    lt, la = split_title(str(loc.get("title") or ""))
+    lst = loc.get("status") or "stopped"
+    if lst == "paused" and loc.get("kind") == "taken":
+        lst = "taken"
+    rows.append({"target": None, "name": "this machine", "state": lst if lst in DEV_RANK else "stopped", "title": lt, "artist": la,
+                 "pos": loc.get("position") or 0, "me": True, "since": time.time() if lst == "playing" else 0.0})
     if V.all:
         svc_now, devs, me, ext, fetched = V.all
+        est = svc_now + (time.time() - fetched)
         for n, ds in devs.items():
             if n == me:
                 continue
             q = ds.get("queue") or []
-            cur = q[min(ds.get("index") or 0, len(q) - 1)]["title"] if q else ""
-            rows.append({"line": f"{n}: {ds.get('state')}" + (f"  {cur}" if cur else ""), "target": n})
+            full = q[min(ds.get("index") or 0, len(q) - 1)]["title"] if q else ""
+            t, a = split_title(full)
+            st = ds.get("state") or "stopped"
+            if not ds.get("daemon_up"):
+                st = "offline"
+            elif st == "paused" and ds.get("taken_by"):
+                st = "taken"
+            rows.append({"target": n, "name": n, "state": st if st in DEV_RANK else "stopped", "title": t, "artist": a, "pos": live_pos(ds, est) if q else 0,
+                         "me": False, "since": ds.get("played_at") or ds.get("updated") or 0})
         for x in ext:
             if x.get("state") != "stopped":
-                rows.append({"line": f"{x['label']}: {x['state']}  {ext_title(x)}", "target": x["device"]})
+                st = x["state"] if x["state"] in DEV_RANK else "stopped"
+                rows.append({"target": x["device"], "name": x["label"], "state": st, "title": x.get("title") or "", "artist": x.get("artist") or "",
+                             "pos": ext_pos(x, est), "me": False, "since": x.get("played_at") or x.get("updated") or 0})
+    rows.sort(key=lambda r: (DEV_RANK[r["state"]], -(r["since"] or 0), r["me"]))
+    for r in rows:
+        r["line"] = f"{r['name']}" + (" (this machine)" if r["me"] else "") + f": {r['state']}" + (f"  {r['title']}" if r["title"] else "")
     return rows
+
+
+def default_dev_sel(rows: list[dict]) -> int:
+    """The first playing device that is not this machine; else the first other device; else 0."""
+    for pred in (lambda r: r["state"] == "playing" and not r["me"], lambda r: not r["me"]):
+        for i, r in enumerate(rows):
+            if pred(r):
+                return i
+    return 0
+
+
+def device_line(r: dict, w: int, color: bool, mono: bool = False) -> str:
+    """One row of the switcher box, `w` columns: symbol, name, tag, title - artist, position at the right."""
+    st = r.get("state") or "stopped"
+    sym = {"playing": ">" if mono else "\u25b6", "paused": "|" if mono else "\u2016", "taken": "|" if mono else "\u2016"}.get(st, "." if mono else "\u00b7")
+    B, DIM, G, R = ("\x1b[1m", "\x1b[2m", "\x1b[32m", "\x1b[0m") if color else ("", "", "", "")
+    tag = " (this machine)" if r.get("me") else ""
+    pos = mmss(r.get("pos") or 0) if st in ("playing", "paused", "taken") and r.get("title") else ""
+    what = r.get("title") or ""
+    if what and r.get("artist"):
+        what += " - " + r["artist"]
+    if st == "taken":
+        what = (what + "  " if what else "") + "(taken)"
+    elif st in ("stopped", "offline") and not what:
+        what = st
+    elif st == "offline":
+        what += "  (offline)"
+    tail = " " + pos if pos else ""
+    head_w = min(swidth(r["name"]) + swidth(tag), max(8, w // 3))
+    name = fit(r["name"], max(4, head_w - swidth(tag)))
+    fixed = 2 + swidth(name) + swidth(tag) + 2 + swidth(tail)
+    body = fit(what, max(0, w - fixed))
+    gap = " " * max(0, w - fixed - swidth(body))
+    if st == "playing":
+        return G + sym + R + " " + B + name + R + DIM + tag + R + "  " + B + body + R + gap + B + tail + R
+    if st in ("paused", "taken"):
+        return DIM + sym + " " + name + tag + "  " + body + gap + tail + R
+    return DIM + sym + " " + name + tag + "  " + body + gap + R
+
+
+QUEUE_HOLD = 6.0    # seconds after a manual move or scroll during which the queue view is not pulled back to the current track
+
+
+def q_recenter(V: ViewState, rows: list[dict]) -> None:
+    """Auto-follow again: the next song at the top of the list and selected."""
+    cur = next((i for i, r in enumerate(rows) if r.get("current")), 0)
+    V.qauto, V.qmanual_until, V.qsel = True, 0.0, max(0, min(cur + 1, len(rows) - 1))
+
+
+def q_follow(V: ViewState, rows: list[dict], now_t: float) -> None:
+    """Per frame: when the current track changed and the viewer is not being used to scroll, follow it."""
+    n = len(rows)
+    cur = next((i for i, r in enumerate(rows) if r.get("current")), 0)
+    key = (rows[cur].get("id"), cur) if n else None
+    if key != V.q_last:
+        first = V.q_last is None
+        V.q_last = key
+        if key and (first or now_t >= V.qmanual_until):
+            q_recenter(V, rows)
+    V.qsel = max(0, min(V.qsel, n - 1)) if n else 0
 
 
 def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
@@ -3518,7 +3658,7 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
             q, V.input = V.input.strip(), None
             if q:
                 V.query, V.panel, V.rsel, V.rstart, V.perr = q, "search", 0, 0, ""
-                hooks["search"](q)
+                hooks["ask" if V.input_kind == "ask" else "search"](q)
             elif not V.results:
                 V.panel = V.prev_panel
         elif k in ("ESC", "CTRL_C"):
@@ -3566,29 +3706,33 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
         return False
     if k == "/":
         V.prev_panel = V.panel if V.panel != "search" else V.prev_panel
-        V.input = ""
+        V.input, V.input_kind = "", "search"
+        return False
+    if k == "a" and V.panel in ("now", "queue"):
+        V.prev_panel = V.panel
+        V.input, V.input_kind = "", "ask"
         return False
     if k == "TAB":
         order = ["now", "queue", "search"]
         V.panel = order[(order.index(V.panel) + 1) % 3] if V.panel in order else "now"
         rows = hooks["queue"]()
         V.qsel = max(0, min(V.qsel, len(rows) - 1)) if V.panel == "queue" and rows else V.qsel
-        if V.panel == "queue":
-            V.qsel = next((i for i, r in enumerate(rows) if r.get("current")), 0)
+        if V.panel == "queue" and V.qauto:
+            q_recenter(V, rows)
         return False
     if k in ("[", "]") and V.input is None:
         hooks["art"](-0.1 if k == "[" else 0.1)
         return False
     if k in ("D", "F2"):
-        V.panel, V.dsel = "devices", 0
+        V.panel, V.dsel, V.dsel_auto = "devices", default_dev_sel(hooks["dev_rows"]()), True
         hooks["refresh"]()
         return False
     if V.panel == "devices":
         rows = hooks["dev_rows"]()
         if k in ("UP", "k"):
-            V.dsel = max(0, V.dsel - 1)
+            V.dsel, V.dsel_auto = max(0, V.dsel - 1), False
         elif k in ("DOWN", "j"):
-            V.dsel = min(len(rows) - 1, V.dsel + 1)
+            V.dsel, V.dsel_auto = min(len(rows) - 1, V.dsel + 1), False
         elif k == "ENTER" and rows:
             hooks["view"](rows[V.dsel]["target"])
             V.panel = "now"
@@ -3605,6 +3749,12 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
             V.rsel = min(len(res) - 1, V.rsel + 1)
         elif k == "ESC":
             V.panel = "now"
+            if V.is_ask:
+                V.ask_id += 1
+                V.searching = False
+        elif k in ("P", "A") and V.is_ask and any(r.get("id") for r in res):
+            hooks["playall"]([r for r in res if r.get("id")], k == "P")
+            V.say(("playing all " if k == "P" else "queued all ") + f"{len([r for r in res if r.get('id')])} tracks")
         elif k in ("s", "S"):
             act("shuffle")
         elif res and k in ("ENTER", "a", "n", "m"):
@@ -3627,11 +3777,17 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
     if V.panel == "queue":
         rows = hooks["queue"]()
         n = len(rows)
+        if k in ("UP", "k", "DOWN", "j", "K", "SUP", "J", "SDOWN", "d", "DEL", "c") and n:
+            V.qauto, V.qmanual_until = False, time.time() + QUEUE_HOLD
         if k in ("UP", "k"):
             V.qsel = max(0, V.qsel - 1)
         elif k in ("DOWN", "j"):
             V.qsel = min(n - 1, V.qsel + 1)
+        elif k in (".", "HOME") and n:
+            q_recenter(V, rows)
+            return False
         elif k == "ENTER" and n:
+            V.qmanual_until = 0.0                    # the view follows the track you just chose
             act("jump", n=V.qsel)
         elif k in ("d", "DEL") and n:
             act("remove", n=V.qsel)
@@ -3668,9 +3824,13 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
     if k == " ":
         act("toggle")
     elif k == "n":
+        V.qmanual_until = 0.0
         act("next")
     elif k == "p":
+        V.qmanual_until = 0.0
         act("prev")
+    elif k in (".", "HOME"):
+        q_recenter(V, hooks["queue"]())
     elif k in ("+", "="):
         act("vol", value=5)
     elif k in ("-", "_"):
@@ -3806,7 +3966,47 @@ def cmd_view(rest: list[str]) -> int:
         elif op == "seek":
             V.ov = {"t": t, "pos": max(0, (d.get("pos") or 0) + kw.get("value", 0)), "state": d.get("status")}
 
+    def start_ask(q: str) -> None:
+        V.ask_id += 1
+        mine = V.ask_id
+        V.is_ask, V.searching, V.results, V.perr, V.ask_title = True, True, [], "", ""
+
+        def work() -> None:
+            try:
+                title, found, _missed = ask_tracks(ai_cfg(), q, 20)
+                if V.ask_id == mine:
+                    V.results, V.ask_title = [dict(h, url=watch_url(h["id"])) for h in found], title
+                    remember_search("ask: " + q, [dict(h) for h in found])
+            except Exception as exc:  # noqa: BLE001
+                if V.ask_id == mine:
+                    V.perr = str(exc) if isinstance(exc, YtmError) else "ask failed: " + exc.__class__.__name__
+            finally:
+                if V.ask_id == mine:
+                    V.searching = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def hook_playall(rows_: list[dict], replace: bool) -> None:
+        def work() -> None:
+            if V.target is None:
+                ensure_daemon()
+                idle = bool(ipc(["get_property", "idle-active"]))
+                rep = replace or idle
+                load([dict(r, src="ask") for r in rows_], "replace" if rep else "append", autoplay=True if rep else None, src="ask")
+                if rep:
+                    ipc(["set_property", "pause", False])
+                return
+            name = next((n for n in (V.all[1] if V.all else {}) if n.lower() == V.target.lower()), None)
+            if name is None:
+                V.say("that session cannot take a list")
+                return
+            for i, r in enumerate(rows_):
+                sync_req("POST", "/v1/cmd/" + name, {"action": "ctl", "op": "playnow" if (replace and i == 0) else "add", "vid": r["id"],
+                                                     "title": r["title"], "artist": r.get("artist") or "", "by": me_name})
+        bg(work)
+
     def start_search(q: str) -> None:
+        V.ask_id += 1
+        V.is_ask = False
         V.searching, V.results, V.perr = True, [], ""
 
         def work() -> None:
@@ -3908,7 +4108,7 @@ def cmd_view(rest: list[str]) -> int:
         V.say(f"art brightness {ART_ADJ['b']:.1f} (saved)")
 
     cur_rows: list[dict] = []
-    hooks = {"search": start_search, "take": hook_take, "taken_view": hook_taken_view, "view": hook_view, "mix": hook_mix, "mix_current": hook_mix_current, "play_account": hook_account,
+    hooks = {"search": start_search, "ask": start_ask, "playall": hook_playall, "take": hook_take, "taken_view": hook_taken_view, "view": hook_view, "mix": hook_mix, "mix_current": hook_mix_current, "play_account": hook_account,
              "queue": lambda: cur_rows, "dev_rows": lambda: device_rows(V), "refresh": refresh_all, "redraw": lambda: setattr(V, "redraw", True), "art": hook_art}
     try:
         while True:
@@ -4015,9 +4215,12 @@ def cmd_view(rest: list[str]) -> int:
                 if V.neterr:
                     d["msg"] = "sync service: " + V.neterr + " (retrying)"
             d["panel"] = V.panel
+            q_follow(V, cur_rows, t0)
             d["qsel"] = V.qsel if V.panel == "queue" else None
+            d["qauto"], d["qhint"] = V.qauto, not V.qauto
             d["qstart"], d["rstart"], d["rsel"], d["dsel"] = V.qstart, V.rstart, V.rsel, V.dsel
             d["results"], d["query"], d["searching"], d["perr"] = V.results, V.query, V.searching, V.perr
+            d["ask"], d["ask_title"], d["input_kind"] = V.is_ask, V.ask_title, V.input_kind
             d["input"], d["help"], d["confirm"], d["mix_n"] = V.input, V.help, V.confirm, V.mix_n
             if V.confirm == "clear" and cur_rows:
                 cu = next((i for i, r in enumerate(cur_rows) if r.get("current")), 0)
@@ -4029,6 +4232,8 @@ def cmd_view(rest: list[str]) -> int:
                 d["footer_note"] = "\x1b[2mredrawn\x1b[0m"
             if V.panel == "devices":
                 d["devices"] = device_rows(V)
+                if V.dsel_auto:
+                    V.dsel = d["dsel"] = default_dev_sel(d["devices"])
             if remote and V.neterr and not d.get("msg"):
                 d["msg"] = "sync service: " + V.neterr
             if t0 < V.msg_until and not d.get("msg"):
@@ -4048,6 +4253,7 @@ def cmd_view(rest: list[str]) -> int:
             grid, _aw = compose(cols, rws, frame)
             overlays(grid, d, color)
             V.hscroll = d.get("hscroll", V.hscroll)
+            V.qstart = d.get("qstart", V.qstart)
             lkey = (cols, rws, V.panel, bool(d.get("help")), d.get("input") is not None, _aw, V.target is None)
             if lkey != layout_key_prev[0]:
                 layout_key_prev[0], prev = lkey, None
@@ -4608,6 +4814,7 @@ def cmd_doctor(rest: list[str]) -> int:
             line("FAIL", "sync service", str(exc))
     line("ok", "yield", yield_line().split(": ", 1)[1])
     line("ok", "autoplay", "on" if autoplay_enabled() else "off")
+    line("ok", "config file", str(CONFIG_FILE) + ("" if CONFIG_FILE.is_file() else " (not created yet)"))
     line("ok", "login", ", ".join(x for x, ok in (("browser headers", BROWSER_FILE.is_file()), ("google sign-in", OAUTH_FILE.exists() and OAUTH_CLIENT.exists())) if ok) or "none (search and play need none)")
     return 1 if bad[0] else 0
 
@@ -4619,11 +4826,61 @@ COUNT_AFTER = 30.0        # a play counts after this many seconds heard, or half
 UNKNOWN_SECONDS = 180.0   # imported plays have no listening time; recaps rank them as one typical track each
 
 
+# ---------------------------------------------------------------- settings: one config file, `ytm config`, `ytm ai`, `ytm sync`
+
+def config_paths() -> list[Path]:
+    """The config files in the order they are read (earlier wins): YTM_CONFIG if set, else the platform default
+    (~/.config/ytm/config.json, %APPDATA%\\ytm\\config.json), then on Windows the legacy %USERPROFILE%\\.config\\ytm\\config.json.
+    Writes always go to the first."""
+    out = [CONFIG_FILE]
+    if WIN:
+        legacy = Path.home() / ".config/ytm/config.json"
+        if legacy not in out and legacy != AUTH_DIR / "config.json":
+            out.append(legacy)
+        if AUTH_DIR / "config.json" not in out:
+            out.insert(1, AUTH_DIR / "config.json")
+    return out
+
+
+def load_config() -> dict:
+    cfg: dict = {}
+    for p in reversed(config_paths()):
+        try:
+            d = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict):
+            cfg = _merge_dicts(cfg, d)
+    return cfg
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write a file only its owner can read: mode 600 on Linux, an ACL limited to the user on Windows."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    tmp.replace(path)
+    if WIN:
+        user = os.environ.get("USERNAME") or ""
+        try:
+            r = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"], capture_output=True, timeout=20,
+                               creationflags=0x08000000)
+            if r.returncode != 0 or not user:
+                print(f"ytm: warning: could not restrict {path} to your user (icacls failed)", file=sys.stderr)
+        except (OSError, subprocess.SubprocessError):
+            print(f"ytm: warning: could not restrict {path} to your user (icacls missing)", file=sys.stderr)
+    else:
+        os.chmod(path, 0o600)
+
+
+def save_config(cfg: dict) -> None:
+    write_private(CONFIG_FILE, json.dumps(cfg, indent=2) + "\n")
+
+
 def cfg_get(key: str, default=None):
-    try:
-        v = json.loads(CONFIG_FILE.read_text()).get(key, default)
-    except (OSError, ValueError, AttributeError):
-        return default
+    v = load_config().get(key, default)
     return v
 
 
@@ -4634,8 +4891,497 @@ def cfg_set(key: str, value) -> None:
     except (OSError, ValueError):
         cur = {}
     cur[key] = value
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(cur))
+    save_config(cur)
+
+
+NAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+
+
+def _p_bool(v: str):
+    t = str(v).strip().lower()
+    if t in ("on", "true", "yes", "1"):
+        return True
+    if t in ("off", "false", "no", "0"):
+        return False
+    raise ValueError("use on or off")
+
+
+def _p_float(lo: float, hi: float):
+    def f(v: str):
+        try:
+            x = float(v)
+        except ValueError:
+            raise ValueError("not a number") from None
+        if not lo <= x <= hi:
+            raise ValueError(f"must be between {lo:g} and {hi:g}")
+        return x
+    return f
+
+
+def _p_int(lo: int, hi: int):
+    def f(v: str):
+        try:
+            x = int(v)
+        except ValueError:
+            raise ValueError("not a whole number") from None
+        if not lo <= x <= hi:
+            raise ValueError(f"must be between {lo} and {hi}")
+        return x
+    return f
+
+
+def _p_url(v: str):
+    v = str(v).strip().rstrip("/")
+    if not v.startswith(("http://", "https://")) or " " in v or len(v) < 10:
+        raise ValueError("must be an http:// or https:// address")
+    return v
+
+
+def _p_str(v: str):
+    v = str(v).strip()
+    if not v or len(v) > 300:
+        raise ValueError("must not be empty or longer than 300 characters")
+    return v
+
+
+def _p_name(v: str):
+    v = str(v).strip()
+    if not NAME_OK.match(v):
+        raise ValueError("letters, digits . _ - only, 1 to 32 characters")
+    return v
+
+
+# key -> (store, field in that store, parser, default, help, secret). store "config" = config.json (dotted keys nest), "sync" = sync.json
+CONFIG_KEYS: dict[str, tuple] = {
+    "autoplay": ("config", "autoplay", _p_bool, True, "keep playing related tracks when the queue runs out", False),
+    "history": ("config", "history", _p_bool, True, "log each played track locally (ytm history)", False),
+    "scrobble": ("config", "scrobble", _p_bool, False, "report plays to your YouTube Music history (needs ytm login)", False),
+    "art_brightness": ("config", "art_brightness", _p_float(0.3, 2.5), 1.0, "viewer album art brightness", False),
+    "art_contrast": ("config", "art_contrast", _p_float(0.3, 2.5), 1.0, "viewer album art contrast", False),
+    "ai.url": ("config", "ai.url", _p_url, None, "AI gateway address for ytm ask (see ytm ai setup)", False),
+    "ai.url_env": ("config", "ai.url_env", _p_str, None, "environment variable that holds the AI gateway address", False),
+    "ai.model": ("config", "ai.model", _p_str, None, "AI model name (auto lets the gateway choose)", False),
+    "ai.token_file": ("config", "ai.token_file", _p_str, None, "file that holds the AI token (ytm ai setup writes it)", False),
+    "ai.token_env": ("config", "ai.token_env", _p_str, None, "environment variable that holds the AI token", False),
+    "ai.reasoning_effort": ("config", "ai.reasoning_effort", _p_str, None, "reasoning effort sent to the AI (none, low, medium, high)", False),
+    "ai.timeout": ("config", "ai.timeout", _p_float(5, 120), 60.0, "seconds to wait for the AI", False),
+    "device.name": ("sync", "device", _p_name, None, "this machine's name in ytm devices (default: the host name)", False),
+    "sync.url": ("sync", "url", _p_url, None, "address of the sync service (ytm sync setup)", False),
+    "sync.token": ("sync", "token", _p_str, None, "secret shared with the sync service (ytm sync setup)", True),
+    "yield": ("sync", "yield", _p_bool, True, "pause when another of your sessions starts playing", False),
+    "jam.relay": ("config", "jam.relay", _p_url, None, "public jam relay address (Cloudflare Worker, see README)", False),
+    "jam.vote": ("config", "jam.vote", _p_int(1, 100), 50, "percent of a jam that must vote to skip a track (more than this share)", False),
+    "jam.latency": ("config", "jam.latency", _p_float(-2000, 2000), 0.0, "this machine's audio delay in milliseconds, added when following a jam", False),
+}
+
+
+def read_sync_raw() -> dict:
+    try:
+        d = json.loads(SYNC_FILE.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_sync_raw(raw: dict) -> None:
+    write_private(SYNC_FILE, json.dumps(raw, indent=2) + "\n")
+
+
+def _dig(d: dict, dotted: str):
+    for part in dotted.split("."):
+        if not isinstance(d, dict) or part not in d:
+            return None, False
+        d = d[part]
+    return d, True
+
+
+def _put(d: dict, dotted: str, value) -> None:
+    parts = dotted.split(".")
+    for part in parts[:-1]:
+        if not isinstance(d.get(part), dict):
+            d[part] = {}
+        d = d[part]
+    d[parts[-1]] = value
+
+
+def _drop(d: dict, dotted: str) -> bool:
+    parts = dotted.split(".")
+    chain = [d]
+    for part in parts[:-1]:
+        if not isinstance(chain[-1].get(part), dict):
+            return False
+        chain.append(chain[-1][part])
+    if parts[-1] not in chain[-1]:
+        return False
+    del chain[-1][parts[-1]]
+    for part, parent in zip(reversed(parts[:-1]), reversed(chain[:-1])):
+        if not parent[part]:
+            del parent[part]
+    return True
+
+
+def setting_value(key: str) -> tuple:
+    """(value, source) of one setting: source is the file name, "default" or "unset"."""
+    store, field, _p, default, _h, _s = CONFIG_KEYS[key]
+    if store == "sync":
+        raw = read_sync_raw()
+        if field in raw:
+            return raw[field], SYNC_FILE.name
+        if key == "device.name":
+            return socket.gethostname().split(".")[0], "default (host name)"
+    else:
+        v, ok = _dig(load_config(), field)
+        if ok:
+            src = next((p.name if p == CONFIG_FILE else str(p) for p in config_paths() if _dig(_safe_load(p), field)[1]), CONFIG_FILE.name)
+            return v, src
+    return default, ("default" if default is not None else "unset")
+
+
+def _safe_load(p: Path) -> dict:
+    try:
+        d = json.loads(p.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def mask(v) -> str:
+    return "(set, " + str(len(str(v))) + " characters)" if v else "(not set)"
+
+
+def resolve_key(key: str) -> str:
+    k = key.strip().lower().replace("-", "_") if key.lower().replace("-", "_") in CONFIG_KEYS else key.strip()
+    if k in CONFIG_KEYS:
+        return k
+    import difflib
+    near = difflib.get_close_matches(k, list(CONFIG_KEYS), n=3, cutoff=0.5) or [x for x in CONFIG_KEYS if k and k in x][:3]
+    raise YtmError(f"unknown setting {key!r}" + (f" (did you mean: {', '.join(near)}?)" if near else "") + "; list them with: ytm config")
+
+
+def fmt_value(v) -> str:
+    return "on" if v is True else "off" if v is False else ("" if v is None else str(v))
+
+
+def config_rows() -> list[dict]:
+    rows = []
+    for key, (store, _f, _p, default, helptext, secret) in CONFIG_KEYS.items():
+        v, src = setting_value(key)
+        rows.append({"key": key, "value": (mask(v) if secret else fmt_value(v)) if v is not None else "", "source": src, "help": helptext})
+    return rows
+
+
+def config_set_value(key: str, text: str):
+    key = resolve_key(key)
+    store, field, parse, _d, _h, secret = CONFIG_KEYS[key]
+    try:
+        value = parse(text)
+    except ValueError as exc:
+        raise YtmError(f"{key}: {exc}") from None
+    if store == "sync":
+        raw = read_sync_raw()
+        raw[field] = value
+        write_sync_raw(raw)
+    else:
+        try:
+            cur = json.loads(CONFIG_FILE.read_text())
+            cur = cur if isinstance(cur, dict) else {}
+        except (OSError, ValueError):
+            cur = {}
+        if field.startswith("ai.") and field in ("ai.url", "ai.url_env"):
+            _drop(cur, "ai.url_env" if field == "ai.url" else "ai.url")      # one source of the address at a time
+        if field in ("ai.token_file", "ai.token_env"):
+            _drop(cur, "ai.token_env" if field == "ai.token_file" else "ai.token_file")
+        _put(cur, field, value)
+        save_config(cur)
+    return key, value, secret
+
+
+def cmd_config(rest: list[str]) -> int:
+    o, rest = out_opts(rest)
+    sub = rest[0] if rest else ""
+    if sub == "path":
+        ps = config_paths()
+        if "--all" in rest:
+            for i, p in enumerate(ps):
+                print(f"{p}\t{'used for writing' if i == 0 else 'also read (older location)'}\t{'exists' if p.is_file() else 'missing'}")
+            print(f"{SYNC_FILE}\tdevice and sync service settings\t{'exists' if SYNC_FILE.is_file() else 'missing'}")
+        else:
+            print(ps[0])
+        return 0
+    if sub in ("", "list", "show"):
+        emit_rows(config_rows(), o, ("key", "value", "source"),
+                  lambda r, i: f"{r['key']:<20} {r['value'] or '-':<28} {r['source']:<14} {r['help']}")
+        return 0
+    if sub == "get":
+        if len(rest) < 2:
+            raise YtmError("usage: ytm config get <key>")
+        key = resolve_key(rest[1]) if rest[1] in CONFIG_KEYS or not any(k.startswith(rest[1] + ".") for k in CONFIG_KEYS) else rest[1]
+        if key in CONFIG_KEYS:
+            v, _src = setting_value(key)
+            if CONFIG_KEYS[key][5] and v and not (sys.stdout.isatty() is False and "--reveal" in rest):
+                print(mask(v))
+            else:
+                print(fmt_value(v))
+            return 0 if v is not None else 1
+        for r in config_rows():
+            if r["key"].startswith(key + "."):
+                print(f"{r['key']}\t{r['value']}")
+        return 0
+    if sub == "set":
+        if len(rest) < 3:
+            raise YtmError("usage: ytm config set <key> <value>   (list the keys with: ytm config)")
+        key, value, secret = config_set_value(rest[1], " ".join(rest[2:]))
+        print(f"{key}: " + (mask(value) if secret else fmt_value(value)))
+        return 0
+    if sub == "unset":
+        if len(rest) < 2:
+            raise YtmError("usage: ytm config unset <key>")
+        key = resolve_key(rest[1])
+        store, field = CONFIG_KEYS[key][:2]
+        if store == "sync":
+            raw = read_sync_raw()
+            gone = raw.pop(field, None) is not None
+            if gone:
+                write_sync_raw(raw)
+        else:
+            try:
+                cur = json.loads(CONFIG_FILE.read_text())
+            except (OSError, ValueError):
+                cur = {}
+            gone = isinstance(cur, dict) and _drop(cur, field)
+            if gone:
+                save_config(cur)
+        v, src = setting_value(key)
+        print(f"{key}: " + (f"back to {src}" + (f" ({fmt_value(v)})" if v is not None and not CONFIG_KEYS[key][5] else "") if gone else "was not set"))
+        return 0
+    if sub == "edit":
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise YtmError("config edit opens an editor, so it needs a terminal; use: ytm config set <key> <value>")
+        import shlex
+        ed = os.environ.get("VISUAL") or os.environ.get("EDITOR") or ("notepad" if WIN else shutil.which("nano") or "vi")
+        before = CONFIG_FILE.read_text() if CONFIG_FILE.is_file() else "{}\n"
+        if not CONFIG_FILE.is_file():
+            save_config({})
+        subprocess.call(shlex.split(ed, posix=not WIN) + [str(CONFIG_FILE)])
+        try:
+            d = json.loads(CONFIG_FILE.read_text())
+            if not isinstance(d, dict):
+                raise ValueError
+        except (OSError, ValueError):
+            write_private(CONFIG_FILE, before)
+            raise YtmError("the file is not valid JSON after editing; your old version was restored") from None
+        print(f"saved {CONFIG_FILE}")
+        return 0
+    raise YtmError("usage: ytm config [path [--all] | get <key> | set <key> <value> | unset <key> | edit]   (no argument: show every setting)")
+
+
+# ---- ytm ai
+
+AI_ENV_FILE = Path.home() / ".config/opencode/odysseus-token.env"
+
+
+def ai_token_path() -> Path:
+    return AUTH_DIR / "ai-token"
+
+
+def ai_token_value(raw: dict) -> str:
+    """The token the ai section points at, "" when none."""
+    try:
+        return ai_cfg().get("token") or ""
+    except YtmError:
+        return ""
+
+
+def ai_ask(label: str, default: str, interactive: bool) -> str:
+    if not interactive:
+        return default
+    got = input(f"{label}" + (f" [{default}]" if default else "") + ": ").strip()
+    return got or default
+
+
+def ai_test() -> str:
+    cfg = ai_cfg()
+    cfg["timeout"] = min(cfg["timeout"], 25.0)
+    t0 = time.time()
+    text = ai_complete(cfg, [{"role": "user", "content": "Reply with the single word: ok"}])
+    return f"ok ({int((time.time() - t0) * 1000)} ms, model {cfg['model']}, answer: {(text.strip() or '(empty)')[:40]})"
+
+
+def cmd_ai(rest: list[str]) -> int:
+    sub = rest[0] if rest else "status"
+    if sub == "status":
+        raw = cfg_get("ai")
+        if not isinstance(raw, dict) or not (raw.get("url") or raw.get("url_env")):
+            print("ai: off (set it up with: ytm ai setup)")
+            return 1
+        try:
+            c = ai_cfg()
+            print(f"ai: on\nurl: {raw.get('url') or '$' + str(raw.get('url_env'))}\nmodel: {c['model']}\ntoken: {mask(c['token'])}")
+        except YtmError as exc:
+            print(f"ai: configured but broken: {exc}")
+            return 1
+        return 0
+    if sub == "off":
+        try:
+            cur = json.loads(CONFIG_FILE.read_text())
+        except (OSError, ValueError):
+            cur = {}
+        had = isinstance(cur, dict) and _drop(cur, "ai")
+        if had:
+            save_config(cur)
+        tp = ai_token_path()
+        if tp.is_file():
+            tp.unlink()
+        print("ai: off" + (" (the ai section and the saved token were removed)" if had else " (it was not set up)"))
+        return 0
+    if sub == "test":
+        print("ai: " + ai_test())
+        return 0
+    if sub != "setup":
+        raise YtmError("usage: ytm ai [status | setup [--from-env] [--url U] [--model M] [--token-file F | --token-env NAME] | test | off]")
+    args = rest[1:]
+    from_env, args = take_flag(args, "--from-env")
+    url, args = take_value(args, "--url")
+    model, args = take_value(args, "--model")
+    tfile, args = take_value(args, "--token-file")
+    tenv, args = take_value(args, "--token-env")
+    envfile, args = take_value(args, "--env-file")
+    if args:
+        raise YtmError("usage: ytm ai setup [--from-env] [--env-file F] [--url U] [--model M] [--token-file F | --token-env NAME]")
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    fenv = read_env_file(Path(os.path.expanduser(envfile)) if envfile else AI_ENV_FILE)
+    envget = lambda k: os.environ.get(k) or fenv.get(k, "")   # noqa: E731
+    token, ref = "", {}
+    if from_env:
+        url = url or envget("ODYSSEUS_URL")
+        token = envget("ODYSSEUS_TOKEN") or envget("ODYSSEUS_API_TOKEN")
+        if not url or not token:
+            raise YtmError(f"--from-env found no ODYSSEUS_URL and ODYSSEUS_TOKEN in the environment or {envfile or AI_ENV_FILE}; run ytm ai setup without it")
+    else:
+        url = url or ai_ask("Gateway URL", envget("ODYSSEUS_URL"), interactive)
+        if not url:
+            raise YtmError("no gateway URL: pass --url <address>" + ("" if interactive else " (or run this in a terminal to be asked)"))
+    try:
+        url = _p_url(url)
+    except ValueError as exc:
+        raise YtmError(f"the gateway URL {exc}") from None
+    model = model or ("auto" if from_env or not interactive else ai_ask("Model", "auto", True))
+    if tenv:
+        if not os.environ.get(tenv):
+            raise YtmError(f"the environment variable {tenv} is not set in this shell")
+        ref = {"token_env": tenv}
+    elif tfile:
+        p = Path(os.path.expanduser(tfile))
+        try:
+            lines = [ln.strip() for ln in p.read_text().splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        except OSError:
+            raise YtmError(f"cannot read the token file {p}") from None
+        if len(lines) != 1 or "=" in lines[0]:
+            raise YtmError("the token file must hold the token alone on one line")
+        if not WIN and p.stat().st_mode & 0o077:
+            print(f"ytm: warning: {p} can be read by other users; run: chmod 600 {p}", file=sys.stderr)
+        ref = {"token_file": str(p)}
+    elif not token:
+        if not interactive:
+            raise YtmError("no token: pass --token-file <path> or --token-env <NAME>, or run this in a terminal to type it (hidden)")
+        import getpass
+        token = getpass.getpass("Gateway token (hidden, not shown or stored in config.json): ").strip()
+        if not token:
+            raise YtmError("no token entered; nothing was changed")
+    if token:
+        write_private(ai_token_path(), token + "\n")
+        ref = {"token_file": str(ai_token_path())}
+    try:
+        cur = json.loads(CONFIG_FILE.read_text())
+        cur = cur if isinstance(cur, dict) else {}
+    except (OSError, ValueError):
+        cur = {}
+    old = cur.get("ai") if isinstance(cur.get("ai"), dict) else {}
+    cur["ai"] = dict({k: v for k, v in old.items() if k in ("reasoning_effort", "timeout")}, url=url, model=model, **ref)
+    save_config(cur)
+    print(f"saved the ai settings in {CONFIG_FILE}" + (f" and the token in {ai_token_path()} (readable by you only)" if token else ""))
+    try:
+        print("ai test: " + ai_test())
+    except YtmError as exc:
+        print(f"ai test failed: {exc}", file=sys.stderr)
+        print("the settings are saved; fix the cause and check again with: ytm ai test", file=sys.stderr)
+        return 1
+    return 0
+
+
+# ---- ytm sync (setup of this machine as a device)
+
+def cmd_sync(rest: list[str]) -> int:
+    sub = rest[0] if rest else "status"
+    if sub == "status":
+        raw = read_sync_raw()
+        cfg = sync_cfg()
+        if not cfg:
+            print("sync: off (set it up with: ytm sync setup --url <address>)")
+            return 1
+        print(f"sync: on\nurl: {cfg['url']}\ndevice: {cfg['device']}\ntoken: {mask(cfg['token'])}\nyield: {'on' if raw.get('yield', True) is not False else 'off'}")
+        try:
+            r = sync_req("GET", "/v1/sessions", None, 4, cfg)
+            print(f"service: reachable, {len(r.get('devices') or {})} device(s)")
+        except YtmError as exc:
+            print(f"service: {exc}")
+            return 1
+        return 0
+    if sub == "off":
+        had = SYNC_FILE.is_file()
+        if had:
+            SYNC_FILE.unlink()
+        print("sync: off" + (" (sync.json removed; ytm works as a single machine player)" if had else " (it was not set up)"))
+        return 0
+    if sub != "setup":
+        raise YtmError("usage: ytm sync [status | setup --url <address> [--device NAME] [--token-file F | --token-env NAME] | off]")
+    args = rest[1:]
+    url, args = take_value(args, "--url")
+    dev, args = take_value(args, "--device")
+    tfile, args = take_value(args, "--token-file")
+    tenv, args = take_value(args, "--token-env")
+    if args:
+        raise YtmError("usage: ytm sync setup --url <address> [--device NAME] [--token-file F | --token-env NAME]")
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    raw = read_sync_raw()
+    url = url or raw.get("url") or (input("Sync service address (http://host:8996): ").strip() if interactive else "")
+    try:
+        url = _p_url(url or "")
+    except ValueError as exc:
+        raise YtmError(f"the sync service address {exc}; pass --url <address>") from None
+    token = ""
+    if tenv:
+        token = os.environ.get(tenv, "")
+        if not token:
+            raise YtmError(f"the environment variable {tenv} is not set in this shell")
+    elif tfile:
+        try:
+            token = Path(os.path.expanduser(tfile)).read_text().strip()
+        except OSError:
+            raise YtmError(f"cannot read the token file {tfile}") from None
+    elif not raw.get("token"):
+        if not interactive:
+            raise YtmError("no token: pass --token-file <path> or --token-env <NAME>, or run this in a terminal to type it (hidden)")
+        import getpass
+        token = getpass.getpass("Sync token (hidden): ").strip()
+    token = token or raw.get("token") or ""
+    if len(token) < 8:
+        raise YtmError("the token is missing or too short")
+    if dev:
+        try:
+            dev = _p_name(dev)
+        except ValueError as exc:
+            raise YtmError(f"--device: {exc}") from None
+    raw.update(url=url, token=token, device=dev or raw.get("device") or socket.gethostname().split(".")[0])
+    write_sync_raw(raw)
+    print(f"saved {SYNC_FILE}: device {raw['device']!r} (readable by you only)")
+    try:
+        r = sync_req("GET", "/v1/sessions", None, 5, sync_cfg())
+        print(f"sync test: ok, service reachable, {len(r.get('devices') or {})} device(s) known")
+    except YtmError as exc:
+        print(f"sync test failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def history_enabled() -> bool:
@@ -5324,7 +6070,7 @@ def read_env_file(path: Path) -> dict:
 
 def ai_cfg() -> dict:
     """The "ai" section of config.json resolved into {url, model, token, effort, timeout}. Off (a one-line YtmError) until configured."""
-    off = f'ask is off until you configure an AI endpoint: add an "ai" section ({{url, model, token_env or token_file}}) to {CONFIG_FILE}; see README'
+    off = 'ask is off until you set up an AI endpoint: run  ytm ai setup  (or: ytm config set ai.url <address>)'
     raw = cfg_get("ai")
     if not isinstance(raw, dict) or not (raw.get("url") or raw.get("url_env")):
         raise YtmError(off)
@@ -5332,9 +6078,9 @@ def ai_cfg() -> dict:
     fileenv = read_env_file(tf) if tf else {}
     url = str(raw.get("url") or os.environ.get(str(raw.get("url_env"))) or fileenv.get(str(raw.get("url_env")), "")).strip().rstrip("/")
     if not url.startswith(("http://", "https://")):
-        raise YtmError(f'the AI url is missing or not http(s): fix the "ai" section in {CONFIG_FILE}')
+        raise YtmError(f'the AI url is missing or not http(s): run  ytm config set ai.url <address>')
     if not raw.get("model"):
-        raise YtmError(f'the AI model is not set: add "model" to the "ai" section in {CONFIG_FILE}')
+        raise YtmError('the AI model is not set: run  ytm config set ai.model auto')
     tok = ""
     if raw.get("token_env"):
         name = str(raw["token_env"])
@@ -5346,7 +6092,7 @@ def ai_cfg() -> dict:
         except OSError:
             tok = ""
     if (raw.get("token_env") or raw.get("token_file")) and not tok:
-        raise YtmError(f'the AI token is not available: check token_env / token_file in the "ai" section of {CONFIG_FILE}')
+        raise YtmError('the AI token is not available: run  ytm ai setup  to store it again')
     if not url.endswith("/chat/completions"):
         url += "/chat/completions" if url.endswith("/v1") else "/v1/chat/completions"
     try:
@@ -5505,6 +6251,16 @@ def liked_sample(k: int = 40) -> list[str]:
 ASK_USAGE = 'usage: ytm ask "<request>" [--n 25] [--queue] [--dry] [--json] [--like-me] [--save "Name" [--yes]]'
 
 
+def ask_tracks(cfg: dict, request: str, n: int = 20, liked: list[str] | None = None) -> tuple[str, list[dict], list[dict]]:
+    """The code path of `ytm ask`, shared with the viewer: the AI gateway makes a playlist, YouTube Music search resolves it.
+    Returns (title, found hits, missed suggestions)."""
+    title, wanted = ai_playlist(cfg, request, n, liked)
+    found, missed = resolve_suggestions(wanted)
+    if not found:
+        raise YtmError(f"none of the {len(wanted)} suggested songs were found on YouTube Music")
+    return title, found, missed
+
+
 def cmd_ask(rest: list[str]) -> int:
     dry, rest = take_flag(rest, "--dry")
     queue, rest = take_flag(rest, "--queue")
@@ -5529,10 +6285,8 @@ def cmd_ask(rest: list[str]) -> int:
     if like:
         liked = liked_sample()
         print(f"ytm: --like-me sends {len(liked)} of your liked song titles to the configured AI endpoint", file=sys.stderr)
-    title, wanted = ai_playlist(cfg, request, n, liked)
-    found, missed = resolve_suggestions(wanted)
-    if not found:
-        raise YtmError(f"none of the {len(wanted)} suggested songs were found on YouTube Music")
+    title, found, missed = ask_tracks(cfg, request, n, liked)
+    wanted = found + missed
     if missed:
         print(f"ytm: {len(missed)} of {len(wanted)} suggested songs were not found on YouTube Music and were skipped", file=sys.stderr)
     remember_search("ask: " + request, [dict(h) for h in found])
@@ -5604,7 +6358,12 @@ VIEWER
   ytm view [--mono]                    full-screen ASCII art, progress, level bars, queue, search (alias: viz); ? shows the keys
   ytm view <device>                    watch and control another device's session (D switches devices inside the viewer)
 
-SETTINGS
+SETTINGS (everything can be set from the command line; no file needs editing)
+  ytm config                           every setting with its value and where it comes from (--json, or tab separated in a pipe)
+  ytm config get <key> | set <key> <value> | unset <key> | edit | path [--all]       keys: autoplay history scrobble art_brightness
+                                       art_contrast yield device.name sync.url sync.token ai.url ai.model ai.* jam.relay jam.vote jam.latency
+  ytm ai setup [--from-env]            set up the AI gateway for ytm ask (asks for url, model and the token, hidden); ytm ai status | test | off
+  ytm sync setup --url <address> [--device NAME] [--token-file F]      join your devices' sync service; ytm sync status | off
   ytm doctor            self-check of this machine (tools, audio output, player, sync service, publisher, yield)
   ytm yield [on|off]    pause when another of your sessions starts playing
   ytm autoplay [on|off] keep going with related tracks when the queue runs out
@@ -5618,7 +6377,7 @@ ALIASES = {"shuf": "shuffle", "shuff": "shuffle", "mv": "move", "skip": "next", 
 KNOWN = ["play", "queue", "search", "pause", "resume", "toggle", "next", "prev", "stop", "seek", "vol", "status", "list", "login", "lib",
          "playlists", "play-playlist", "playlist", "liked", "devices", "take", "send", "yield", "autoplay", "view", "help", "ff", "rw",
          "restart", "jump", "remove", "clear", "doctor", "p", "clip", "paste", "shuffle", "unshuffle", "shuf", "shuff", "move", "mv", "next-up", "skip", "back", "previous", "np", "now", "q", "pl", "viz", "library", "pause-all", "resume-all",
-         "ask", "mix", "history", "recap", "scrobble"]
+         "ask", "mix", "history", "recap", "scrobble", "config", "ai", "sync"]
 
 
 def cmd_play_queue(cmd: str, rest: list[str]) -> int:
@@ -5988,6 +6747,8 @@ def dispatch(argv: list[str]) -> int:
         return sync_cmd(lambda r: cmd_toggle_config(r, "autoplay", "keep playing related tracks when the queue runs out"), argv)
     if cmd == "view":
         return cmd_view(rest)
+    if cmd in ("config", "ai", "sync"):
+        return {"config": cmd_config, "ai": cmd_ai, "sync": cmd_sync}[cmd](rest)
     if cmd == "doctor":
         return cmd_doctor(rest)
     if cmd in ("clip", "paste"):

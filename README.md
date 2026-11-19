@@ -88,6 +88,7 @@ and talks to mpv over a named pipe (`\\.\pipe\ytm-mpv`).
     ytm yield [on|off]                pause when another session of yours starts playing (default on)
     ytm play | ytm p                  with no argument: resume, or start the loaded queue, or point at another device's session
     ytm doctor                        self-check of this machine
+    ytm config | ai | sync            settings from the command line, see "Settings" below
     ytm ask | mix | history | recap | scrobble     see the sections below
 
 Links work for play and queue: `watch?v=` (with an optional `list=` and `&t=` start time), `youtu.be/...`, `playlist?list=` (playlists,
@@ -280,6 +281,37 @@ is excluded by its bus name. This feature needs flowlink's `mediactl.py` (set `Y
   headphone buttons, the KDE and GNOME media widgets and `playerctl` control it. With no session bus (an ssh login, a server) it is skipped silently.
 - Windows: mpv's built in `--media-controls` (System Media Transport Controls) is enabled when the mpv build supports it.
 
+## Settings
+
+Everything can be set from the command line; no file needs editing by hand. There is one config file per OS, read in this order
+(earlier wins): `YTM_CONFIG` (a full path, if set), then `~/.config/ytm/config.json` on Linux or `%APPDATA%\ytm\config.json` on
+Windows, then on Windows the legacy `%USERPROFILE%\.config\ytm\config.json`. On Windows the legacy file is merged into the default
+once (values already in the default win), kept as `config.json.migrated`, and ytm prints one notice; other files that only existed in the
+legacy folder (`sync.json`, sign-in files) are copied over. Device name and the sync service address and token live in `sync.json`
+next to it (user-only permissions); the commands below hide that.
+
+    ytm config                        every setting, its value and where it comes from (secrets masked; --json, or tab separated in a pipe)
+    ytm config get <key>              print one value (a group such as `ai` prints all its keys)
+    ytm config set <key> <value>      typed and validated (on/off, numbers with ranges, http(s) addresses); unknown keys are rejected with suggestions
+    ytm config unset <key>            back to the default
+    ytm config edit                   open the file in $VISUAL, $EDITOR or notepad (terminal only; invalid JSON is rolled back)
+    ytm config path [--all]           the file in use (and every file that is read)
+
+Keys: `autoplay`, `history`, `scrobble`, `art_brightness`, `art_contrast`, `yield`, `device.name`, `sync.url`, `sync.token`,
+`ai.url`, `ai.model`, `ai.token_file`, `ai.token_env`, `ai.url_env`, `ai.reasoning_effort`, `ai.timeout`, `jam.relay`, `jam.vote`,
+`jam.latency`. The older commands (`ytm autoplay off`, `ytm yield off`, `ytm history off`, `ytm scrobble on`, `ytm view --art-brightness`) change the same settings.
+
+    ytm ai setup [--from-env]         asks for the gateway address and model (default auto) and the token with hidden input; or give
+                                      --url, --model, --token-file <path> or --token-env <NAME>. The token goes into a file only you can
+                                      read (mode 600 on Linux, an ACL for your user on Windows) named by `ai.token_file`, never into
+                                      config.json and never printed. Then one tiny test request runs and prints ok or the exact error.
+                                      --from-env reuses ODYSSEUS_URL and ODYSSEUS_TOKEN from the environment or ~/.config/opencode/odysseus-token.env.
+    ytm ai status | test | off        show address, model and a masked token; re-run the test; remove the settings and the saved token
+    ytm sync setup --url <address> [--device NAME] [--token-file F | --token-env NAME]     join the sync service (token hidden when asked)
+    ytm sync status | off
+
+Still environment only (advanced or test knobs): `YTM_HOME`, `YTM_AUTH_DIR`, `YTM_CONFIG`, `YTM_AO` (audio output driver), `YTM_MEDIACTL`.
+
 ## The ASCII viewer
 `ytm view` draws a full screen: album art as characters (truecolor or 256 colours when available, `--mono` for plain ASCII; needs Pillow,
 otherwise a framed logo), title, artist, progress bar, volume, state, queue position, the next track (with its title), level bars, and
@@ -307,9 +339,10 @@ Panels (Tab cycles now playing, queue, search; on a wide terminal the queue sits
 screen). `?` opens a box with every key, one section per panel, in two columns on a wide terminal and scrollable (up and down) when it does not fit; the viewer stays visible, dimmed, behind it. `--mono` draws the box with plain ASCII.
 - Now playing: space pause, n next, p previous, plus and minus volume, left and right (or `<` `>`) seek 10 s, `t` take from the most recent other device, `m` start a mix from the current track (`M` adds the mix to the end of the queue).
 - Everywhere (except while typing in the search prompt): `s` shuffles the upcoming tracks on or off (the header shows `SHUFFLE`), `r` or Ctrl+L redraws the screen (re-detects the terminal, refetches the art, rereads the queue), `?` opens the key help.
-- Queue: up and down (or j and k) select, Enter jumps, `d` or Delete removes, `K` and `J` (or Shift+up and down) move the item, `m` starts a mix from the highlighted track (replacing the upcoming queue, after a y/n when more than 10 hand-picked tracks would go; `M` adds the mix to the end instead), `c` asks `[a] after this song  [b] before this song  [u] all upcoming` with the number of tracks each would remove (the playing track is never removed). The list keeps the playing track near the top, with `more above` and `more below` lines.
+- Queue: up and down (or j and k) select, Enter jumps, `d` or Delete removes, `K` and `J` (or Shift+up and down) move the item, `m` starts a mix from the highlighted track (replacing the upcoming queue, after a y/n when more than 10 hand-picked tracks would go; `M` adds the mix to the end instead), `c` asks `[a] after this song  [b] before this song  [u] all upcoming` with the number of tracks each would remove (the playing track is never removed). The playing track is pinned on its own `now playing` line and the list under it starts with the next song, selected, so Enter plays it; played tracks stay above (the header says how many) and you can scroll up to them and jump back. On every track change the list follows again (a different track, skip or end of a song), unless you moved the selection in the last few seconds; then a `'.' or Home: jump to current` hint shows, and `.` or Home re-centres.
 - Search: `/` opens a prompt at the bottom (backspace, paste, UTF-8 and Ctrl+U work), Enter searches in the background while the player and bars keep running. In the results Enter plays now, `a` adds, `n` plays next, `m` starts a mix, Esc closes. Signed in, typing `liked` or one of your playlist names offers it as the first result.
-- Devices: `D` or F2 lists every device and what it plays; Enter views that one.
+- Ask: `a` (Now playing and Queue panels) opens an input line, type a request such as `calm piano for studying`, Enter. It runs the same code path as `ytm ask` (the configured AI gateway, then YouTube Music search to resolve each song; set it up with `ytm ai setup`) in the background, shows `(thinking...)` while the rest of the viewer keeps running, then lists the tracks in the search panel: Enter plays one, `a` adds, `n` plays next, `m` mix, `P` plays all, `A` adds all to the queue, Esc cancels or closes. Errors show as one line. It works on a remote device's view too (the tracks are sent to it).
+- Devices: `D` or F2 lists every device and what it plays, sorted playing first (most recently active first), then paused, taken, stopped and offline; playing rows have a green play symbol and bright text, paused a dim pause symbol, offline are greyed, each with title, artist and position, and this machine is tagged `(this machine)`. The selection starts on the first playing device that is not this machine; Enter views it.
 
 State words: a session that another device took shows `TAKEN by <device>` (and `v` follows it there, `t` takes it back); one the yield
 rule paused shows `YIELDED to <device>`; `PAUSED` is only a pause you made. `ytm status` and `ytm devices` use the same words, and

@@ -1,7 +1,9 @@
 """The renderer: frames composed into a cell grid, drawn by diff, checked with a tiny terminal emulator (python3 -m unittest discover tests)."""
 import re
 import sys
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -164,6 +166,152 @@ class RenderTests(unittest.TestCase):
         screen.apply(ytm.paint_grid(None, grid, 80))
         screen.apply("\x1b[2J")
         self.assertEqual(sum(len(t.strip()) for t in screen.rows_text()), 0)
+
+
+class DeviceSwitcherTests(unittest.TestCase):
+    NOW = 1000.0
+
+    def view(self):
+        V = ytm.ViewState()
+        dev = lambda **k: dict({"daemon_up": True, "state": "stopped", "queue": [{"id": "a" * 11, "title": "Song - Band"}], "index": 0, "position": 65.0,  # noqa: E731
+                                "updated": self.NOW, "played_at": 0}, **k)
+        devs = {"laptop": dev(state="paused", played_at=900), "server": dev(state="playing", played_at=950), "pc": dev(state="playing", played_at=990),
+                "tablet": dev(daemon_up=False), "phone": dev(state="paused", taken_by="pc", played_at=800), "me": dev()}
+        V.all = (self.NOW, devs, "me", [], time.time())
+        return V
+
+    def rows(self):
+        with mock.patch.object(ytm, "daemon_alive", lambda: True), \
+                mock.patch.object(ytm, "local_state", lambda: {"status": "playing", "title": "Mine - Me", "position": 5}):
+            return ytm.device_rows(self.view())
+
+    def test_order_and_default_selection(self):
+        rows = self.rows()
+        self.assertEqual([r["state"] for r in rows], ["playing", "playing", "playing", "paused", "taken", "offline"])
+        order = [r["name"] for r in rows]
+        self.assertEqual(order[0], "this machine")                                   # playing here counts as most recent
+        self.assertEqual(order[1:3], ["pc", "server"])                              # most recently active first
+        self.assertEqual(order[3:], ["laptop", "phone", "tablet"])                  # paused, taken, offline
+        self.assertEqual(rows[ytm.default_dev_sel(rows)]["name"], "pc")             # first playing device that is not this machine
+
+    def test_default_selection_without_playing_devices(self):
+        rows = [{"me": True, "state": "stopped", "name": "this machine"}, {"me": False, "state": "paused", "name": "a"}]
+        self.assertEqual(ytm.default_dev_sel(rows), 1)
+
+    def test_drawn_selected_playing_row_in_every_size(self):
+        for cols, rws in ((80, 24), (120, 40)):
+            rows = self.rows()
+            d = state("now", cols, rws)
+            d.update(panel="devices", devices=rows, dsel=ytm.default_dev_sel(rows))
+            frame = ytm.build_frame(cols, rws, d, None, [0.5] * 20, True)
+            grid, _aw = ytm.compose(cols, rws, frame)
+            ytm.overlays(grid, d, True)
+            text = grid_text(grid)
+            sel = [i for i, row in enumerate(grid) if any("\x1b[7m" in st for st, _c in row[2:cols - 2])]
+            self.assertEqual(len(sel), 1, (cols, rws))
+            self.assertIn("pc", text[sel[0]])
+            self.assertIn("\u25b6", text[sel[0]])
+            self.assertIn("1:05", text[sel[0]])
+            self.assertIn("Song", text[sel[0]])
+            self.assertIn("Band", text[sel[0]])
+            joined = "\n".join(text)
+            self.assertIn("(this machine)", joined)
+            # playing rows carry a green symbol and bold text; the offline row is dim
+            styled = {t: row for t, row in zip(text, grid)}
+            srv = next(r for t, r in styled.items() if "server" in t)
+            self.assertTrue(any("\x1b[32m" in st for st, ch in srv if ch == "\u25b6"))
+            off = next(r for t, r in styled.items() if "tablet" in t)
+            at = "".join(ch for _s, ch in off).index("tablet")
+            self.assertIn("\x1b[2m", off[at][0])
+            self.assertTrue(text.index(next(t for t in text if "server" in t)) < text.index(next(t for t in text if "laptop" in t)) < text.index(next(t for t in text if "tablet" in t)))
+
+    def test_selection_follows_until_a_key_moves_it(self):
+        V = self.view()
+        hooks = {"dev_rows": lambda: self.rows(), "refresh": lambda: None}
+        ytm.view_key(V, "D", lambda *a, **k: None, hooks)
+        self.assertEqual(self.rows()[V.dsel]["name"], "pc")
+        self.assertTrue(V.dsel_auto)
+        ytm.view_key(V, "DOWN", lambda *a, **k: None, hooks)
+        self.assertFalse(V.dsel_auto)
+
+
+def qrows(cur, n=141):
+    return [{"n": i + 1, "id": f"{i:011d}", "title": f"Song {i}", "artist": "Band", "duration": "3:00", "current": i == cur, "mix": False, "radio": False,
+             "source": ""} for i in range(n)]
+
+
+class QueueFollowTests(unittest.TestCase):
+    def frame(self, V, rows, cols, rws):
+        d = state("queue", cols, rws)
+        d.update(queue=rows, panel="queue", qsel=V.qsel, qauto=V.qauto, qhint=not V.qauto, qstart=V.qstart)
+        aw, ah = ytm.art_dims(cols, rws, "queue")
+        frame = ytm.build_frame(cols, rws, d, ["A" * aw] * ah if aw else None, [0.5] * 20, True)
+        grid, _ = ytm.compose(cols, rws, frame)
+        ytm.overlays(grid, d, True)
+        V.qstart = d["qstart"]
+        return grid_text(grid), grid
+
+    def top_rows(self, text):
+        i = next(i for i, t in enumerate(text) if "now playing:" in t)
+        return i, [t for t in text[i + 1:] if re.search(r"\d+ Song \d+", t)]
+
+    def test_next_song_is_at_the_top_after_every_track_change(self):
+        for cols, rws in ((80, 24), (120, 40)):
+            V = ytm.ViewState()
+            V.panel = "queue"
+            for cur in (2, 3, 4, 50, 51):
+                rows = qrows(cur)
+                ytm.q_follow(V, rows, 100.0 + cur)
+                text, grid = self.frame(V, rows, cols, rws)
+                i, listed = self.top_rows(text)
+                self.assertIn(f"Song {cur}", text[i], (cols, rws, cur))              # the current track is pinned on its own line
+                self.assertRegex(listed[0], rf"\b{cur + 2} Song {cur + 1}\b", (cols, rws, cur))   # then the next song is the top row
+                self.assertEqual(V.qsel, cur + 1)
+                cells = grid[i + 1]                                                     # and it is the selected (reverse video) row
+                self.assertTrue(any("\x1b[7m" in st for st, _c in cells[:cols - 2]))
+                self.assertIn(f"{cur} played above", "\n".join(text))
+
+    def test_played_tracks_stay_and_scrolling_up_reaches_them(self):
+        V = ytm.ViewState()
+        V.panel = "queue"
+        rows = qrows(50)
+        ytm.q_follow(V, rows, 10.0)
+        hooks = {"queue": lambda: rows, "refresh": lambda: None}
+        seen = set()
+        for _ in range(60):
+            ytm.view_key(V, "UP", lambda *a, **k: None, hooks)
+            text, _g = self.frame(V, rows, 80, 24)
+            seen.update(int(m.group(1)) for t in text for m in [re.search(r"(\d+) Song \d+", t)] if m)
+        self.assertIn(1, seen)                                                          # the very first played track was reachable
+        self.assertIn(50, seen)                                                         # and so was the one just played
+        self.assertFalse(V.qauto)
+        self.assertIn("jump to current", "\n".join(text))
+        text, _g = self.frame(V, rows, 80, 24)
+
+    def test_manual_scroll_is_not_yanked_then_dot_recentres(self):
+        V = ytm.ViewState()
+        V.panel = "queue"
+        rows = qrows(5)
+        ytm.q_follow(V, rows, 100.0)
+        hooks = {"queue": lambda: rows, "refresh": lambda: None}
+        with mock.patch.object(ytm.time, "time", lambda: 200.0):
+            ytm.view_key(V, "DOWN", lambda *a, **k: None, hooks)
+            ytm.view_key(V, "DOWN", lambda *a, **k: None, hooks)
+        sel = V.qsel
+        rows2 = qrows(6)                                           # the track changes 1 s later, inside the hold time
+        ytm.q_follow(V, rows2, 201.0)
+        self.assertEqual(V.qsel, sel)
+        self.assertFalse(V.qauto)
+        rows3 = qrows(7)                                           # after the hold the view follows again
+        ytm.q_follow(V, rows3, 200.0 + ytm.QUEUE_HOLD + 1)
+        self.assertEqual((V.qsel, V.qauto), (8, True))
+        ytm.view_key(V, "DOWN", lambda *a, **k: None, {"queue": lambda: rows3, "refresh": lambda: None})
+        ytm.view_key(V, ".", lambda *a, **k: None, {"queue": lambda: rows3, "refresh": lambda: None})
+        self.assertEqual((V.qsel, V.qauto), (8, True))
+
+    def test_home_key_is_parsed(self):
+        self.assertEqual(ytm.parse_keys(b"\x1b[H"), ["HOME"])
+        self.assertEqual(ytm.parse_keys(b"\x1b[1~"), ["HOME"])
 
 
 if __name__ == "__main__":

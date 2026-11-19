@@ -247,7 +247,7 @@ class SuggestTests(unittest.TestCase):
 class QueuePanelTests(unittest.TestCase):
     def lines(self, n, cur, sel, room=12, start=None):
         d = {"panel": "queue", "queue": [{"n": i + 1, "id": vid(i), "title": f"Song {i}", "artist": "B", "duration": "", "current": i == cur} for i in range(n)],
-             "qsel": sel}
+             "qsel": sel, "qauto": sel is None}
         if start is not None:
             d["qstart"] = start
         return ytm.panel_lines(d, 60, room, False), d
@@ -256,11 +256,11 @@ class QueuePanelTests(unittest.TestCase):
         lines, d = self.lines(141, 50, None, 12)
         text = "\n".join(lines)
         self.assertEqual(len(lines), 12)
-        self.assertIn("more above", text)
+        self.assertIn("50 played above", lines[0])                  # played tracks stay, counted in the header
+        self.assertIn("now playing: Song 50", lines[1])             # the current track is pinned on its own line
+        self.assertIn(" 52 Song 51", lines[2])                      # the next song is the top row of the list, numbers right aligned to 3 digits
+        self.assertNotIn("more above", text)
         self.assertIn("more below", text)
-        idx = next(i for i, ln in enumerate(lines) if "*" in ln)
-        self.assertLessEqual(idx, 5)                                # near the top, not the bottom
-        self.assertIn(" 51 Song 50", text)                          # numbers match "track 51/141", right aligned to 3 digits
         self.assertTrue(all(len(ln) <= 60 for ln in lines))
 
     def test_selection_stays_visible_while_scrolling(self):

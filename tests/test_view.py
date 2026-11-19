@@ -55,6 +55,14 @@ def fake_search(q, n=5):
     if q == "boom": raise OSError("down")
     return [{"id": vid(7), "title": "Found Seven", "artist": "Act", "duration": "3:00"}, {"id": vid(8), "title": "Found Eight", "artist": "Act", "duration": "2:00"}]
 ytm.search = fake_search
+import time as _t
+def fake_ask(cfg, request, n=20, liked=None):
+    _t.sleep(0.4)
+    if request == "nope": raise ytm.YtmError("ask is off until you set up an AI endpoint: run  ytm ai setup")
+    return "Calm mix", [{"id": vid(7), "title": "Found Seven", "artist": "Act", "duration": "3:00"}, {"id": vid(8), "title": "Found Eight", "artist": "Act", "duration": "2:00"}], []
+ytm.ask_tracks = fake_ask
+ytm.ai_cfg = lambda: {}
+ytm.ensure_daemon = lambda: None
 P["mix"] = []
 def fake_mix(rest):
     P["mix"].append(list(rest)); dump(); return 0
@@ -116,7 +124,7 @@ class ViewPtyTests(unittest.TestCase):
 
     def test_search_add_navigate_remove_quit(self):
         v = lambda i: "%011d" % i
-        state, text, before, after = self.run_view(["/", "alpha", "\r", "a", "\x1b", "\t", "j", "d", "q"])
+        state, text, before, after = self.run_view(["/", "alpha", "\r", "a", "\x1b", "\t", "d", "q"])
         self.assertEqual(state["q"], [v(1), v(3), v(4), v(5), v(7)])   # 7 was added, then the second item removed
         self.assertIn("Found Seven", text)
         self.assertIn("added: Found Seven", text)
@@ -124,12 +132,29 @@ class ViewPtyTests(unittest.TestCase):
 
     def test_jump_move_and_clear(self):
         v = lambda i: "%011d" % i
-        state, text, before, after = self.run_view(["\t", "j", "j", "\r", "J", "q"])
-        self.assertEqual(state["q"].index(v(3)), 3)             # selected item 3, J moved it one down
+        state, text, before, after = self.run_view(["\t", "j", "\r", "J", "q"])
+        self.assertEqual(state["q"].index(v(4)), 4)             # Enter jumped to item 3; the view followed, so the selection is the next song (4) and J moved it down
         self.assertEqual(sorted(state["q"]), [v(i) for i in range(1, 6)])
         state, text, before, after = self.run_view(["\t", "c", "n", "c", "y", "q"])      # first c cancelled with n, second confirmed
         self.assertEqual(len(state["q"]), 1)
         self.assertRestored(text, before, after)
+
+    def test_ask_shows_thinking_then_results_and_queues_all(self):
+        v = lambda i: "%011d" % i
+        state, text, before, after = self.run_view(["a", "calm piano", "\r", "\x0c", "A", "q"])
+        self.assertIn("ask the AI", text)
+        self.assertIn("thinking...", text)
+        self.assertIn("Calm mix", text)
+        self.assertIn("Found Eight", text)
+        self.assertEqual(state["q"][-2:], [v(7), v(8)])
+        self.assertRestored(text, before, after)
+
+    def test_ask_error_is_one_line_and_escape_cancels(self):
+        state, text, before, after = self.run_view(["a", "nope", "\r", "q"])
+        self.assertIn("setup", text)
+        self.assertIn("endpoint:", text)
+        state, text, before, after = self.run_view(["a", "x", "\x1b", "q"])      # Esc at the prompt cancels
+        self.assertEqual(len(state["q"]), 5)
 
     def test_search_play_next_and_error_line(self):
         v = lambda i: "%011d" % i
@@ -165,7 +190,7 @@ class ViewPtyTests(unittest.TestCase):
         self.assertEqual(state["q"][0], v(1))                       # the playing track stays first
         state, text, before, after = self.run_view(["/", "abs", "\x1b", "q"])     # s is text in the prompt
         self.assertEqual(state["q"], [v(i) for i in range(1, 6)])
-        state, text, before, after = self.run_view(["\t", "j", "m", "M", "q"])      # queue panel: m mixes from the highlighted track
+        state, text, before, after = self.run_view(["\t", "m", "M", "q"])      # queue panel: m mixes from the highlighted track
         self.assertEqual(state["mix"], [[v(2)], [v(2), "--append"]])
         state, text, before, after = self.run_view(["m", "q"])                       # now playing: mix from the current track
         self.assertEqual(state["mix"], [[]])
