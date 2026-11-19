@@ -64,6 +64,9 @@ class BridgeEndToEnd(unittest.TestCase):
         shutil.rmtree(cls.relay_state, ignore_errors=True)
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
+    def setUp(self):
+        self.played["pos"] = 12.0          # each test starts from the same host position (tests run in name order)
+
     def wait_for(self, pred, secs=20):
         end = time.time() + secs
         while time.time() < end:
