@@ -285,6 +285,23 @@ is excluded by its bus name. This feature needs flowlink's `mediactl.py` (set `Y
   headphone buttons, the KDE and GNOME media widgets and `playerctl` control it. With no session bus (an ssh login, a server) it is skipped silently.
 - Windows: mpv's built in `--media-controls` (System Media Transport Controls) is enabled when the mpv build supports it.
 
+## Public jam: anyone with a link
+
+A public jam lets people outside your network join with a link or a QR code, with no login. It runs through a small
+Cloudflare Worker in `jam-relay/`. The relay carries only jam state (video ids, titles, positions, the queue and requests).
+It never sees sync tokens or commands, and the host's AI token never leaves the host.
+
+**Not deployed yet.** These are the steps for you to approve and run. ytm does not deploy anything itself.
+
+1. Once: create a free Cloudflare account, then run `npx wrangler login` inside `jam-relay/`.
+2. Optional: set your own hostname in `jam-relay/wrangler.toml` (uncomment the `routes` line, then fill it in).
+3. In `jam-relay/`: `npm ci`, then `npx wrangler deploy`. The command prints the worker's address.
+4. On each machine that hosts public jams: `ytm config set jam.relay <that address>`.
+5. Check it: `ytm jam start --public` prints a join link and a QR code. `ytm jam end` stops it.
+
+Limits built in: a room ends after 4 hours without activity, or when the host has been offline for 15 minutes,
+rooms can be created 10 times per address per hour, and each guest and room has request limits.
+
 ## Settings
 
 Everything can be set from the command line; no file needs editing by hand. There is one config file per OS, read in this order

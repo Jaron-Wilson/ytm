@@ -100,7 +100,7 @@ Easiest way: press `J` in `ytm view` and use the keys shown in the panel (no typ
 The commands below do the same thing from a terminal.
 
 **Hosting from the viewer:** press `J`, then `S`. Choose `1` for a local jam (your own devices, over your private network)
-or `2` for a public jam. A public jam is not built yet: `2` says so and does not start. Local jams work now.
+or `2` for a public jam. A public jam needs the relay set up once (README, "Public jam"); without it `2` says so and does not start.
 Once you host, the top of the panel shows the jam name, the join code and who is in it. `R` renames the jam,
 `E` stops hosting, and `O` opens Host settings, which you can also change before you start:
 
@@ -139,7 +139,21 @@ You need the sync service set up on every machine (step 8). The host must be pla
 Audio delay: if one machine's sound is late (Bluetooth is often 100 to 200 ms), set that machine's
 `ytm config set jam.latency 150`. Its player then runs that much ahead, so the sound lines up.
 
-Jam works over the private network only. Friends who are not on your network are not supported yet.
+Local jams work over the private network only, for your own devices. For friends, use a public jam (below).
+
+### Join a jam from a friend's link
+
+1. Open the link (or scan the QR code) on any phone or computer. No login and no install.
+2. Type a name and press **Request to join**. The host sees the request and accepts it.
+3. Tick **Listen along** to hear the host's song at the host's position, and **Add songs** to add your own.
+4. **Search** finds songs without a login. Press **Add** on a result to send it to the host's queue.
+5. **Ask the host** takes a mood or a request, such as "calm piano to read to". The host's computer suggests songs.
+   Nothing plays until the host approves the suggestion. Requests are limited, so wait a little between them.
+6. **Leave** ends your part. The host's jam goes on for everyone else.
+
+The host can change who may add songs, lock the queue, and remove people from the host's side. If the host ends the
+jam, the page says the jam has ended, and the link stops working.
+
 
 ## 10. Config file location and more help
 
