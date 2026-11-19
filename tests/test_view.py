@@ -230,3 +230,18 @@ class KeyParseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ArtBrightnessReset(unittest.TestCase):
+    def test_zero_resets_and_help_shows_level(self):
+        import ytm
+        calls = []
+        hooks = {"art_reset": lambda: calls.append("reset"), "redraw": lambda: None}
+        V = ytm.ViewState()
+        ytm.view_key(V, "0", lambda *a, **k: None, hooks)
+        self.assertEqual(calls, ["reset"])
+        ytm.ART_ADJ["b"] = 1.25
+        try:
+            self.assertTrue(any("now 1.25" in line for line in ytm.help_content(100, False)))
+        finally:
+            ytm.ART_ADJ["b"] = 1.0

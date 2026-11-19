@@ -3198,7 +3198,7 @@ def hint_line(panel: str, cols: int, disabled=(), color: bool = True) -> str:
 
 HELP_SECTIONS = [
     ("Everywhere", [("Space", "Play or pause"), ("+ -", "Volume up / down"), ("s", "Shuffle the upcoming tracks on / off"), ("Tab", "Next panel"), ("/", "Search"),
-                    ("D F2", "Devices"), ("a", "Ask the AI for songs (Now playing and Queue panels)"), ("r Ctrl+L", "Redraw the screen"), ("[ ]", "Art darker / brighter (saved)"), ("?", "This help"), ("q", "Quit")]),
+                    ("D F2", "Devices"), ("a", "Ask the AI for songs (Now playing and Queue panels)"), ("r Ctrl+L", "Redraw the screen"), ("[ ]", "Art darker / brighter (saved)"), ("0", "Art brightness back to the default"), ("?", "This help"), ("q", "Quit")]),
     ("Now playing", [("n p", "Next / previous track"), ("< >", "Seek 10 s back / forward"), ("Left Right", "Seek (this panel)"), ("m M", "Mix from this track (M: add it to the end)"), ("t", "Take from another device"), ("J", "Jam: who listens with you (not in the queue, where J moves down)")]),
     ("Queue", [("Up Down", "Select (or j k)"), ("Enter", "Jump to it"), ("d Del", "Remove"), (". Home", "Jump back to the current track (the list follows it by itself)"), ("K J", "Move up / down (or Shift+Up/Down)"), ("c", "Clear after / before / all upcoming"), ("m M", "Mix from the highlighted track (M: add to the end)")]),
     ("Search", [("/", "New search (Enter runs it, Esc cancels)"), ("Enter", "Play now"), ("a", "Add to the queue"), ("n", "Play next"), ("m", "Start a mix"), ("P A", "Ask answers: play all / add all to the queue"), ("Esc", "Close")]),
@@ -3208,8 +3208,19 @@ HELP_SECTIONS = [
 HELP_LINES = ["ytm view: keys (see the box)"]
 
 
+def help_sections() -> list:
+    """HELP_SECTIONS with the current art brightness shown on its row (read when the help box is drawn)."""
+    out = []
+    for title, rows in HELP_SECTIONS:
+        if title == "Everywhere":
+            rows = [(k, f"Art darker / brighter (now {ART_ADJ['b']:.2f}, saved)" if k == "[ ]" else a) for k, a in rows]
+        out.append((title, rows))
+    return out
+
+
 def help_content(width: int, color: bool) -> list[str]:
     """The help text as styled lines for a box `width` columns wide inside: sections of key | action tables, two columns when wide."""
+    sections = help_sections()
     H, R, K = ("\x1b[1m\x1b[36m", "\x1b[0m", "\x1b[1m") if color else ("", "", "")
 
     def block(title: str, rows: list, w: int) -> list[str]:
@@ -3222,8 +3233,8 @@ def help_content(width: int, color: bool) -> list[str]:
         return out
     if width >= 104:
         cw_ = (width - 3) // 2
-        left = block(*HELP_SECTIONS[0], cw_) + [""] + block(*HELP_SECTIONS[2], cw_) + [""] + block(*HELP_SECTIONS[4], cw_)
-        right = block(*HELP_SECTIONS[1], cw_) + [""] + block(*HELP_SECTIONS[3], cw_) + [""] + block(*HELP_SECTIONS[5], cw_)
+        left = block(*sections[0], cw_) + [""] + block(*sections[2], cw_) + [""] + block(*sections[4], cw_)
+        right = block(*sections[1], cw_) + [""] + block(*sections[3], cw_) + [""] + block(*sections[5], cw_)
         n = max(len(left), len(right))
         left += [""] * (n - len(left))
         right += [""] * (n - len(right))
@@ -3233,7 +3244,7 @@ def help_content(width: int, color: bool) -> list[str]:
             lines.append(a + " " * max(1, cw_ + 3 - vis) + b)
         return lines
     lines: list[str] = []
-    for sec in HELP_SECTIONS:
+    for sec in sections:
         lines += block(*sec, width) + [""]
     return lines[:-1]
 
@@ -4050,6 +4061,9 @@ def view_key(V: ViewState, k: str, act, hooks: dict) -> bool:
     if k in ("[", "]") and V.input is None:
         hooks["art"](-0.1 if k == "[" else 0.1)
         return False
+    if k == "0" and V.input is None:
+        hooks["art_reset"]()
+        return False
     if k in ("D", "F2"):
         V.panel, V.dsel, V.dsel_auto = "devices", default_dev_sel(hooks["dev_rows"]()), True
         hooks["refresh"]()
@@ -4434,8 +4448,16 @@ def cmd_view(rest: list[str]) -> int:
             pass
         V.say(f"art brightness {ART_ADJ['b']:.1f} (saved)")
 
+    def hook_art_reset() -> None:
+        ART_ADJ["b"] = 1.0
+        try:
+            cfg_set("art_brightness", 1.0)
+        except OSError:
+            pass
+        V.say("art brightness reset to 1.00 (saved)")
+
     cur_rows: list[dict] = []
-    hooks = {"search": start_search, "ask": start_ask, "playall": hook_playall, "take": hook_take, "taken_view": hook_taken_view, "view": hook_view, "mix": hook_mix, "mix_current": hook_mix_current, "play_account": hook_account,
+    hooks = {"art_reset": hook_art_reset, "search": start_search, "ask": start_ask, "playall": hook_playall, "take": hook_take, "taken_view": hook_taken_view, "view": hook_view, "mix": hook_mix, "mix_current": hook_mix_current, "play_account": hook_account,
              "queue": lambda: cur_rows, "dev_rows": lambda: device_rows(V), "refresh": refresh_all, "redraw": lambda: setattr(V, "redraw", True), "art": hook_art,
              "jam": jam_box_lines}
     try:
