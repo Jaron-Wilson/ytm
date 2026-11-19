@@ -31,6 +31,14 @@ class RelayError(Exception):
     pass
 
 
+class RelayBusy(RelayError):
+    """The relay answered 429: wait retry_after seconds before the next try."""
+
+    def __init__(self, msg: str, retry_after: float = 60.0) -> None:
+        super().__init__(msg)
+        self.retry_after = retry_after
+
+
 class RelayClosed(RelayError):
     """The relay closed the socket (with the code and the reason it gave, when it gave one)."""
 
@@ -73,6 +81,9 @@ class WS:
                 raise RelayError("the relay sent a too long handshake")
         head, self.buf = head.split(b"\r\n\r\n", 1)
         status = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+        if " 429 " in status:
+            m = re.search(r"(?im)^retry-after:\s*(\d+)", head.decode("latin-1", "replace"))
+            raise RelayBusy("the relay refused the connection (429 Too Many Requests)", min(600.0, float(m.group(1)) if m else 60.0))
         if " 101 " not in status:
             raise RelayError(f"the relay refused the connection ({status.split(' ', 1)[-1][:60]})")
         want = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()

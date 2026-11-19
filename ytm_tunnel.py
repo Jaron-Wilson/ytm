@@ -792,10 +792,11 @@ class _Handler(BaseHTTPRequestHandler):
     # the address of the visitor: behind the tunnel every socket comes from loopback and cloudflared names the real client
     def client_ip(self) -> str:
         peer = self.client_address[0]
-        if peer in ("127.0.0.1", "::1"):
-            fwd = (self.headers.get("Cf-Connecting-Ip") or "").strip()[:64]
-            if fwd and re.match(r"^[0-9A-Fa-f:.]+$", fwd):
-                return fwd
+        if peer in ("127.0.0.1", "::1"):          # only the local cloudflared is believed; anyone else's header is ignored
+            for name in ("Cf-Connecting-Ip", "X-Forwarded-For"):
+                fwd = (self.headers.get(name) or "").split(",")[0].strip()[:64]
+                if fwd and re.match(r"^[0-9A-Fa-f:.]+$", fwd):
+                    return fwd
         return peer
 
     def _reply(self, status: int, body: bytes, ctype: str = "application/json", extra: dict | None = None) -> None:
@@ -812,7 +813,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _err(self, status: int, msg: str) -> None:
-        self._reply(status, json.dumps({"error": msg}).encode())
+        self._reply(status, json.dumps({"error": msg}).encode(), "application/json", {"Retry-After": "60"} if status == 429 else None)
 
     def _bad_request_guard(self) -> bool:
         """Count requests for things that do not exist; a visitor probing for room codes gets cut off."""

@@ -3918,6 +3918,7 @@ def relay_guest_thread(props: dict) -> None:
     ends (and gives back this player's own queue, paused) when the host ends the room, declines or kicks, or `ytm jam leave` runs."""
     import ytm_relay
     fails = 0
+    gone_since = 0.0
     joined_code = ""
     while True:
         cfg = relay_guest_cfg()
@@ -3943,10 +3944,22 @@ def relay_guest_thread(props: dict) -> None:
         except ytm_relay.RelayError as exc:
             fails += 1
             relay_guest_status(state="connecting", code=code, error=str(exc)[:120])
-            dlog(f"relay guest: cannot reach the room ({exc}); retrying")
-            time.sleep(min(30, 3 * 2 ** min(fails, 3)))
+            gone_since = gone_since or time.time()
+            if time.time() - gone_since > 600 and fails >= 5:      # ten minutes of nothing: the room is gone; do not retry for ever
+                dlog(f"relay guest: the room {code} has been unreachable for 10 minutes ({exc}); leaving it")
+                relay_guest_set(None)
+                relay_guest_status(state="ended", code=code)
+                gone_since = 0.0
+                fails = 0
+                continue
+            wait = min(30, 3 * 2 ** min(fails, 3))
+            if isinstance(exc, ytm_relay.RelayBusy):
+                wait = max(wait, exc.retry_after)
+            dlog(f"relay guest: cannot reach the room ({exc}); retrying in {wait:.0f} s")
+            time.sleep(wait)
             continue
         fails = 0
+        gone_since = 0.0
         end_reason = ""
         try:
             relay_guest_status(state="pending", code=code)
@@ -4091,8 +4104,17 @@ def cmd_jam_join_link(text: str) -> int:
     host = relay_host_cfg()
     if host and host.get("code") == code:
         raise YtmError("this machine hosts that jam; others join with the link " + relay_join_link(code))
-    if relay_guest_cfg():
-        raise YtmError("this machine is already in a public jam (ytm jam leave first)")
+    old = relay_guest_cfg()
+    if old:
+        stt = load_json(RELAY_GUEST_STATUS) or {}
+        age = time.time() - float(stt.get("updated") or 0)
+        live = daemon_alive() and ((stt.get("state") == "joined" and age < 60) or (stt.get("state") == "pending" and age < 300))
+        if live:
+            raise YtmError("this machine is already in a public jam (ytm jam leave first)")
+        why = "its player is not running" if not daemon_alive() else "it is not connected to the room"
+        print(f"you were in jam {old.get('code')}, but {why} (the jam ended or the link is dead); that is forgotten, joining the new one", flush=True)
+        relay_guest_set(None)
+        RELAY_GUEST_STATUS.unlink(missing_ok=True)
     cfg = sync_cfg()
     name = (cfg or {}).get("device") or socket.gethostname().split(".")[0] or "guest"
     RELAY_GUEST_STATUS.unlink(missing_ok=True)
