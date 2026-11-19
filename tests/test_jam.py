@@ -519,13 +519,20 @@ class TwoClients(unittest.TestCase):
                 fake["seeks"].append(cmd)
                 fake["pos"] = cmd[1]
             return None
-        self.ytm.ipc = ipc
+        speeds = []
+
+        def ipc2(cmd, *a, **k):
+            if cmd[0] == "set_property" and cmd[1] == "speed":
+                speeds.append(cmd[2])
+            return ipc(cmd, *a, **k)
+        self.ytm.ipc = ipc2
         self.ytm.jam_local = lambda props: {"queue": [{"id": VID, "title": "Moon"}], "index": 0, "state": "playing", "pos": 112,
                                             "dur": 200, "title": "", "vid": VID}
         self.ytm.JAM["offset"] = 0.0
         self.ytm.jam_follow(view, {})
         self.assertEqual(len(fake["seeks"]), 1)
         self.assertLess(abs(fake["pos"] - 87.0), 1.0)
+        self.assertEqual(speeds, [1.0])                      # a seek never sets the speed to the position
 
     def test_small_drift_is_nudged_not_seeked(self):
         hub = Hub()

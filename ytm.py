@@ -2189,9 +2189,12 @@ def jam_follow(view: dict, props: dict) -> None:
     local = float(ipc(["get_property", "time-pos"]) or 0.0)
     kind, val = ytm_jam.drift_action(local, target)
     if kind == "seek":
+        # a seek is one step: back to normal speed afterwards (val is a position here, never a speed)
         ipc(["seek", round(val, 2), "absolute"])
+        ipc(["set_property", "speed", 1.0])
         dlog(f"jam: seek to {val:.1f} (was {local:.1f})")
-    ipc(["set_property", "speed", val])
+        return
+    ipc(["set_property", "speed", val])          # "steady" 1.0 or a nudge of 3 percent
 
 
 def jam_save_own(props: dict) -> None:
