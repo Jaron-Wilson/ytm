@@ -1,0 +1,30 @@
+# Placeholders only. No account id, no secrets, no tokens live in this file.
+name = "ytm-jam-relay"
+main = "src/worker.js"
+compatibility_date = "2026-06-01"
+
+# Optional custom domain (set this to your own hostname before deploying):
+# routes = [{ pattern = "jam.example.com", custom_domain = true }]
+
+[vars]
+# A room ends after this many hours without real activity (joins, adds, votes,
+# searches, or host changes to track, play state or queue).
+JAM_IDLE_HOURS = "4"
+# A room ends when the host has been offline for this many minutes.
+JAM_HOST_GRACE_MINUTES = "15"
+# How often the room alarm wakes up to check expiry, in seconds.
+JAM_ALARM_SECONDS = "600"
+# How long a disconnected guest keeps their seat for a token reconnect, in seconds.
+JAM_MEMBER_GRACE_SECONDS = "120"
+
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "Room"
+
+[[durable_objects.bindings]]
+name = "LIMITER"
+class_name = "Limiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room", "Limiter"]

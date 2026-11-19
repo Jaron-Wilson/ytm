@@ -1,0 +1,13 @@
+{
+  "name": "ytm-jam-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "test": "node --test test/relay.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.165.0"
+  }
+}
