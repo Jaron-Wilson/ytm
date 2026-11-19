@@ -27,7 +27,7 @@ if (-not (Test-Path "$d\mpv\mpv.exe")) {
 }
 
 # 3. the program and the launcher
-foreach ($f in "ytm.py", "ytm_sync.py", "ytm_external.py", "ytm_jam.py") { Copy-Item "$src\$f" "$d\$f" -Force }
+foreach ($f in "ytm.py", "ytm_sync.py", "ytm_external.py", "ytm_jam.py", "ytm_relay.py", "ytm_qr.py") { Copy-Item "$src\$f" "$d\$f" -Force }
 Set-Content -Path "$bin\ytm.cmd" -Encoding ascii -Value "@echo off`r`n`"%LOCALAPPDATA%\ytm\venv\Scripts\python.exe`" `"%LOCALAPPDATA%\ytm\ytm.py`" %*`r`n"
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (($userPath -split ';') -notcontains $bin) { [Environment]::SetEnvironmentVariable("Path", "$userPath;$bin", "User"); Write-Host "added $bin to your user PATH (open a new terminal)" }
