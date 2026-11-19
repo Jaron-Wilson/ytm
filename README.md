@@ -49,7 +49,7 @@ flowchart TB
 
 Needs `python3` (with `venv`) and `mpv`. `playerctl` is optional.
 
-    git clone <this repository> && cd ytm
+    git clone https://github.com/Jaron-Wilson/ytm.git && cd ytm
     ./install.sh
 
 This creates a venv under `~/.local/share/ytm`, installs `ytmusicapi`, `yt-dlp`, `pillow` and `dbus-next`, copies the program, and
@@ -59,6 +59,8 @@ writes a `~/.local/bin/ytm` launcher. Add `~/.local/bin` to your `PATH` if it is
 
 Needs Python 3.10 or newer on `PATH`. No administrator rights are required.
 
+    git clone https://github.com/Jaron-Wilson/ytm.git
+    cd ytm
     powershell -ExecutionPolicy Bypass -File install.ps1
 
 It creates a venv in `%LOCALAPPDATA%\ytm`, downloads the mpv Windows build from `github.com/shinchiro/mpv-winbuild-cmake` (the build

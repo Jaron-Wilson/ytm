@@ -9,13 +9,18 @@ README (`ytm help` prints it too).
 **Linux** (no root needed):
 
 1. Install mpv with your package manager, for example `sudo apt install mpv`.
-2. From the repo folder, run `sh install.sh`.
+2. Get the code and install:
+
+       git clone https://github.com/Jaron-Wilson/ytm.git && cd ytm
+       ./install.sh
+
 3. If it says to, add `~/.local/bin` to your PATH.
 
 **Windows** (no admin needed), in PowerShell from the repo folder:
 
-1. Run `powershell -ExecutionPolicy Bypass -File install.ps1`.
-2. Open a new terminal. The `ytm` command is now there.
+1. Get the code: `git clone https://github.com/Jaron-Wilson/ytm.git` and then `cd ytm`.
+2. Run `powershell -ExecutionPolicy Bypass -File install.ps1`.
+3. Open a new terminal. The `ytm` command is now there.
 
 Check that it works with `ytm doctor`. It lists what is missing.
 
