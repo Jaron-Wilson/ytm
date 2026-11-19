@@ -287,11 +287,13 @@ class JamPanelTests(unittest.TestCase):
         except ImportError:
             self.skipTest("pyte not installed")
 
-    def test_not_in_a_jam_offers_to_host_and_settings(self):
-        _state, text = self.screen_after(["J", "q"])
-        self.assertIn("[S] Host a jam from this song", text)
-        self.assertIn("[O] Host settings", text)
-        self.assertIn("ZZZ999", text)
+    def test_not_in_a_jam_says_what_to_press(self):
+        for cols in (120, 70):
+            _state, text = self.screen_after(["J", "q"], cols=cols)
+            self.assertIn("Not in a jam. Press S to start one (host),", text, cols)
+            self.assertIn("or pick a jam below and press Enter to join.", text, cols)
+            self.assertIn("[O] Host settings", text, cols)
+            self.assertIn("ZZZ999", text, cols)
 
     def test_host_flow_start_see_code_then_end(self):
         for cols in (120, 70):
@@ -305,7 +307,7 @@ class JamPanelTests(unittest.TestCase):
 
     def test_end_returns_to_the_host_line(self):
         state, text = self.screen_after(["J", "S", "1", "E", "q"], cols=120)
-        self.assertIn("[S] Host a jam from this song", text)
+        self.assertIn("Not in a jam. Press S to start one (host),", text)
         self.assertIn("Hosting stopped", text)
 
     def test_public_is_refused_when_no_relay_is_set_up(self):

@@ -2566,8 +2566,9 @@ def jam_panel_lines(V, me: str) -> dict:
     elif role == "pending":
         lines.append(f'Waiting: asked to join {v.get("code")} on "{v.get("host")}"; the host accepts or declines.')
     else:
-        lines.append("[S] Host a jam from this song (local or public)")
-        lines.append("Not in a jam. Pick an open jam below and press Enter, or host one.")
+        # two lines, so the whole sentence also fits the narrow box (about 62 columns inside)
+        lines.append("Not in a jam. Press S to start one (host),")
+        lines.append("or pick a jam below and press Enter to join.")
     if role in ("host", "member"):
         st = v.get("state") or {}
         if st.get("title") or st.get("vid"):
