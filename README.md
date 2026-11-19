@@ -287,19 +287,31 @@ is excluded by its bus name. This feature needs flowlink's `mediactl.py` (set `Y
 
 ## Public jam: anyone with a link
 
-A public jam lets people outside your network join with a link or a QR code, with no login. It runs through a small
-Cloudflare Worker in `jam-relay/`. The relay carries only jam state (video ids, titles, positions, the queue and requests).
-It never sees sync tokens or commands, and the host's AI token never leaves the host.
+A public jam lets people outside your network join with a link or a QR code, with no login. By default there is nothing to
+deploy: `ytm jam start --public` starts a small relay on your own machine (bound to 127.0.0.1 on a random port) and opens a
+Cloudflare quick tunnel to it. The link looks like `https://<random words>.trycloudflare.com/r/<room code>`. It needs no account,
+and it dies with the process: it stops when you run `ytm jam end`, when the host quits, or after 30 minutes with nothing happening.
 
-**Not deployed yet.** These are the steps for you to approve and run. ytm does not deploy anything itself.
+Needs `cloudflared` (from PATH, or a copy in the ytm folder; ytm never downloads it). Windows: `winget install Cloudflare.cloudflared`.
+Linux: the cloudflared package. `ytm doctor` says whether it is found. The URL and the QR code show in the terminal and in the
+viewer's Jam panel (`J`, then `I` for the QR).
+
+What the relay carries is jam state only: video ids, titles, positions, the queue, names, adds and searches. It never sees your
+sync token or any command, and the AI token stays on the host. Guests can listen, ask for songs and search; you approve joins
+(`ytm jam accept`) and adds (`ytm jam approve-add`), and guest AI requests are answered on your machine only with your approval.
+Safety limits: random 12 character room code in the path, a guest cap (10 by default), per address and per guest rate limits,
+size limits on every request and message, nothing is served except the guest page and the jam endpoints, and the relay listens on
+127.0.0.1 only. The tunnel runs with its own empty config, so an existing `~/.cloudflared/config.yml` is neither read nor changed.
+
+Optional: your own Worker relay (a fixed address, no tunnel). These steps are for you to approve and run; ytm does not deploy anything.
+When `jam.relay` is set, it is used instead of the tunnel.
 
 1. Once: create a free Cloudflare account, then run `npx wrangler login` inside `jam-relay/`.
 2. Optional: set your own hostname in `jam-relay/wrangler.toml` (uncomment the `routes` line, then fill it in).
 3. In `jam-relay/`: `npm ci`, then `npx wrangler deploy`. The command prints the worker's address.
-4. On each machine that hosts public jams: `ytm config set jam.relay <that address>`.
-5. Check it: `ytm jam start --public` prints a join link and a QR code. `ytm jam end` stops it.
+4. On each machine that hosts public jams: `ytm config set jam.relay <that address>`. (`ytm config unset jam.relay` goes back to the tunnel.)
 
-Limits built in: a room ends after 4 hours without activity, or when the host has been offline for 15 minutes,
+Worker limits: a room ends after 4 hours without activity, or when the host has been offline for 15 minutes,
 rooms can be created 10 times per address per hour, and each guest and room has request limits.
 
 ## Settings

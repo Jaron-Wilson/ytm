@@ -100,7 +100,8 @@ Easiest way: press `J` in `ytm view` and use the keys shown in the panel (no typ
 The commands below do the same thing from a terminal.
 
 **Hosting from the viewer:** press `J`, then `S`. Choose `1` for a local jam (your own devices, over your private network)
-or `2` for a public jam. A public jam needs the relay set up once (README, "Public jam"); without it `2` says so and does not start.
+or `2` for a public jam. A public jam needs `cloudflared` installed (Windows: `winget install Cloudflare.cloudflared`); without it `2` says so and does not start.
+Nothing else to set up: the link is temporary and stops when you end the jam.
 Once you host, the top of the panel shows the jam name, the join code and who is in it. `R` renames the jam,
 `E` stops hosting, and `O` opens Host settings, which you can also change before you start:
 
@@ -140,6 +141,15 @@ Audio delay: if one machine's sound is late (Bluetooth is often 100 to 200 ms), 
 `ytm config set jam.latency 150`. Its player then runs that much ahead, so the sound lines up.
 
 Local jams work over the private network only, for your own devices. For friends, use a public jam (below).
+
+### Start a public jam
+
+1. Install `cloudflared` once (Windows: `winget install Cloudflare.cloudflared`). `ytm doctor` shows whether it is found.
+2. Run `ytm jam start --public`, or press `J`, `S`, `2` in `ytm view`. ytm prints a link such as
+   `https://some-random-words.trycloudflare.com/r/<code>` and a QR code (in the viewer press `I` for the QR).
+3. Send the link to your friends. When someone asks to join, accept with `ytm jam accept <name>` (or Y in the Jam panel).
+4. The link is temporary. It stops when you run `ytm jam end`, when you quit ytm on this machine, or after 30 minutes
+   with nothing happening. Next time you start a new jam you get a new link.
 
 ### Join a jam from a friend's link
 

@@ -59,6 +59,7 @@ from urllib.parse import quote
 import ytm_jam
 import ytm_relay
 import ytm_qr
+import ytm_tunnel
 
 VERSION = "0.2.0"
 WIN = os.name == "nt"
@@ -2394,9 +2395,12 @@ def jam_setting_values(V) -> dict:
 
 
 def jam_public_check() -> None:
-    """A public jam (anyone with the link, through the relay) needs a relay address (ytm config set jam.relay <address>)."""
-    if not relay_base():
-        raise YtmError("Public jam: not set up yet (no relay address: ytm config set jam.relay <address>). Local jam works now.")
+    """A public jam (anyone with the link) runs through a temporary Cloudflare quick tunnel by default (needs cloudflared), or
+    through your own Worker relay when jam.relay is set."""
+    if relay_base():
+        return
+    if not ytm_tunnel.find_cloudflared():
+        raise YtmError("Public jam: " + ytm_tunnel.install_hint() + ". A local jam works now.")
 
 
 def jam_quiet_refresh(V) -> None:
@@ -2605,7 +2609,7 @@ def jam_panel_lines(V, me: str) -> dict:
     if V.jam_mode == "start":
         lines.append("Start a jam. Which kind?")
         lines.append("1  Local jam: your own devices over your private network (Enter does this)")
-        lines.append("2  Public jam: anyone with the link, through the relay")
+        lines.append("2  Public jam: anyone with the link (temporary link, nothing to set up)")
         lines.append("Esc goes back")
         if V.jam_msg:
             lines.append(V.jam_msg)
@@ -2711,6 +2715,8 @@ def cmd_jam(rest: list[str]) -> int:
             print(relay_qr_text(room["code"]))
             print("Scan the code with a phone camera to open the join page.")
             print("anyone with the link can listen and ask for songs; you approve adds (ytm jam approve-add) and joins (ytm jam accept)")
+            if (relay_host_cfg() or {}).get("tunnel_pid"):
+                print("the link is temporary: it stops when you run ytm jam end, when ytm quits here, or after 30 minutes with nothing happening")
             return 0
         vote = int(50 if v is None else v)
         view = post("start", {"vote": vote})
@@ -2815,19 +2821,82 @@ def relay_host_cfg() -> dict | None:
     """The room this machine hosts: {url, code, secret}. The secret is the host's bearer token for the relay; it lives in
     sync.json (mode 600) and is never printed."""
     v = read_sync_raw().get("relay_host")
-    return v if isinstance(v, dict) and v.get("code") and v.get("secret") and v.get("url") else None
+    if not (isinstance(v, dict) and v.get("code") and v.get("secret") and v.get("url")):
+        return None
+    if v.get("tunnel_pid") and not _pid_alive(int(v["tunnel_pid"])):     # the temporary tunnel is gone, so is the jam
+        raw = read_sync_raw()
+        raw.pop("relay_host", None)
+        write_sync_raw(raw)
+        RELAY_STATUS.unlink(missing_ok=True)
+        return None
+    return v
 
 
 def relay_start(vote: int = 50) -> dict:
     """Make a public room on the relay and remember it as this machine's room. Returns the room (code, settings)."""
     base = relay_base()
     if not base:
-        raise YtmError("Public jam: not set up yet (no relay address: ytm config set jam.relay <address>)")
+        return tunnel_start(vote)
     room = ytm_relay.create_room(base, {"approval": True, "add": True, "listen": True, "vote": vote, "max": 10, "locked": False})
     raw = read_sync_raw()
     raw["relay_host"] = {"url": base, "code": room["code"], "secret": room["secret"]}
     write_sync_raw(raw)
     return room
+
+
+TUNNEL_STATUS = RUN / "jam-tunnel.json"     # progress of the tunnel process: {state, url, port, pid, error}
+
+
+def tunnel_start(vote: int = 50) -> dict:
+    """The default public jam: a relay on this machine (127.0.0.1, random port) behind a Cloudflare quick tunnel. Both live in one
+    detached process that ends with the jam. The room's secret goes to that process on stdin and into sync.json, never to a command line."""
+    if relay_host_cfg():
+        raise YtmError("a public jam is already running here (ytm jam end stops it)")
+    if not ytm_tunnel.find_cloudflared():
+        raise YtmError(ytm_tunnel.install_hint())
+    RUN.mkdir(parents=True, exist_ok=True)
+    TUNNEL_STATUS.unlink(missing_ok=True)
+    code, secret = ytm_tunnel.new_code(), ytm_tunnel.new_secret()
+    spec = json.dumps({"code": code, "secret": secret,
+                       "settings": {"approval": True, "add": True, "listen": True, "vote": max(1, min(100, vote)), "max": 10, "locked": False}})
+    log = open(LOG, "ab")
+    kw: dict = {"creationflags": 0x8 | 0x200 | 0x08000000} if WIN else {"start_new_session": True}
+    exe = sys.executable
+    if WIN and Path(exe).with_name("pythonw.exe").is_file():
+        exe = str(Path(exe).with_name("pythonw.exe"))
+    proc = subprocess.Popen([exe, os.path.abspath(__file__), "_jamtunnel", str(TUNNEL_STATUS)], env=tool_env(), stdin=subprocess.PIPE,
+                            stdout=log, stderr=log, close_fds=True, **kw)
+    try:
+        proc.stdin.write(spec.encode())
+        proc.stdin.close()
+    except OSError:
+        pass
+    st: dict = {}
+    for _ in range(160):
+        time.sleep(0.25)
+        st = load_json(TUNNEL_STATUS) or {}
+        if st.get("state") in ("up", "failed", "ended") or proc.poll() is not None:
+            break
+    if st.get("state") != "up" or not st.get("url") or not st.get("port"):
+        tunnel_kill(st.get("pid") or proc.pid)
+        raise YtmError("Public jam: the tunnel did not start (" + str(st.get("error") or "no answer from cloudflared") + ")")
+    raw = read_sync_raw()
+    raw["relay_host"] = {"url": f"http://127.0.0.1:{st['port']}", "code": code, "secret": secret,
+                         "public_url": st["url"], "tunnel_pid": int(st["pid"])}
+    write_sync_raw(raw)
+    return {"code": code}
+
+
+def tunnel_kill(pid: int | None) -> None:
+    if not pid or not _pid_alive(int(pid)):
+        return
+    try:
+        if WIN:
+            subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True, timeout=10, creationflags=0x08000000)
+        else:
+            os.kill(int(pid), 15)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def relay_end() -> None:
@@ -2840,6 +2909,16 @@ def relay_end() -> None:
         link.close()
     except ytm_relay.RelayError:
         pass
+    if cfg.get("tunnel_pid"):                  # the temporary tunnel and its relay stop with the jam
+        for _ in range(20):
+            if not _pid_alive(int(cfg["tunnel_pid"])):
+                break
+            time.sleep(0.25)
+        tunnel_kill(cfg["tunnel_pid"])
+        for _ in range(40):                    # let it stop cloudflared and tidy up before anything new starts
+            if not _pid_alive(int(cfg["tunnel_pid"])):
+                break
+            time.sleep(0.25)
     raw = read_sync_raw()
     raw.pop("relay_host", None)
     write_sync_raw(raw)
@@ -2847,7 +2926,9 @@ def relay_end() -> None:
 
 
 def relay_join_link(code: str) -> str:
-    return f"{relay_base().rstrip('/')}/r/{code}"
+    cfg = relay_host_cfg()
+    base = (cfg or {}).get("public_url") or relay_base()
+    return f"{str(base).rstrip('/')}/r/{code}"
 
 
 def relay_qr_text(code: str) -> str:
@@ -5815,6 +5896,13 @@ def cmd_doctor(rest: list[str]) -> int:
             line("ok", "watched elsewhere", ", ".join(sorted(r.get("ext_devices") or [])) or "nowhere")
         except YtmError as exc:
             line("FAIL", "sync service", str(exc))
+    cf = ytm_tunnel.find_cloudflared()
+    if relay_base():
+        line("ok", "public jam", f"through your relay {relay_base()}")
+    elif cf:
+        line("ok", "cloudflared", f"{cf} (public jams use a temporary quick tunnel)")
+    else:
+        line("WARN", "cloudflared", ytm_tunnel.install_hint() + " (needed for public jams only)")
     line("ok", "yield", yield_line().split(": ", 1)[1])
     line("ok", "autoplay", "on" if autoplay_enabled() else "off")
     line("ok", "config file", str(CONFIG_FILE) + ("" if CONFIG_FILE.is_file() else " (not created yet)"))
@@ -5972,7 +6060,7 @@ CONFIG_KEYS: dict[str, tuple] = {
     "sync.url": ("sync", "url", _p_url, None, "address of the sync service (ytm sync setup)", False),
     "sync.token": ("sync", "token", _p_str, None, "secret shared with the sync service (ytm sync setup)", True),
     "yield": ("sync", "yield", _p_bool, True, "pause when another of your sessions starts playing", False),
-    "jam.relay": ("config", "jam.relay", _p_url, None, "public jam relay address (Cloudflare Worker, see README)", False),
+    "jam.relay": ("config", "jam.relay", _p_url, None, "own Cloudflare Worker relay for public jams (optional; without it public jams use a temporary quick tunnel)", False),
     "jam.vote": ("config", "jam.vote", _p_int(0, 100), 50, "jam skips: percent of the other members that must vote (0 = anyone skips at once)", False),
     "jam.latency": ("config", "jam.latency", _p_float(-2000, 2000), 0.0, "jam: this machine's audio delay in ms (e.g. 150 for Bluetooth); the player runs that much ahead", False),
 }
@@ -7709,6 +7797,8 @@ def dispatch(argv: list[str]) -> int:
         return play_bare()
     if cmd == "stop" and not daemon_alive():
         return 0
+    if cmd == "_jamtunnel":
+        return ytm_tunnel.main(rest[0] if rest else str(TUNNEL_STATUS))
     if cmd == "_daemon":
         run_daemon()
         return 0

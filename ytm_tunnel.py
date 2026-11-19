@@ -1,0 +1,1005 @@
+#!/usr/bin/env python3
+"""Public jams without a server: a small relay on the host's own machine, reached through a Cloudflare quick tunnel.
+
+Stdlib only. LocalRelay speaks the same protocol as the Worker relay in jam-relay/ (WebSocket at /api/rooms/<code>/ws, the
+guest page at /r/<code>), so ytm_relay.py's HostLink and the guest page work unchanged. It holds ONE room, made by the host
+before it starts, and nothing else: no room creation over the network, no files except the guest page.
+
+What it carries is jam state only: video ids, titles, positions, the queue, names, adds, searches and their results. The
+host's sync token and AI token never reach it. It binds 127.0.0.1 only; the only way in from outside is the tunnel that
+`cloudflared tunnel --url` opens, which dies with this process.
+
+`python ytm.py _jamtunnel <status file>` runs `main()` here: the relay, cloudflared, and a watchdog that ends everything when
+the jam ends, the host is gone for good, or nothing has happened for 30 minutes.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+CODE_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz"
+CODE_LEN = 12
+CODE_RE = re.compile(r"^[23456789abcdefghjkmnpqrstuvwxyz]{12}$")
+VID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,100}(:[0-9]{1,5})?$")
+TRY_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com")
+CTRL_RE = re.compile("[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
+DEFAULT_SETTINGS = {"listen": True, "add": True, "vote": 50, "approval": True, "max": 10, "locked": False}
+MODES = ("listen", "queue", "both")
+GUEST_FRAME_MAX = 8192
+HOST_FRAME_MAX = 65536
+MAX_QUEUE = 300
+MAX_CONNS = 60            # sockets open at once, guests and host together
+MAX_PENDING = 25
+MAX_BODY = 4096           # no request here has a body; anything announcing more than this is refused
+PENDING_TTL = 600.0
+PAGE_FILE = Path(__file__).resolve().parent / "ytm_jam_page.html"
+
+
+def clean_str(v, mx: int) -> str:
+    if not isinstance(v, str):
+        return ""
+    v = CTRL_RE.sub("", v[: mx * 4])
+    return v[:mx].strip()
+
+
+def sanitize_settings(inp, base: dict) -> dict | None:
+    out = dict(base)
+    if inp is None:
+        return out
+    if not isinstance(inp, dict):
+        return None
+    for k in ("listen", "add", "approval", "locked"):
+        if k in inp:
+            if not isinstance(inp[k], bool):
+                return None
+            out[k] = inp[k]
+    for k, (lo, hi) in {"vote": (1, 100), "max": (1, 25)}.items():
+        if k in inp:
+            n = inp[k]
+            if isinstance(n, bool) or not isinstance(n, int) or n < lo or n > hi:
+                return None
+            out[k] = n
+    return out
+
+
+def _num(v, lo, hi, dflt):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")):
+        return dflt
+    return min(hi, max(lo, v))
+
+
+def sanitize_play(p, now_ms: int, qlen: int):
+    if not isinstance(p, dict):
+        return None
+    vid = p.get("vid") if isinstance(p.get("vid"), str) and VID_RE.match(p.get("vid")) else ""
+    state = p.get("state") if p.get("state") in ("playing", "paused", "stopped") else "stopped"
+    if not vid:
+        state = "stopped"
+    t = p.get("t")
+    t = t if isinstance(t, (int, float)) and not isinstance(t, bool) and abs(t - now_ms) <= 60000 else now_ms
+    return {"vid": vid, "title": clean_str(p.get("title"), 200), "artist": clean_str(p.get("artist"), 200),
+            "pos": _num(p.get("pos"), 0, 1e5, 0), "t": t, "state": state, "dur": _num(p.get("dur"), 0, 1e5, 0),
+            "idx": int(_num(p.get("idx"), -1, max(qlen - 1, -1), -1)), "qv": int(_num(p.get("qv"), 0, 2 ** 31, 0))}
+
+
+def sanitize_queue(arr):
+    if not isinstance(arr, list):
+        return None
+    out = []
+    for e in arr[:MAX_QUEUE]:
+        if isinstance(e, dict) and isinstance(e.get("id"), str) and VID_RE.match(e["id"]):
+            out.append({"id": e["id"], "title": clean_str(e.get("title"), 200), "artist": clean_str(e.get("artist"), 200),
+                        "by": clean_str(e.get("by"), 24)})
+    return out
+
+
+def sanitize_items(arr):
+    out = []
+    if not isinstance(arr, list):
+        return out
+    for e in arr:
+        if len(out) >= 12:
+            break
+        if isinstance(e, dict) and isinstance(e.get("id"), str) and VID_RE.match(e["id"]):
+            out.append({"id": e["id"], "title": clean_str(e.get("title"), 200), "artist": clean_str(e.get("artist"), 200),
+                        "duration": int(_num(e.get("duration"), 0, 86400, 0))})
+    return out
+
+
+def needed_votes(members: int, pct: int) -> int:
+    return 0 if members <= 0 else min(members, (members * pct) // 100 + 1)
+
+
+def random_id(n: int) -> str:
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(n))
+
+
+def new_code() -> str:
+    return random_id(CODE_LEN)
+
+
+def new_secret() -> str:
+    return secrets.token_urlsafe(32)
+
+
+class Windows:
+    """Sliding window counters: hit(key, limit, seconds) is False once `limit` hits fall inside the window."""
+
+    def __init__(self) -> None:
+        self.m: dict = {}
+
+    def hit(self, key, limit: int, secs: float, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        a = self.m.setdefault(key, [])
+        while a and a[0] <= now - secs:
+            a.pop(0)
+        if len(a) >= limit:
+            return False
+        a.append(now)
+        return True
+
+    def drop(self, key) -> None:
+        self.m.pop(key, None)
+
+    def sweep(self, now: float | None = None, older: float = 3600.0) -> None:
+        now = time.monotonic() if now is None else now
+        for k in [k for k, a in self.m.items() if not a or a[-1] < now - older]:
+            self.m.pop(k, None)
+
+
+class Conn:
+    """One WebSocket from a guest or the host (server side: frames out are unmasked, frames in must be masked)."""
+
+    def __init__(self, sock: socket.socket, role: str, ip: str) -> None:
+        self.sock, self.role, self.ip = sock, role, ip
+        self.st: str | None = None      # None (no hello yet), "p" pending, "j" joined, "x" closing
+        self.id = ""
+        self.old = False
+        self.alive = True
+        self.born = time.time()
+        self.wlock = threading.Lock()
+
+    def _frame(self, op: int, payload: bytes) -> bytes:
+        n = len(payload)
+        head = bytearray([0x80 | op])
+        if n < 126:
+            head.append(n)
+        elif n < 65536:
+            head += bytes([126]) + struct.pack(">H", n)
+        else:
+            head += bytes([127]) + struct.pack(">Q", n)
+        return bytes(head) + payload
+
+    def _write(self, data: bytes) -> None:
+        if not self.alive:
+            return
+        with self.wlock:
+            try:
+                self.sock.sendall(data)
+            except OSError:
+                self.alive = False
+
+    def send(self, obj: dict) -> None:
+        self._write(self._frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8")))
+
+    def ping(self) -> None:
+        self._write(self._frame(0x9, b""))
+
+    def close(self, code: int = 1000, reason: str = "") -> None:
+        if self.alive:
+            self._write(self._frame(0x8, struct.pack(">H", code) + reason.encode("utf-8")[:100]))
+        self.alive = False
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def read_exact(self, n: int) -> bytes:
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("closed")
+            buf += chunk
+        return buf
+
+
+class LocalRelay:
+    """The relay for one room. All room state is behind one lock; sockets are served by one thread each."""
+
+    def __init__(self, code: str, secret: str, settings: dict | None = None, host: str = "127.0.0.1", port: int = 0,
+                 idle_s: float = 1800.0, host_grace_s: float = 120.0, member_grace_s: float = 120.0,
+                 page: Path | None = None, max_conns: int = MAX_CONNS) -> None:
+        if not CODE_RE.match(code):
+            raise ValueError("bad room code")
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            raise ValueError("the local relay binds loopback only")
+        s = sanitize_settings(settings, DEFAULT_SETTINGS)
+        if s is None:
+            raise ValueError("bad settings")
+        self.code = code
+        self.secret_hash = hashlib.sha256(secret.encode()).hexdigest()
+        self.settings = s
+        self.lock = threading.RLock()
+        self.win = Windows()
+        self.conns: set[Conn] = set()
+        self.members: dict[str, dict] = {}
+        self.pending: dict[str, dict] = {}
+        self.votes: list[str] = []
+        self.queue: list[dict] = []
+        self.play = self._empty_play()
+        self.v = int(time.time())
+        self.ended = threading.Event()
+        self.idle_s, self.host_grace_s, self.member_grace_s = idle_s, host_grace_s, member_grace_s
+        self.last_activity = time.time()
+        self.host_off_since: float | None = time.time()
+        self.max_conns = max_conns
+        try:
+            self.page = (page or PAGE_FILE).read_bytes()
+        except OSError:
+            self.page = b""
+        relay = self
+
+        class Handler(_Handler):
+            pass
+        Handler.relay = relay
+        self.httpd = _Server((host, port), Handler)
+        self.port = self.httpd.server_address[1]
+        self._threads: list[threading.Thread] = []
+
+    # ---- lifecycle
+    def start(self) -> None:
+        for fn, name in ((self.httpd.serve_forever, "relay-http"), (self._janitor, "relay-janitor")):
+            t = threading.Thread(target=fn, daemon=True, name=name)
+            t.start()
+            self._threads.append(t)
+
+    def stop(self) -> None:
+        """End the room (everyone gets "ended") and stop listening."""
+        self.end_room()
+        try:
+            self.httpd.shutdown()
+        except OSError:
+            pass
+        self.httpd.server_close()
+
+    def _janitor(self) -> None:
+        while not self.ended.wait(5.0):
+            self.tick()
+        # after the end nothing else to do
+
+    def tick(self, now: float | None = None) -> None:
+        """Expiry: members gone too long, stale pending requests, silent sockets, a host that never came back, an idle room."""
+        now = time.time() if now is None else now
+        with self.lock:
+            if self.ended.is_set():
+                return
+            hosts = [c for c in self.conns if c.role == "host" and c.alive]
+            if hosts:
+                self.host_off_since = None
+            elif self.host_off_since is None:
+                self.host_off_since = now
+            if not hosts and now - self.host_off_since > self.host_grace_s:
+                return self.end_room()
+            if now - self.last_activity > self.idle_s:
+                return self.end_room()
+            changed = False
+            for i, m in list(self.members.items()):
+                if m["off"] and now - m["off"] > self.member_grace_s:
+                    del self.members[i]
+                    self.win.drop("m:" + i)
+                    changed = True
+            for i, p in list(self.pending.items()):
+                if now - p["at"] > PENDING_TTL:
+                    del self.pending[i]
+                    g = self.find_guest(i)
+                    if g:
+                        g.send({"t": "denied"})
+                        self.close_quiet(g, 1000, "denied")
+                    changed = True
+            for c in list(self.conns):
+                if c.role == "guest" and c.st is None and now - c.born > 30:
+                    self.close_quiet(c, 1000, "no hello")
+            self.win.sweep()
+            if changed:
+                self.push_all()
+
+    def end_room(self) -> None:
+        with self.lock:
+            if self.ended.is_set():
+                return
+            self.ended.set()
+            for c in list(self.conns):
+                c.send({"t": "ended"})
+                c.old = True
+                c.st = "x"
+                c.close(1000, "ended")
+            self.members, self.pending, self.votes, self.queue = {}, {}, [], []
+
+    def stats(self) -> dict:
+        with self.lock:
+            return {"guests": len([c for c in self.conns if c.role == "guest" and c.st == "j" and c.alive]),
+                    "host": any(c.role == "host" and c.alive for c in self.conns), "ended": self.ended.is_set(),
+                    "idle": time.time() - self.last_activity}
+
+    # ---- helpers
+    @staticmethod
+    def _empty_play() -> dict:
+        return {"vid": "", "title": "", "artist": "", "pos": 0, "t": int(time.time() * 1000), "state": "stopped", "dur": 0,
+                "idx": -1, "qv": 0}
+
+    def touch(self) -> None:
+        self.last_activity = time.time()
+
+    def live(self, exclude: Conn | None = None):
+        host, guests = [], []
+        for c in self.conns:
+            if c is exclude or not c.alive:
+                continue
+            if c.role == "host":
+                host.append(c)
+            elif c.st == "j":
+                guests.append(c)
+        return host, guests
+
+    def find_guest(self, gid: str, exclude: Conn | None = None) -> Conn | None:
+        for c in self.conns:
+            if c is not exclude and c.alive and c.role == "guest" and c.id == gid and c.st != "x":
+                return c
+        return None
+
+    def close_quiet(self, c: Conn, code: int, reason: str) -> None:
+        c.st = "x"
+        c.close(code, reason)
+
+    def send_host(self, obj: dict) -> bool:
+        host, _ = self.live()
+        for c in host:
+            c.send(obj)
+        return bool(host)
+
+    def vote_count(self, guests) -> int:
+        ids = {c.id for c in guests}
+        return len([x for x in self.votes if x in ids])
+
+    def roster(self, to: Conn | None = None) -> None:
+        _, g = self.live()
+        frame = {"t": "roster",
+                 "members": [{"id": c.id, "name": self.members.get(c.id, {}).get("name", ""),
+                              "mode": self.members.get(c.id, {}).get("mode", "both")} for c in g],
+                 "pending": [{"id": i, "name": p["name"], "mode": p["mode"]} for i, p in self.pending.items()],
+                 "settings": self.settings,
+                 "votes": {"n": self.vote_count(g), "needed": needed_votes(len(g), self.settings["vote"])}}
+        if to:
+            to.send(frame)
+        else:
+            self.send_host(frame)
+
+    def state_frame(self, g, host_online: bool, c: Conn) -> dict:
+        s = self.settings
+        return {"t": "state", "v": self.v, "now": int(time.time() * 1000), "host_online": host_online,
+                "settings": {"listen": s["listen"], "add": s["add"], "vote": s["vote"], "locked": s["locked"]},
+                "members": [{"name": self.members.get(x.id, {}).get("name", ""), "mode": self.members.get(x.id, {}).get("mode", "both")} for x in g],
+                "play": self.play, "queue": self.queue,
+                "votes": {"n": self.vote_count(g), "needed": needed_votes(len(g), s["vote"]), "mine": c.id in self.votes},
+                "you": {"id": c.id, "name": self.members.get(c.id, {}).get("name", "")}}
+
+    def broadcast_full(self) -> None:
+        self.v += 1
+        host, guests = self.live()
+        for c in guests:
+            c.send(self.state_frame(guests, bool(host), c))
+
+    def push_all(self) -> None:
+        self.broadcast_full()
+        self.roster()
+
+    def broadcast_light(self) -> None:
+        host, guests = self.live()
+        frame = {"t": "state", "light": True, "v": self.v, "now": int(time.time() * 1000), "host_online": bool(host), "play": self.play}
+        for c in guests:
+            c.send(frame)
+
+    # ---- connections (called from the HTTP handler threads)
+    def add_conn(self, c: Conn) -> bool:
+        with self.lock:
+            if self.ended.is_set() or len([x for x in self.conns if x.alive]) >= self.max_conns:
+                return False
+            self.conns.add(c)
+            if c.role == "host":
+                for o in [x for x in self.conns if x.role == "host" and x is not c and x.alive]:
+                    o.old = True
+                    o.close(4001, "replaced")
+                self.host_off_since = None
+                c.send({"t": "hello_ok", "settings": self.settings})
+                self.roster(c)
+                self.broadcast_full()
+            else:
+                self.touch()
+            return True
+
+    def drop_conn(self, c: Conn) -> None:
+        with self.lock:
+            self.conns.discard(c)
+            c.alive = False
+            try:
+                c.sock.close()
+            except OSError:
+                pass
+            if self.ended.is_set():
+                return
+            if c.role == "host":
+                if c.old or c.st == "x":
+                    return
+                if not self.live(c)[0]:
+                    self.host_off_since = time.time()
+                    self.broadcast_full()
+                return
+            if c.st == "p" and c.id in self.pending:
+                del self.pending[c.id]
+                self.roster()
+            elif c.st == "j" and c.id in self.members:
+                self.members[c.id]["off"] = time.time()
+                self.votes = [x for x in self.votes if x != c.id]
+                self.push_all()
+                self.check_skip()
+
+    def on_text(self, c: Conn, message: str) -> None:
+        with self.lock:
+            if self.ended.is_set():
+                c.send({"t": "ended"})
+                c.close(1000, "ended")
+                return
+            if c.st == "x":
+                return
+            if not self.win.hit(("f", id(c)), 400, 10):
+                self.close_quiet(c, 1008, "slow down")
+                return
+            try:
+                m = json.loads(message)
+            except ValueError:
+                return
+            if not isinstance(m, dict) or not isinstance(m.get("t"), str):
+                return
+            try:
+                if c.role == "host":
+                    self.on_host(c, m)
+                else:
+                    self.on_guest(c, m)
+            except Exception:       # noqa: BLE001 - one bad frame must not stop the room; contents are never logged
+                pass
+
+    # ---- host frames
+    def pong(self, c: Conn, m: dict) -> None:
+        cc = m.get("c")
+        cc = cc if isinstance(cc, (int, float)) and not isinstance(cc, bool) and cc == cc else (cc[:32] if isinstance(cc, str) else None)
+        c.send({"t": "pong", "c": cc, "s": int(time.time() * 1000)})
+
+    def on_host(self, c: Conn, m: dict) -> None:
+        t = m["t"]
+        if t == "ping":
+            return self.pong(c, m)
+        if t == "state":
+            return self.host_state(m)
+        if t == "accept":
+            return self.host_accept(m)
+        if t == "decline":
+            gid = m.get("id") if isinstance(m.get("id"), str) else ""
+            if gid not in self.pending:
+                return
+            del self.pending[gid]
+            g = self.find_guest(gid)
+            if g:
+                g.send({"t": "denied"})
+                self.close_quiet(g, 1000, "denied")
+            return self.roster()
+        if t == "kick":
+            gid = m.get("id") if isinstance(m.get("id"), str) else ""
+            if gid in self.pending:
+                return self.on_host(c, {"t": "decline", "id": gid})
+            if gid not in self.members:
+                return
+            g = self.find_guest(gid)
+            del self.members[gid]
+            self.votes = [x for x in self.votes if x != gid]
+            self.win.drop("m:" + gid)
+            if g:
+                g.send({"t": "kicked"})
+                self.close_quiet(g, 1000, "kicked")
+            self.push_all()
+            return self.check_skip()
+        if t == "lock":
+            if isinstance(m.get("on"), bool):
+                self.settings["locked"] = m["on"]
+                self.push_all()
+            return
+        if t == "settings":
+            r = sanitize_settings(m.get("settings"), self.settings)
+            if r is None:
+                return c.send({"t": "error", "msg": "bad settings"})
+            self.settings = r
+            self.push_all()
+            return self.check_skip()
+        if t == "results":
+            gid = m.get("to") if isinstance(m.get("to"), str) else ""
+            rid = m.get("rid")[:16] if isinstance(m.get("rid"), str) else ""
+            g = self.find_guest(gid)
+            if g and g.st == "j":
+                g.send({"t": "results", "rid": rid, "items": sanitize_items(m.get("items"))})
+            return
+        if t == "end":
+            return self.end_room()
+
+    def host_state(self, m: dict) -> None:
+        now = int(time.time() * 1000)
+        q = sanitize_queue(m["queue"]) if "queue" in m else None
+        qnow = q if q is not None else self.queue
+        play = sanitize_play(m["play"], now, len(qnow)) if "play" in m else None
+        old = self.play
+        queue_changed = settings_changed = ident_changed = False
+        activity = False
+        if q is not None and q != self.queue:
+            self.queue = q
+            queue_changed = activity = True
+        if "settings" in m:
+            r = sanitize_settings(m["settings"], self.settings)
+            if r is not None and r != self.settings:
+                self.settings = r
+                settings_changed = True
+        if play:
+            vid_changed = play["vid"] != old["vid"]
+            ident_changed = vid_changed or play["state"] != old["state"] or play["idx"] != old["idx"] or play["qv"] != old["qv"]
+            if vid_changed or play["state"] != old["state"]:
+                activity = True
+            if vid_changed:
+                self.votes = []
+            self.play = play
+        if activity:
+            self.touch()
+        if ident_changed or queue_changed or settings_changed:
+            self.push_all()
+            if settings_changed:
+                self.check_skip()
+        elif play:
+            self.broadcast_light()
+
+    def host_accept(self, m: dict) -> None:
+        gid = m.get("id") if isinstance(m.get("id"), str) else ""
+        p = self.pending.get(gid)
+        if not p:
+            return
+        g = self.find_guest(gid)
+        del self.pending[gid]
+        if not g:
+            return self.roster()
+        if len(self.members) >= self.settings["max"]:
+            g.send({"t": "full"})
+            self.close_quiet(g, 1000, "full")
+            return self.roster()
+        self.admit(g, gid, p["name"], p["mode"])
+
+    def admit(self, c: Conn, gid: str, name: str, mode: str) -> None:
+        token = random_id(16)
+        self.members[gid] = {"name": name, "mode": mode, "token": token, "off": None}
+        c.id, c.st = gid, "j"
+        c.send({"t": "joined", "id": gid, "token": token, "name": name})
+        self.touch()
+        self.push_all()
+
+    # ---- guest frames
+    def unique_name(self, base: str) -> str:
+        taken = {x["name"].lower() for x in self.members.values()} | {x["name"].lower() for x in self.pending.values()}
+        name, i = base, 2
+        while name.lower() in taken:
+            suf = f" {i}"
+            name = base[: 24 - len(suf)].rstrip() + suf
+            i += 1
+        return name
+
+    def on_guest(self, c: Conn, m: dict) -> None:
+        t = m["t"]
+        if t == "ping":
+            return self.pong(c, m)
+        if t == "hello":
+            if c.st:
+                return
+            return self.guest_hello(c, m)
+        if c.st != "j":
+            return c.send({"t": "error", "msg": "join first"})
+        gid = c.id
+        mem = self.members.get(gid)
+        if not mem:
+            c.send({"t": "kicked"})
+            return self.close_quiet(c, 1000, "gone")
+        if t == "add":
+            if not self.settings["add"]:
+                return c.send({"t": "error", "msg": "adding songs is turned off"})
+            if not isinstance(m.get("vid"), str) or not VID_RE.match(m["vid"]):
+                return c.send({"t": "error", "msg": "bad song"})
+            if not self.win.hit("a:" + gid, 10, 60):
+                return c.send({"t": "error", "msg": "slow down, too many adds"})
+            frame = {"t": "add", "id": gid, "name": mem["name"], "vid": m["vid"], "title": clean_str(m.get("title"), 200),
+                     "artist": clean_str(m.get("artist"), 200)}
+            if not self.send_host(frame):
+                return c.send({"t": "error", "msg": "host is offline"})
+            self.touch()
+            return c.send({"t": "ack", "what": "add"})
+        if t == "vote":
+            if gid in self.votes:
+                self.votes.remove(gid)
+            else:
+                self.votes.append(gid)
+            self.touch()
+            self.push_all()
+            return self.check_skip()
+        if t == "search":
+            q = clean_str(m.get("q"), 100)
+            rid = clean_str(m.get("rid"), 16) if isinstance(m.get("rid"), str) else ""
+            if not q or not rid:
+                return c.send({"t": "error", "msg": "bad search"})
+            if not self.win.hit("s:" + gid, 6, 60) or not self.win.hit("s:room", 30, 60):
+                return c.send({"t": "error", "msg": "slow down, too many searches"})
+            if not self.send_host({"t": "search", "rid": rid, "from": gid, "q": q}):
+                return c.send({"t": "error", "msg": "host is offline"})
+            return self.touch()
+        if t == "ask":
+            q = clean_str(m.get("text"), 120)
+            if not q:
+                return c.send({"t": "error", "msg": "say what you want to hear"})
+            if not self.win.hit("k:" + gid, 3, 600) or not self.win.hit("k:room", 20, 3600):
+                return c.send({"t": "error", "msg": "slow down, too many requests"})
+            if not self.send_host({"t": "askai", "id": gid, "name": mem["name"], "text": q}):
+                return c.send({"t": "error", "msg": "host is offline"})
+            self.touch()
+            return c.send({"t": "ack", "what": "ask"})
+        if t == "leave":
+            self.members.pop(gid, None)
+            self.votes = [x for x in self.votes if x != gid]
+            self.win.drop("m:" + gid)
+            self.close_quiet(c, 1000, "left")
+            self.push_all()
+            return self.check_skip()
+
+    def check_skip(self) -> None:
+        _, g = self.live()
+        if not g:
+            return
+        if self.vote_count(g) < needed_votes(len(g), self.settings["vote"]):
+            return
+        if not self.send_host({"t": "skip"}):
+            return
+        self.votes = []
+        self.push_all()
+
+    def guest_hello(self, c: Conn, m: dict) -> None:
+        mode = m.get("mode") if m.get("mode") in MODES else "both"
+        tok = m.get("token")
+        if isinstance(tok, str) and len(tok) == 16:
+            for gid, mem in self.members.items():
+                if hmac.compare_digest(mem["token"], tok):
+                    other = self.find_guest(gid, c)
+                    if other:
+                        self.close_quiet(other, 4002, "replaced")
+                    mem["off"], mem["mode"] = None, mode
+                    c.id, c.st = gid, "j"
+                    c.send({"t": "joined", "id": gid, "token": mem["token"], "name": mem["name"]})
+                    return self.push_all()
+        if self.settings["locked"]:
+            c.send({"t": "locked"})
+            return self.close_quiet(c, 1000, "locked")
+        if len(self.members) >= self.settings["max"] or len(self.pending) >= MAX_PENDING:
+            c.send({"t": "full"})
+            return self.close_quiet(c, 1000, "full")
+        if not self.win.hit("j:room", 60, 3600) or not self.win.hit(("j:ip", c.ip), 10, 600):
+            c.send({"t": "error", "msg": "too many join requests, try later"})
+            return self.close_quiet(c, 1008, "rate limited")
+        name = self.unique_name(clean_str(m.get("name"), 24) or "guest")
+        gid = random_id(8)
+        if not self.settings["approval"]:
+            return self.admit(c, gid, name, mode)
+        self.pending[gid] = {"name": name, "mode": mode, "at": time.time()}
+        c.id, c.st = gid, "p"
+        self.touch()
+        c.send({"t": "pending", "id": gid, "name": name})
+        self.send_host({"t": "request", "id": gid, "name": name, "mode": mode})
+        self.roster()
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+    allow_reuse_address = True
+
+
+class _Handler(BaseHTTPRequestHandler):
+    relay: LocalRelay
+    server_version = "ytm-jam"
+    sys_version = ""
+    protocol_version = "HTTP/1.0"      # one request per connection; the WebSocket takes the socket over
+    timeout = 15
+
+    def log_message(self, *a) -> None:    # nothing is logged: names, songs and searches pass through here
+        pass
+
+    def log_error(self, *a) -> None:
+        pass
+
+    # the address of the visitor: behind the tunnel every socket comes from loopback and cloudflared names the real client
+    def client_ip(self) -> str:
+        peer = self.client_address[0]
+        if peer in ("127.0.0.1", "::1"):
+            fwd = (self.headers.get("Cf-Connecting-Ip") or "").strip()[:64]
+            if fwd and re.match(r"^[0-9A-Fa-f:.]+$", fwd):
+                return fwd
+        return peer
+
+    def _reply(self, status: int, body: bytes, ctype: str = "application/json", extra: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _err(self, status: int, msg: str) -> None:
+        self._reply(status, json.dumps({"error": msg}).encode())
+
+    def _bad_request_guard(self) -> bool:
+        """Count requests for things that do not exist; a visitor probing for room codes gets cut off."""
+        return self.relay.win.hit(("bad", self.client_ip()), 30, 600)
+
+    def _any_method(self) -> None:
+        cl = self.headers.get("Content-Length")
+        if cl is not None:
+            try:
+                if int(cl) > MAX_BODY or int(cl) < 0:
+                    return self._err(413, "too large")
+            except ValueError:
+                return self._err(400, "bad request")
+        if self.headers.get("Transfer-Encoding"):
+            return self._err(400, "bad request")
+        if self.command not in ("GET", "HEAD"):
+            return self._err(405, "method not allowed")      # nothing here takes a body; none is ever read
+        host = self.headers.get("Host") or ""
+        if not HOST_RE.match(host):
+            return self._err(400, "bad host")
+        path = self.path.split("?", 1)[0]
+        m = re.match(r"^/r/([^/]*)/?$", path)
+        if m:
+            if m.group(1) != self.relay.code or self.relay.ended.is_set():
+                return self._not_found()
+            return self._page(host)
+        m = re.match(r"^/api/rooms/([^/]+)/ws$", path)
+        if m and self.command == "GET":
+            return self._ws(m.group(1), host)
+        return self._not_found()
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _any_method
+
+    def _not_found(self) -> None:
+        if not self._bad_request_guard():
+            return self._err(429, "rate limited")
+        self._err(404, "not found")
+
+    def _page(self, host: str) -> None:
+        if not self.relay.page:
+            return self._err(500, "no guest page installed")
+        csp = "; ".join(["default-src 'none'", "script-src 'self' 'unsafe-inline' https://www.youtube.com",
+                         "style-src 'self' 'unsafe-inline'", "img-src 'self' https://i.ytimg.com data:",
+                         "frame-src https://www.youtube.com", f"connect-src 'self' ws://{host} wss://{host}",
+                         "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"])
+        self._reply(200, self.relay.page, "text/html; charset=utf-8",
+                    {"Content-Security-Policy": csp, "Referrer-Policy": "no-referrer"})
+
+    def _ws(self, code: str, host: str) -> None:
+        rl = self.relay
+        if "websocket" not in (self.headers.get("Upgrade") or "").lower():
+            return self._err(426, "expected websocket")
+        q = dict(p.split("=", 1) for p in (self.path.split("?", 1) + [""])[1].split("&") if "=" in p)
+        role = q.get("role")
+        if role not in ("host", "guest"):
+            return self._err(400, "bad role")
+        key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if not key or len(key) > 64 or self.headers.get("Sec-WebSocket-Version") != "13":
+            return self._err(400, "bad handshake")
+        ip = self.client_ip()
+        if role == "guest":
+            origin = self.headers.get("Origin")
+            if origin is not None and re.sub(r"^https?://", "", origin) != host:
+                return self._err(403, "forbidden")
+            if not rl.win.hit(("guestws", ip), 20, 600):
+                return self._err(429, "rate limited")
+        else:
+            if not rl.win.hit(("hostws", ip), 10, 600):
+                return self._err(429, "rate limited")
+            m = re.match(r"^Bearer (.+)$", self.headers.get("Authorization") or "")
+            given = hashlib.sha256(m.group(1).encode()).hexdigest() if m else ""
+            if code != rl.code or not hmac.compare_digest(given, rl.secret_hash):
+                return self._err(401, "unauthorized")
+        accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+        conn = Conn(self.connection, role, ip)
+        known = code == rl.code and not rl.ended.is_set()
+        # a guest at a wrong or ended room gets the same "ended" a real ended room gives (and learns nothing else)
+        self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+        self.wfile.flush()
+        if not known:
+            conn.send({"t": "ended"})
+            conn.close(1000, "ended")
+            return
+        if not rl.add_conn(conn):
+            conn.send({"t": "full"})
+            conn.close(1013, "busy")
+            return
+        self.connection.settimeout(45)
+        try:
+            self._pump(conn)
+        finally:
+            rl.drop_conn(conn)
+        self.close_connection = True
+
+    def _pump(self, conn: Conn) -> None:
+        limit = HOST_FRAME_MAX if conn.role == "host" else GUEST_FRAME_MAX
+        quiet = 0
+        while conn.alive and not self.relay.ended.is_set():
+            try:
+                b1, b2 = conn.read_exact(2)
+            except socket.timeout:
+                quiet += 1
+                if quiet > 2:
+                    return conn.close(1001, "silent")
+                conn.ping()
+                continue
+            except (OSError, ConnectionError):
+                return
+            quiet = 0
+            op, masked, n = b1 & 0x0F, b2 & 0x80, b2 & 0x7F
+            try:
+                if n == 126:
+                    n = struct.unpack(">H", conn.read_exact(2))[0]
+                elif n == 127:
+                    n = struct.unpack(">Q", conn.read_exact(8))[0]
+                if not masked or not b1 & 0x80 or op == 0x0:     # clients must mask; fragments are not used
+                    return conn.close(1002, "protocol error")
+                if n > limit:
+                    return conn.close(1009, "message too big")
+                mask = conn.read_exact(4)
+                data = conn.read_exact(n) if n else b""
+            except (OSError, ConnectionError):
+                return
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(data)) if n else b""
+            if op == 0x8:
+                return conn.close(1000, "bye")
+            if op == 0x9:
+                conn._write(conn._frame(0xA, payload[:125]))
+            elif op == 0x1:
+                try:
+                    text = payload.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                self.relay.on_text(conn, text)
+
+
+# ---------------------------------------------------------------- cloudflared and the process that runs it
+
+def find_cloudflared(folder: Path | None = None) -> str | None:
+    """cloudflared from PATH, or next to ytm. Never downloaded."""
+    exe = "cloudflared.exe" if os.name == "nt" else "cloudflared"
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+    p = (folder or Path(__file__).resolve().parent) / exe
+    return str(p) if p.is_file() else None
+
+
+def install_hint() -> str:
+    return ("cloudflared not found: install it (Windows: winget install Cloudflare.cloudflared; Linux: the cloudflared package) "
+            "or put it in the ytm folder, then try again")
+
+
+def parse_tunnel_url(line: str) -> str | None:
+    m = TRY_RE.search(line)
+    return m.group(0) if m else None
+
+
+def _write_status(path: Path, obj: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj))
+    os.replace(tmp, path)
+
+
+def main(status_file: str, argv_extra: list[str] | None = None) -> int:
+    """The jam tunnel process. Reads {"code","secret","settings"} from stdin, runs the relay and cloudflared, writes progress
+    to the status file ({"state": "starting"|"up"|"failed"|"ended", "url", "port", "pid"}), and ends everything when the jam
+    ends, the host has been gone for the grace period, or the room has been idle for 30 minutes."""
+    status = Path(status_file)
+    try:
+        spec = json.loads(sys.stdin.read() or "{}")
+        relay = LocalRelay(str(spec["code"]), str(spec["secret"]), spec.get("settings"))
+    except (ValueError, KeyError, OSError) as exc:
+        _write_status(status, {"state": "failed", "error": f"cannot start the relay ({exc.__class__.__name__})"})
+        return 1
+    relay.start()
+    try:      # SIGTERM (ytm jam end, or the host stopping us) must still stop cloudflared, so turn it into a normal end
+        import signal
+        signal.signal(signal.SIGTERM, lambda *_: relay.ended.set())
+    except (ValueError, OSError):
+        pass
+    base = {"port": relay.port, "pid": os.getpid()}
+    _write_status(status, dict(base, state="starting"))
+    exe = find_cloudflared()
+    if not exe:
+        _write_status(status, dict(base, state="failed", error=install_hint()))
+        relay.stop()
+        return 1
+    # An empty config of our own: a quick tunnel is ignored (answers 404) when a config.yml with ingress rules sits in the user's
+    # ~/.cloudflared, and this must never read or touch anybody's real tunnel configuration.
+    empty_cfg = status.with_name(f"jam-tunnel-{os.getpid()}.yml")
+    empty_cfg.write_text("# intentionally empty: quick tunnel only\n")
+    proc = subprocess.Popen([exe, "--config", str(empty_cfg), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{relay.port}"], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+                            **({"creationflags": 0x08000000} if os.name == "nt" else {}))
+    found: list[str] = []
+
+    def reader() -> None:
+        for line in proc.stderr or []:
+            url = parse_tunnel_url(line)
+            if url and not found:
+                found.append(url)
+    threading.Thread(target=reader, daemon=True).start()
+    started = time.time()
+    announced = False
+    code = 0
+    try:
+        while not relay.ended.is_set():
+            if proc.poll() is not None:
+                _write_status(status, dict(base, state="failed" if not announced else "ended", error="the tunnel stopped"))
+                code = 1
+                break
+            if found and not announced:
+                announced = True
+                _write_status(status, dict(base, state="up", url=found[0]))
+            if not announced and time.time() - started > 45:
+                _write_status(status, dict(base, state="failed", error="the tunnel did not come up within 45 seconds"))
+                code = 1
+                break
+            time.sleep(0.3)
+    finally:
+        relay.stop()
+        empty_cfg.unlink(missing_ok=True)
+        try:
+            proc.terminate()
+            proc.wait(5)
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            cur = json.loads(status.read_text())
+        except (OSError, ValueError):
+            cur = {}
+        if cur.get("state") != "failed":
+            _write_status(status, dict(base, state="ended"))
+    return code

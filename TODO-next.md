@@ -126,3 +126,13 @@ Still NOT done, in this order:
 Untested on real Cloudflare: all of it. No deploy, no Cloudflare login.
 
 - Public jam part 3 (ebdf6ac): ytm_qr.py (pure Python QR, reference-checked) shows the join link QR in `ytm jam start --public` output and the Jam panel (key I). Next: part 4 (guest AI requests answered on the host through its gateway, host approves; new relay message type `ask`, host-side only), then part 5 (headless Chrome check of the guest page against wrangler dev --local), part 6 (README deploy steps for Jaron to approve; tutorial section), then install all three machines from a clean export.
+
+## Update (2026-11-19, tunnel): public jam without deploying
+Default for `ytm jam start --public` and the viewer's Public choice: a stdlib relay on 127.0.0.1 (ytm_tunnel.py, serves the guest page
+ytm_jam_page.html, same protocol as jam-relay/) behind `cloudflared tunnel --url` (a quick tunnel, URL dies with the process). Runs as one
+detached process (`ytm.py _jamtunnel`, status file RUN/jam-tunnel.json) that ends with the jam, SIGTERM, host gone, or 30 minutes idle.
+`jam.relay` still selects the Worker relay. `ytm doctor` reports cloudflared. Tests: tests/test_localrelay.py (30). Live check passed
+(server test daemon + sync on :18996 with YTM_AO=null, Edge on the PC through the trycloudflare URL: join, search, add, end; URL then 530).
+Gotchas found: a ~/.cloudflared/config.yml makes quick tunnels answer 404, so the tunnel runs with its own config file; a fresh trycloudflare
+name can take a few seconds to resolve and a resolver that asked too early may cache the miss.
+Open: guest AI path through the tunnel not exercised live (host-approve flow is unit tested); Windows tunnel run not live tested (cloudflared is not installed on the PC).
