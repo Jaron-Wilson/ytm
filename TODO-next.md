@@ -124,3 +124,5 @@ Still NOT done, in this order:
 4. Auto-end of idle jams is the Worker's existing alarm (JAM_IDLE_HOURS); check it in a test.
 5. README deploy steps for Jaron's approval (not written). Tutorial section "join a jam from a friend's link" (not written).
 Untested on real Cloudflare: all of it. No deploy, no Cloudflare login.
+
+- Public jam part 3 (ebdf6ac): ytm_qr.py (pure Python QR, reference-checked) shows the join link QR in `ytm jam start --public` output and the Jam panel (key I). Next: part 4 (guest AI requests answered on the host through its gateway, host approves; new relay message type `ask`, host-side only), then part 5 (headless Chrome check of the guest page against wrangler dev --local), part 6 (README deploy steps for Jaron to approve; tutorial section), then install all three machines from a clean export.
