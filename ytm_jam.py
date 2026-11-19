@@ -41,6 +41,9 @@ NUDGE = 0.03           # the speed change used for that
 VID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 STATES = ("playing", "paused", "stopped")
+ADD_MODES = ("everyone", "host", "approval")     # who may add songs
+INSERT_MODES = ("end", "next")                   # where an added song goes
+AI_MODES = ("host", "guest")                     # whose AI answers a guest's request
 
 
 class JamError(Exception):
@@ -131,7 +134,8 @@ class Hub:
 
     def _new_jam(self, host: str, vote: int, now: float) -> dict:
         return {"host": host, "vote": vote, "locked": False, "created": now, "host_seen": now,
-                "members": {}, "pending": {}, "state": {}, "index": 0, "queue": [],
+                "members": {}, "pending": {}, "state": {}, "index": 0, "queue": [], "asks": [],
+                "settings": {"add": "everyone", "insert": "end", "ai": "host", "search": True},
                 "skip": {"seq": 0, "vid": "", "votes": set()}}
 
     def _end(self, code: str, note: str) -> None:
@@ -199,7 +203,8 @@ class Hub:
             out.update(role=role, code=code, host=jam["host"], vote=jam["vote"], locked=jam["locked"],
                        members=sorted(jam["members"]), state=dict(jam["state"]), index=jam["index"],
                        queue=[dict(q) for q in jam["queue"]], skip_seq=jam["skip"]["seq"], skip_vid=jam["skip"]["vid"],
-                       created=jam["created"])
+                       created=jam["created"], settings=dict(jam["settings"], vote=jam["vote"], locked=jam["locked"]),
+                       asks=[dict(a) for a in jam["asks"]])
             if role == "host":
                 out["pending"] = sorted(jam["pending"])
         elif self.asking.get(device) in self.jams:
@@ -328,13 +333,68 @@ class Hub:
             return self._view(device, now)
 
     def lock(self, device: str, on: bool) -> dict:
+        return self.settings(device, {"locked": bool(on)})
+
+    def settings(self, device: str, body: dict) -> dict:
+        """Host only. Any subset of: add (everyone | host | approval), insert (end | next), ai (host | guest),
+        search (bool), vote (0 to 100), locked (bool). Members see the change in their next view."""
         with self.cond:
             now = self.clock()
             code, jam = self._host_jam(device)
-            if jam["locked"] != bool(on):
-                jam["locked"] = bool(on)
+            new = dict(jam["settings"])
+            if "add" in body:
+                if body["add"] not in ADD_MODES:
+                    raise JamError("add must be everyone, host or approval", 400)
+                new["add"] = body["add"]
+            if "insert" in body:
+                if body["insert"] not in INSERT_MODES:
+                    raise JamError("insert must be end or next", 400)
+                new["insert"] = body["insert"]
+            if "ai" in body:
+                if body["ai"] not in AI_MODES:
+                    raise JamError("ai must be host or guest", 400)
+                new["ai"] = body["ai"]
+            if "search" in body:
+                new["search"] = bool(body["search"])
+            changed = new != jam["settings"]
+            jam["settings"] = new
+            if "vote" in body:
+                try:
+                    v = int(body["vote"])
+                except (TypeError, ValueError):
+                    raise JamError("vote must be a number from 0 to 100", 400) from None
+                if not 0 <= v <= 100:
+                    raise JamError("vote must be a number from 0 to 100", 400)
+                changed = changed or v != jam["vote"]
+                jam["vote"] = v
+            if "locked" in body:
+                changed = changed or bool(body["locked"]) != jam["locked"]
+                jam["locked"] = bool(body["locked"])
+            if changed:
                 self._bump()
             return self._view(device, now)
+
+    def approve(self, device: str, member: str, on: bool) -> dict:
+        """Host only, approval mode: the oldest song that member asked to add goes into the queue (on=True), or is dropped."""
+        with self.cond:
+            now = self.clock()
+            code, jam = self._host_jam(device)
+            idx = next((i for i, a in enumerate(jam["asks"]) if a["by"] == member), None)
+            if idx is None:
+                raise JamError(f"{member} has no song waiting", 404)
+            ask = jam["asks"].pop(idx)
+            if on:
+                self._insert(jam, {"id": ask["id"], "title": ask["title"], "by": member})
+            self._bump()
+            return self._view(device, now)
+
+    def _insert(self, jam: dict, item: dict) -> None:
+        """Where an added song goes: the end of the queue, or right after the track that is playing."""
+        if jam["settings"]["insert"] == "next" and jam["queue"]:
+            pos = min(len(jam["queue"]), int(jam["index"]) + 1)
+            jam["queue"].insert(pos, item)
+        else:
+            jam["queue"].append(item)
 
     def publish(self, device: str, st: dict) -> dict:
         """The host's playback. A changed track, index or state, or a position that jumped by more than a second,
@@ -394,11 +454,23 @@ class Hub:
                 raise JamError("you are not in a jam", 403)
             if jam["locked"] and jam["host"] != device:
                 raise JamError("the host has locked the queue", 423)
+            mode = jam["settings"]["add"]
+            if mode == "host" and jam["host"] != device:
+                raise JamError("only the host adds songs in this jam", 403)
             if not VID_RE.match(str(vid or "")):
                 raise JamError("that is not a video id", 400)
             if len(jam["queue"]) >= QUEUE_MAX:
                 raise JamError("the jam queue is full", 409)
-            jam["queue"].append({"id": vid, "title": str(title or "")[:200], "by": device})
+            item = {"id": vid, "title": str(title or "")[:200], "by": device}
+            if mode == "approval" and jam["host"] != device:
+                if len(jam["asks"]) >= 50:
+                    raise JamError("too many songs wait for approval", 409)
+                jam["asks"].append(dict(item, title=item["title"]))
+                self._bump()
+                out = self._view(device, now)
+                out["waiting"] = True
+                return out
+            self._insert(jam, item)
             self._bump()
             return self._view(device, now)
 

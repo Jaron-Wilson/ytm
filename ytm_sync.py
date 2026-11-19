@@ -705,7 +705,7 @@ class H(BaseHTTPRequestHandler):
             return self.js({"error": "bad device"}, 400)
         member = str(b.get("member") or "")
         try:
-            if op in ("accept", "decline", "kick") and not NAME_RE.match(member):
+            if op in ("accept", "decline", "kick", "approve") and not NAME_RE.match(member):
                 return self.js({"error": "bad member"}, 400)
             if op == "start":
                 out = HUB.start(dev, int(b.get("vote", 50)))
@@ -719,6 +719,10 @@ class H(BaseHTTPRequestHandler):
                 out = HUB.kick(dev, member)
             elif op == "lock":
                 out = HUB.lock(dev, bool(b.get("on")))
+            elif op == "settings":
+                out = HUB.settings(dev, {k: v for k, v in b.items() if k != "device"})
+            elif op == "approve":
+                out = HUB.approve(dev, member, bool(b.get("on", True)))
             elif op == "publish":
                 out = HUB.publish(dev, b)
             elif op == "queue":

@@ -235,6 +235,69 @@ class HubRules(unittest.TestCase):
         self.assertGreaterEqual(time.time() - t0, 0.4)
 
 
+class JamSettings(unittest.TestCase):
+    def setUp(self):
+        self.hub = Hub(clock=FakeClock())
+        self.code = self.hub.start("server", 50)["code"]
+        for n in ("laptop", "pc"):
+            self.hub.join(n, self.code)
+            self.hub.accept("server", n)
+
+    def test_defaults_and_host_only_changes(self):
+        v = self.hub.status("laptop")
+        self.assertEqual(v["settings"]["add"], "everyone")
+        self.assertEqual(v["settings"]["insert"], "end")
+        self.assertEqual(v["settings"]["ai"], "host")
+        self.assertTrue(v["settings"]["search"])
+        with self.assertRaises(JamError) as e:
+            self.hub.settings("laptop", {"add": "host"})
+        self.assertEqual(e.exception.code, 403)
+        self.hub.settings("server", {"add": "host", "insert": "next", "vote": 0, "ai": "guest", "search": False})
+        v = self.hub.status("pc")["settings"]
+        self.assertEqual((v["add"], v["insert"], v["vote"], v["ai"], v["search"]), ("host", "next", 0, "guest", False))
+
+    def test_bad_values_are_refused(self):
+        for body in ({"add": "anyone"}, {"insert": "top"}, {"ai": "token"}, {"vote": 101}, {"vote": "x"}):
+            with self.assertRaises(JamError, msg=str(body)) as e:
+                self.hub.settings("server", body)
+            self.assertEqual(e.exception.code, 400)
+
+    def test_add_permissions(self):
+        self.hub.settings("server", {"add": "host"})
+        with self.assertRaises(JamError) as e:
+            self.hub.add("laptop", VID, "x")
+        self.assertEqual(e.exception.code, 403)
+        self.hub.add("server", VID, "host song")
+        self.assertEqual(len(self.hub.status("laptop")["queue"]), 1)
+
+    def test_approval_mode_waits_then_approve_or_refuse(self):
+        self.hub.settings("server", {"add": "approval"})
+        v = self.hub.add("laptop", VID, "asked")
+        self.assertTrue(v["waiting"])
+        self.assertEqual(self.hub.status("server")["queue"], [])
+        self.assertEqual([a["by"] for a in self.hub.status("server")["asks"]], ["laptop"])
+        self.hub.approve("server", "laptop", True)
+        self.assertEqual([q["id"] for q in self.hub.status("server")["queue"]], [VID])
+        self.hub.add("pc", VID2, "to refuse")
+        self.hub.approve("server", "pc", False)
+        self.assertEqual(len(self.hub.status("server")["queue"]), 1)
+        with self.assertRaises(JamError):
+            self.hub.approve("server", "pc", True)
+
+    def test_insert_next_goes_after_the_playing_track(self):
+        self.hub.set_queue("server", [{"id": VID, "title": "A"}, {"id": VID2, "title": "B"}], 0)
+        self.hub.publish("server", {"vid": VID, "index": 0, "pos": 0, "state": "playing", "title": "A"})
+        self.hub.settings("server", {"insert": "next"})
+        self.hub.add("laptop", "cccccccccc1", "C")
+        self.assertEqual([q["id"] for q in self.hub.status("laptop")["queue"]], [VID, "cccccccccc1", VID2])
+
+    def test_lock_still_works_through_settings(self):
+        self.hub.settings("server", {"locked": True})
+        with self.assertRaises(JamError) as e:
+            self.hub.add("laptop", VID, "x")
+        self.assertEqual(e.exception.code, 423)
+
+
 class DaemonHelpers(unittest.TestCase):
     """The follower's queue merge rules are the hub's; these check the pure bits the daemon uses."""
 
