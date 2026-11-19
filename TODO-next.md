@@ -64,3 +64,6 @@ Known gaps (honest):
 - Public jam and the relay client: NOT built. Relay steps in the README deploy section still to write. Nothing deployed, no Cloudflare login.
 - Installs on server, laptop and PC are older than cc3e563 (reinstall when touching installs).
 - Ctrl+C does not leave the viewer under the pty test harness (also true for the original viewer in that harness); q is the key that quits.
+
+## Update: the not-in-a-jam line (232fede)
+When not in a jam, the Jam panel's first line reads "Not in a jam. Press S to start one (host)," with "or pick a jam below and press Enter to join." on the second line (two lines so the narrow box shows all of it). Tested with pyte at 120 and 70 columns. The tutorial's Jam section already says S hosts.
