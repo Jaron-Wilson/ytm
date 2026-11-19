@@ -132,5 +132,18 @@ class BridgeEndToEnd(unittest.TestCase):
         guest.close()
 
 
+    def test_z_the_join_link_and_the_end(self):
+        """Runs last (its name sorts last): the link is the relay's guest page for this room, and ending the room forgets it."""
+        self.assertEqual(ytm.relay_join_link(self.code), f"{self.base}/r/{self.code}")
+        self.assertEqual(ytm.relay_host_cfg()["code"], self.code)
+        ytm.relay_end()
+        self.assertIsNone(ytm.relay_host_cfg())
+        guest = ytm_relay.GuestLink(self.base, self.code)
+        guest.hello("Late")
+        f = guest.wait_joined(10)
+        self.assertNotEqual(f.get("t"), "joined", "a guest joined a room that was ended")
+        guest.close()
+
+
 if __name__ == "__main__":
     unittest.main()

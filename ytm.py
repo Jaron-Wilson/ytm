@@ -2393,8 +2393,9 @@ def jam_setting_values(V) -> dict:
 
 
 def jam_public_check() -> None:
-    """A public jam (anyone with the link, through the relay) needs jam.relay set; the relay client is not built yet."""
-    raise YtmError("Public jam: not built yet. Local jam works now.")
+    """A public jam (anyone with the link, through the relay) needs a relay address (ytm config set jam.relay <address>)."""
+    if not relay_base():
+        raise YtmError("Public jam: not set up yet (no relay address: ytm config set jam.relay <address>). Local jam works now.")
 
 
 def jam_quiet_refresh(V) -> None:
@@ -2411,6 +2412,14 @@ def jam_do(V, op: str, body: dict | None = None) -> None:
         if op == "start":
             if (body or {}).get("kind") == "public":
                 jam_public_check()
+                room = relay_start(int(jam_setting_values(V).get("vote", 50)))
+                try:
+                    ensure_daemon()           # the bridge runs inside the player
+                except SystemExit:
+                    pass
+                V.jam_msg = f"Public jam ready. Join link: {relay_join_link(room['code'])}  (the QR code comes next)"
+                jam_load(V)
+                return
             vote = int(jam_setting_values(V).get("vote", 50))
             v = jam_post("start", {"vote": vote})
             code = v.get("code")
@@ -2432,10 +2441,14 @@ def jam_do(V, op: str, body: dict | None = None) -> None:
             jam_post("leave")
             V.jam_msg = "Left the jam. If you were following, your own queue comes back paused."
         elif op == "end":
-            if role != "host":
+            if relay_host_cfg():
+                relay_end()
+                V.jam_msg = "Public jam ended. The link no longer works."
+            elif role == "host":
+                jam_post("end")
+                V.jam_msg = "Hosting stopped. The jam is over for everyone."
+            else:
                 raise YtmError("only the host can stop the jam (you are not hosting)")
-            jam_post("end")
-            V.jam_msg = "Hosting stopped. The jam is over for everyone."
         elif op in ("accept", "decline"):
             jam_post(op, body)
             V.jam_msg = f"{'Accepted' if op == 'accept' else 'Declined'} {body['member']}."
@@ -2595,6 +2608,8 @@ def jam_panel_lines(V, me: str) -> dict:
         lines.append("Rename the jam (Enter saves, Esc cancels):")
         lines.append(f"> {V.jam_name_input}_")
         return jam_wrap(lines, None)
+    if relay_host_cfg():
+        lines.append(f"PUBLIC JAM: join link {relay_join_link(relay_host_cfg()['code'])}")
     if role == "host":
         lines.append(f"HOSTING: {v.get('name') or 'your jam'}   code {v.get('code')}")
         lines.append(f"Join: ytm jam join {v.get('code')}   (or pick it in the Jam list on another device)")
@@ -2675,12 +2690,14 @@ def cmd_jam(rest: list[str]) -> int:
                 print(f"  {time.strftime('%H:%M:%S', time.localtime(ev.get('t') or 0))}  {ev.get('what')}")
         return 0
     if sub == "start":
-        if "--public" in args:
-            try:
-                jam_public_check()
-            except YtmError as exc:
-                raise YtmError(str(exc)) from None
         v = setting_value("jam.vote")[0]
+        if "--public" in args:
+            jam_public_check()
+            room = relay_start(int(50 if v is None else v))
+            ensure_daemon()               # the bridge runs inside the player
+            print(f"public jam ready. Join link: {relay_join_link(room['code'])}")
+            print("anyone with the link can listen and ask for songs; you approve adds (ytm jam approve-add) and joins (ytm jam accept)")
+            return 0
         vote = int(50 if v is None else v)
         view = post("start", {"vote": vote})
         print(f"jam {view.get('code')} started. Others ask to join with: ytm jam join {view.get('code')}")
@@ -2711,9 +2728,17 @@ def cmd_jam(rest: list[str]) -> int:
         view = post("join", {"code": args[0]})
         print(f"asked to join jam {view.get('code')} on {view.get('host')}. On {view.get('host')}, accept with: ytm jam accept {me}")
         return 0
-    if sub in ("accept", "decline", "kick"):
+    if sub in ("accept", "decline", "kick", "approve-add"):
         if not args:
-            raise YtmError(f"usage: ytm jam {sub} <device>")
+            raise YtmError(f"usage: ytm jam {sub} <device or number>" if sub != "approve-add" else "usage: ytm jam approve-add <number in the list>")
+        if relay_host_cfg() and sub != "approve-add":
+            save_json(RELAY_CMD, {"op": sub, "id": args[0]})      # a public room: the bridge tells the relay
+            print(f"{sub} sent to the public room: {args[0]}")
+            return 0
+        if sub == "approve-add":
+            save_json(RELAY_CMD, {"op": "approve_add", "n": int(args[0]) - 1})
+            print(f"approved song {args[0]} (it joins the queue)")
+            return 0
         post(sub, {"member": args[0]})
         print(f"{sub}ed {args[0]}" if sub != "decline" else f"declined {args[0]}")
         return 0
@@ -2744,8 +2769,16 @@ def cmd_jam(rest: list[str]) -> int:
         print("left the jam (if you were following, your own queue comes back, paused)" if view.get("role") == "none" else "left")
         return 0
     if sub == "end":
-        post("end")
-        print("jam ended")
+        public = bool(relay_host_cfg())
+        if public:
+            relay_end()
+            print("public jam ended (the link no longer works)")
+        try:
+            post("end")
+            print("jam ended")
+        except YtmError:
+            if not public:
+                raise
         return 0
     raise YtmError("usage: ytm jam [start | join [code] | accept|decline|kick <device> | lock | unlock | add <song> | skip | leave | end | status | list]")
 

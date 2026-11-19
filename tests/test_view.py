@@ -320,7 +320,7 @@ class JamPanelTests(unittest.TestCase):
         for cols in (120, 70):
             state, text = self.screen_after(["J", "S", "2", "q"], cols=cols)
             self.assertEqual(state.get("posts", []), [], cols)
-            self.assertIn("Public jam: not built yet. Local jam works now.", text, cols)
+            self.assertIn("Public jam: not set up yet (no relay address", text, cols)
 
     def test_rename_and_settings_while_hosting(self):
         state, text = self.screen_after(["J", "S", "1", "R", "x", "y", "\r", "O", "5", "\x1b", "q"], cols=120)
