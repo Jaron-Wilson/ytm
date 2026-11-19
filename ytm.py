@@ -57,6 +57,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import ytm_jam
+import ytm_relay
 
 VERSION = "0.2.0"
 WIN = os.name == "nt"
@@ -1389,6 +1390,7 @@ async def daemon_main() -> None:
                     except Exception:  # noqa: BLE001 - never let MPRIS kill the state pump
                         import traceback
                         traceback.print_exc()
+    threading.Thread(target=relay_thread, args=(props,), daemon=True, name="relay").start()
     pt = asyncio.create_task(pump())
     logger = HistoryLogger()
     side = [asyncio.create_task(sync_publisher(props)), asyncio.create_task(sync_commands()),
@@ -2746,6 +2748,169 @@ def cmd_jam(rest: list[str]) -> int:
         print("jam ended")
         return 0
     raise YtmError("usage: ytm jam [start | join [code] | accept|decline|kick <device> | lock | unlock | add <song> | skip | leave | end | status | list]")
+
+
+# ---------------------------------------------------------------- public jam: the host's bridge to the relay (ytm_relay.py)
+
+RELAY_STATUS = RUN / "relay-status.json"   # pending guests and the room's members, for the viewer and `ytm jam status`
+RELAY_ASKS = RUN / "relay-asks.json"       # songs guests asked to add, waiting for the host (approval mode)
+RELAY_CMD = RUN / "relay-cmd.json"         # host decisions for the bridge: {"op": "accept"|"decline"|"kick"|"lock"|"unlock", "id": ...}
+
+
+def relay_base() -> str:
+    try:
+        return str(setting_value("jam.relay")[0] or "")
+    except (KeyError, TypeError):
+        return ""
+
+
+def relay_host_cfg() -> dict | None:
+    """The room this machine hosts: {url, code, secret}. The secret is the host's bearer token for the relay; it lives in
+    sync.json (mode 600) and is never printed."""
+    v = read_sync_raw().get("relay_host")
+    return v if isinstance(v, dict) and v.get("code") and v.get("secret") and v.get("url") else None
+
+
+def relay_start(vote: int = 50) -> dict:
+    """Make a public room on the relay and remember it as this machine's room. Returns the room (code, settings)."""
+    base = relay_base()
+    if not base:
+        raise YtmError("Public jam: not set up yet (no relay address: ytm config set jam.relay <address>)")
+    room = ytm_relay.create_room(base, {"approval": True, "add": True, "listen": True, "vote": vote, "max": 10, "locked": False})
+    raw = read_sync_raw()
+    raw["relay_host"] = {"url": base, "code": room["code"], "secret": room["secret"]}
+    write_sync_raw(raw)
+    return room
+
+
+def relay_end() -> None:
+    cfg = relay_host_cfg()
+    if not cfg:
+        return
+    try:
+        link = ytm_relay.HostLink(cfg["url"], cfg["code"], cfg["secret"], timeout=6)
+        link.send({"t": "end"})
+        link.close()
+    except ytm_relay.RelayError:
+        pass
+    raw = read_sync_raw()
+    raw.pop("relay_host", None)
+    write_sync_raw(raw)
+    RELAY_STATUS.unlink(missing_ok=True)
+
+
+def relay_join_link(code: str) -> str:
+    return f"{relay_base().rstrip('/')}/r/{code}"
+
+
+def relay_write_status(pending, members, settings) -> None:
+    save_json(RELAY_STATUS, {"pending": pending, "members": members, "settings": settings, "updated": time.time()})
+
+
+def relay_handle(link, f: dict) -> None:
+    """One frame from the room. Only jam state and requests come in; each is checked before anything happens here."""
+    t = f.get("t")
+    if t == "roster":
+        relay_write_status(f.get("pending") or [], f.get("members") or [], f.get("settings") or {})
+    elif t == "add":
+        vid = str(f.get("vid") or "")
+        if not VID_RE_PY.match(vid):
+            return
+        item = {"id": vid, "url": watch_url(vid), "title": str(f.get("title") or "")[:200], "artist": str(f.get("artist") or "")[:200]}
+        asks = load_json(RELAY_ASKS)
+        asks = asks if isinstance(asks, list) else []
+        asks.append({"id": vid, "title": item["title"], "artist": item["artist"], "by": str(f.get("name") or "guest")[:24], "at": time.time()})
+        save_json(RELAY_ASKS, asks[-50:])
+        dlog("relay: a guest asked to add a song (waiting for the host)")
+    elif t == "search":
+        try:
+            hits = search(str(f.get("q") or "")[:100], 5)
+        except (OSError, RuntimeError, YtmError):
+            hits = []
+        items = [{"id": h.get("id") or "", "title": h.get("title") or "", "artist": h.get("artist") or "",
+                  "duration": int(parse_time(str(h.get("duration") or "")))} for h in hits if h.get("id")]
+        link.send({"t": "results", "to": f.get("from"), "rid": f.get("rid"), "items": items})
+
+
+def relay_apply_cmd(link) -> None:
+    """The host's decisions (written by `ytm jam accept|decline|kick|lock|unlock` and the viewer) go to the room."""
+    cmd = load_json(RELAY_CMD)
+    if not isinstance(cmd, dict):
+        return
+    RELAY_CMD.unlink(missing_ok=True)
+    op = cmd.get("op")
+    if op in ("accept", "decline", "kick") and isinstance(cmd.get("id"), str):
+        link.send({"t": op, "id": cmd["id"][:32]})
+    elif op == "lock":
+        link.send({"t": "lock", "on": True})
+    elif op == "unlock":
+        link.send({"t": "lock", "on": False})
+    elif op == "approve_add":
+        asks = load_json(RELAY_ASKS)
+        asks = asks if isinstance(asks, list) else []
+        n = int(cmd.get("n") or 0)
+        if 0 <= n < len(asks):
+            ask = asks.pop(n)
+            save_json(RELAY_ASKS, asks)
+            enqueue_item({"id": ask["id"], "url": watch_url(ask["id"]), "title": ask.get("title") or "", "artist": ask.get("artist") or ""},
+                         "add" if cfg_insert_mode() == "end" else "playnext")
+
+
+def cfg_insert_mode() -> str:
+    try:
+        return str(setting_value("jam.insert")[0] or "end")
+    except (KeyError, TypeError):
+        return "end"
+
+
+def relay_thread(props: dict) -> None:
+    """The host's bridge (its own thread: the relay socket blocks). Publishes what plays here every 2 s, answers searches and
+    takes the host's decisions. Reconnects with a backoff; stops when the room is no longer this machine's."""
+    import ytm_relay
+    fails = 0
+    while True:
+        cfg = relay_host_cfg()
+        if not cfg:
+            fails = 0
+            time.sleep(5)
+            continue
+        try:
+            link = ytm_relay.HostLink(cfg["url"], cfg["code"], cfg["secret"], timeout=10)
+        except ytm_relay.RelayError as exc:
+            fails += 1
+            dlog(f"relay: cannot reach the room ({exc}); retrying")
+            time.sleep(min(60, 5 * 2 ** min(fails, 4)))
+            continue
+        fails = 0
+        dlog(f"relay: hosting public room {cfg['code']}")
+        last = 0.0
+        try:
+            while True:
+                cur = relay_host_cfg()
+                if not cur or cur.get("code") != cfg["code"]:
+                    break
+                if time.time() - last >= 2:
+                    last = time.time()
+                    loc = jam_local(props)
+                    if loc:
+                        link.publish({"vid": loc["vid"], "title": loc["title"], "pos": loc["pos"], "dur": loc["dur"],
+                                      "state": loc["state"], "idx": loc["index"], "t": int(time.time() * 1000)}, loc["queue"])
+                relay_apply_cmd(link)
+                f = link.next_frame(0.5)
+                if f:
+                    relay_handle(link, f)
+        except ytm_relay.RelayClosed as exc:
+            dlog(f"relay: {exc}")
+        except ytm_relay.RelayError as exc:
+            dlog(f"relay: {exc}")
+        except Exception as exc:  # noqa: BLE001 - the bridge must not die silently
+            dlog(f"relay: {exc.__class__.__name__}: {exc}")
+        finally:
+            link.close()
+        time.sleep(3)
+
+
+VID_RE_PY = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
 def run_remote(c: dict) -> None:
