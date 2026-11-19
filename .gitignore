@@ -1,0 +1,18 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.bak-*
+dl/
+*.tmp
+# credentials and state: never commit these
+oauth.json
+oauth-client.json
+browser.json
+sync.json
+sync-data.json
+phone-link.txt
+config.json
+last-search.json
+last-playlists.json
+*.7z

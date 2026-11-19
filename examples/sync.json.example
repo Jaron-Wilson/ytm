@@ -1,0 +1,1 @@
+{"url": "http://<tailnet-or-lan-address>:8996", "token": "<long random secret, the same on every machine>", "device": "laptop", "yield": true}

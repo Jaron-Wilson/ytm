@@ -1,0 +1,14 @@
+# ~/.config/systemd/user/ytm-sync.service   (systemctl --user enable --now ytm-sync)
+# Bind to a private address (a tailnet or LAN address), never 0.0.0.0.
+[Unit]
+Description=ytm sync service (resume on another device)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/ytm/ytm_sync.py --bind <private-address> --port 8996
+Restart=always
+RestartSec=5
+MemoryMax=64M
+
+[Install]
+WantedBy=default.target

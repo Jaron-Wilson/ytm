@@ -1,0 +1,3131 @@
+#!/usr/bin/env python3
+"""ytm: a terminal YouTube Music player (ytmusicapi search + mpv/yt-dlp streaming + MPRIS).
+
+    ytm play <query|url|videoId> [-n N]   search YouTube Music, stream the top hit (N hits as a queue)
+    ytm queue <query|url|videoId>         append to the queue (starts playing if idle)
+    ytm search <query> [-n N]             list results, no playback
+    ytm pause | resume | toggle           transport
+    ytm resume --all                      resume what pause --all paused, on every machine
+    ytm pause --all                       pause whatever is playing on EVERY machine (via flowlink mediactl)
+    ytm next | prev | stop                stop quits the player
+    ytm login [--oauth] [--file headers.txt]   one-time setup for YOUR library (see README)
+    ytm lib | playlists | liked [--shuffle] | play-playlist "<name or id>" [--shuffle]   (need ytm login)
+        with the Google sign-in (ytm login --oauth) these use the official YouTube Data API v3;
+        the full `ytm lib` view (songs, albums, artists) needs the browser-headers login (ytm login)
+    ytm seek <+-seconds> | vol <0-150|+N|-N> | status [--json|--local] | list
+        status also prints one `also playing:` line per other session that plays now (--local skips that lookup)
+    ytm devices                           every machine that has played with ytm, what it plays, how long ago, plus
+                                          music playing OUTSIDE ytm (browser tabs, apps) where ytm_external.py runs
+    ytm take [device]                     resume that device's session here (default: the one playing most recently, ytm or
+                                          browser/app; it pauses there). A browser session is matched by video id when its
+                                          URL is known, else by a title + artist search
+    ytm send <device> [--browser]         push what plays here to another machine, this one pauses; --browser opens the
+                                          track at this time in that machine's default browser instead
+        (take and send need the sync service, see README "Resume on another device")
+    ytm autoplay [on|off]                 when the queue runs out, keep going with related tracks (YouTube Music radio, on by
+                                          default); play / play-playlist / liked take --no-autoplay to stop at the end
+    ytm skip | back | np | q              aliases: next, previous track (restarts the track after 3 s), status, list
+    ytm yield [on|off]                    when another of your sessions starts playing (browser tab, other ytm device, your
+                                          phone), pause this player; on by default (needs the sync service)
+    ytm view [--mono]  (alias viz)        full-terminal live screen: ASCII album art, progress, queue, level bars; keys:
+                                          space n p + - left right t q
+
+The player is a small background process (`ytm _daemon`): it owns an mpv with an IPC socket
+and exports org.mpris.MediaPlayer2.ytm on the session bus, so playerctl, KDE media keys and the
+flowlink Alt+Q ring (MPRIS) control it too.  Search/play need no login; library commands need `ytm login`.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import re
+import threading
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+WIN = os.name == "nt"
+if WIN:   # config in %APPDATA%\ytm, data and logs in %LOCALAPPDATA%\ytm
+    _LOCAL = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    HOME = Path(os.environ.get("YTM_HOME", _LOCAL / "ytm"))
+    RUN = HOME / "run"
+    PIPE = r"\\.\pipe\ytm-mpv"
+    SOCK = RUN / "mpv.pipe"      # never created; the mpv named pipe is PIPE (a marker path for the code shared with Linux)
+else:
+    HOME = Path(os.environ.get("YTM_HOME", Path.home() / ".local/share/ytm"))
+    RUN = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/ytm-{os.getuid()}") / "ytm"
+    SOCK = RUN / "mpv.sock"
+PIDF = RUN / "daemon.pid"
+STATE = RUN / "state.json"   # now-playing info the daemon keeps for `ytm status`
+LOG = RUN / "daemon.log"
+META = RUN / "meta.json"     # titles + playlist id of what was loaded (for the sync snapshot)
+
+
+# ---------------------------------------------------------------- tools
+
+def mpv_cmd() -> list[str]:
+    if WIN:
+        local = HOME / "mpv" / "mpv.exe"
+        return [str(local) if local.is_file() else (shutil.which("mpv") or "mpv")]
+    exe = shutil.which("mpv") or str(HOME / "root/usr/bin/mpv")
+    return [exe]
+
+
+def mpv_has_option(name: str) -> bool:
+    try:
+        r = subprocess.run(mpv_cmd() + ["--list-options"], capture_output=True, text=True, timeout=10, env=tool_env(),
+                           creationflags=0x08000000 if WIN else 0)
+        return f"--{name}" in r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def tool_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if WIN:
+        env["PATH"] = os.pathsep.join([str(HOME / "venv/Scripts"), str(Path(sys.executable).parent), env.get("PATH", "")])
+        return env
+    lib = HOME / "root/usr/lib/x86_64-linux-gnu"
+    if lib.is_dir():  # user-local mpv libs (no root install)
+        env["LD_LIBRARY_PATH"] = f"{lib}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+    bindirs = [str(HOME / "venv/bin"), str(Path(sys.executable).parent)]
+    env["PATH"] = ":".join(bindirs + [env.get("PATH", "")])
+    if "DBUS_SESSION_BUS_ADDRESS" not in env:
+        bus = Path(f"/run/user/{os.getuid()}/bus")
+        if bus.exists():
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    return env
+
+
+def ytdlp_path() -> str:
+    return shutil.which("yt-dlp", path=tool_env()["PATH"]) or "yt-dlp"
+
+
+# ---------------------------------------------------------------- auth (your library)
+
+def _auth_dir() -> Path:
+    if os.environ.get("YTM_AUTH_DIR"):
+        return Path(os.environ["YTM_AUTH_DIR"])
+    if WIN:   # %APPDATA%\ytm, unless a sync.json already lives in the older %USERPROFILE%\.config\ytm
+        new, old = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "ytm", Path.home() / ".config/ytm"
+        return old if (old / "sync.json").is_file() and not (new / "sync.json").is_file() else new
+    return Path.home() / ".config/ytm"
+
+
+AUTH_DIR = _auth_dir()
+BROWSER_FILE = AUTH_DIR / "browser.json"       # from `ytm login` (request headers)
+OAUTH_FILE = AUTH_DIR / "oauth.json"           # from `ytm login --oauth` (refreshing token)
+OAUTH_CLIENT = AUTH_DIR / "oauth-client.json"  # his Google Cloud client id + secret
+NEED_LOGIN = "ytm: this needs your YouTube Music account. Run: ytm login --oauth (Google sign-in) or ytm login (browser headers); see README"
+
+
+def _private_dir() -> None:
+    AUTH_DIR.mkdir(parents=True, exist_ok=True)
+    if not WIN:   # chmod has no meaning on Windows: the profile folder is already private to the user
+        os.chmod(AUTH_DIR, 0o700)
+
+
+def _lock(path: Path) -> None:
+    if path.exists() and not WIN:
+        os.chmod(path, 0o600)
+
+
+RELOGIN = "Run: ytm login --oauth again"
+
+
+class YtmError(Exception):
+    """An account/API problem with a message fit to show as one line (never contains secrets)."""
+
+
+def browser_yt():
+    """A YTMusic client on the browser-headers login, or None. Never prints secrets."""
+    if not BROWSER_FILE.is_file():
+        return None
+    from ytmusicapi import YTMusic
+    try:
+        return YTMusic(str(BROWSER_FILE))
+    except Exception as exc:  # noqa: BLE001
+        raise YtmError(f"the saved browser login could not be loaded ({exc.__class__.__name__}). Run: ytm login") from None
+
+
+def has_oauth() -> bool:
+    return OAUTH_FILE.exists() or OAUTH_CLIENT.exists()
+
+
+# YouTube Music's internal API answers "HTTP 400: Request contains an invalid argument" to every
+# request made with a Google OAuth token (ytmusicapi 1.12.4, the newest, search included). The same
+# token is fully valid for the official YouTube Data API v3, so the Google sign-in is served from there.
+
+class DataApi:
+    """Minimal YouTube Data API v3 client on the token saved by `ytm login --oauth` (stdlib only)."""
+
+    BASE = "https://www.googleapis.com/youtube/v3/"
+    TOKEN_URL = "https://oauth2.googleapis.com/token"
+
+    def __init__(self) -> None:
+        try:
+            self.tok = json.loads(OAUTH_FILE.read_text())
+            self.client = json.loads(OAUTH_CLIENT.read_text())
+            if not (isinstance(self.tok, dict) and isinstance(self.client, dict)):
+                raise ValueError("not a JSON object")
+            self.tok["refresh_token"], self.client["client_id"], self.client["client_secret"]
+        except Exception as exc:  # noqa: BLE001 - missing, unreadable or damaged file: same advice
+            raise YtmError(f"could not read the saved Google sign-in in {AUTH_DIR} "
+                           f"({exc.__class__.__name__}). {RELOGIN}") from None
+
+    @staticmethod
+    def _call(req) -> tuple[int, dict]:
+        import urllib.error
+        import urllib.request
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, json.loads(r.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            try:
+                body = json.loads(e.read().decode() or "{}")
+            except Exception:  # noqa: BLE001
+                body = {}
+            return e.code, body if isinstance(body, dict) else {}
+        except (OSError, ValueError) as exc:  # URLError, timeouts, DNS, bad JSON
+            why = getattr(exc, "reason", None) or exc
+            raise YtmError(f"could not reach Google ({why}). Check the network and try again") from None
+
+    def _refresh(self) -> None:
+        import urllib.parse
+        import urllib.request
+        data = urllib.parse.urlencode({"client_id": self.client["client_id"], "client_secret": self.client["client_secret"],
+                                       "refresh_token": self.tok["refresh_token"], "grant_type": "refresh_token"}).encode()
+        code, j = self._call(urllib.request.Request(self.TOKEN_URL, data=data))
+        if code != 200 or not j.get("access_token"):
+            err = j.get("error") if isinstance(j.get("error"), str) else f"HTTP {code}"
+            if err == "invalid_client":
+                raise YtmError("Google rejected the saved client ID or secret. Run: ytm login --oauth --setup")
+            raise YtmError(f"the saved Google sign-in was revoked or has expired ({err}). {RELOGIN}")
+        self.tok.update({k: j[k] for k in ("access_token", "expires_in", "scope", "token_type") if k in j})
+        self.tok["expires_at"] = int(time.time()) + int(j.get("expires_in") or 3600)
+        try:  # keep the fresh access token for the next command (same format ytmusicapi wrote)
+            tmp = OAUTH_FILE.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.tok, f)
+            tmp.replace(OAUTH_FILE)
+        except OSError:
+            pass  # read-only config: refresh again next time
+
+    def get(self, path: str, **q) -> dict:
+        import urllib.parse
+        import urllib.request
+        for attempt in (0, 1):
+            if attempt or not self.tok.get("access_token") or int(self.tok.get("expires_at") or 0) - 60 < time.time():
+                self._refresh()
+            code, j = self._call(urllib.request.Request(
+                self.BASE + path + "?" + urllib.parse.urlencode(q),
+                headers={"Authorization": "Bearer " + self.tok["access_token"], "Accept": "application/json"}))
+            if code == 200:
+                return j
+            if code != 401 or attempt:
+                break
+        err = j.get("error") if isinstance(j.get("error"), dict) else {}
+        reason = next((e.get("reason") for e in err.get("errors") or [] if isinstance(e, dict) and e.get("reason")), "")
+        msg = " ".join(str(err.get("message") or "").split())[:160]
+        if code == 401:
+            raise YtmError(f"Google did not accept the saved sign-in (HTTP 401). {RELOGIN}")
+        if reason in ("quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "userRateLimitExceeded"):
+            raise YtmError("the YouTube Data API quota of your Google Cloud project is used up for now. Try again later (daily quota resets at midnight Pacific)")
+        if reason in ("accessNotConfigured", "SERVICE_DISABLED") or "has not been used in project" in msg:
+            raise YtmError("YouTube Data API v3 is not enabled in your Google Cloud project. Enable it at "
+                           "https://console.cloud.google.com/apis/library/youtube.googleapis.com and retry")
+        if reason in ("insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"):
+            raise YtmError(f"the saved sign-in does not have the YouTube permission. {RELOGIN}")
+        if code == 404:
+            raise YtmError("YouTube could not find that playlist (deleted, or private to another account). List yours with: ytm playlists")
+        raise YtmError(f"YouTube Data API {path} failed (HTTP {code} {reason}: {msg}). Try again; if it keeps failing: {RELOGIN.lower()}")
+
+    def pages(self, path: str, limit: int | None = None, **q):
+        """Yield items across all result pages (1 quota unit per page of 50)."""
+        n = 0
+        for _ in range(400):  # hard stop: 20000 items
+            j = self.get(path, maxResults=50, **q)
+            for it in j.get("items") or []:
+                yield it
+                n += 1
+                if limit and n >= limit:
+                    return
+            if not j.get("nextPageToken"):
+                return
+            q["pageToken"] = j["nextPageToken"]
+
+    def playlists(self) -> list[dict]:
+        return [{"playlistId": p["id"], "title": (p.get("snippet") or {}).get("title") or "?",
+                 "count": (p.get("contentDetails") or {}).get("itemCount")}
+                for p in self.pages("playlists", part="snippet,contentDetails", mine="true")]
+
+    def tracks(self, playlist_id: str, limit: int | None = None) -> list[dict]:
+        out = []
+        for it in self.pages("playlistItems", limit=limit, part="snippet", playlistId=playlist_id):
+            sn = it.get("snippet") or {}
+            vid = (sn.get("resourceId") or {}).get("videoId")
+            owner = sn.get("videoOwnerChannelTitle")
+            if not vid or not owner:  # deleted and private videos have no owner
+                continue
+            out.append({"id": vid, "url": watch_url(vid), "title": sn.get("title") or "?",
+                        "artist": owner.removesuffix(" - Topic"), "duration": ""})
+        return out
+
+    def count(self, playlist_id: str) -> int:
+        j = self.get("playlistItems", part="id", playlistId=playlist_id, maxResults=1)
+        return int((j.get("pageInfo") or {}).get("totalResults") or 0)
+
+    def liked(self) -> list[dict]:
+        """Liked music: YouTube Music's "Liked Music" list (LM); if that is empty, liked videos in the Music category."""
+        try:
+            items = self.tracks("LM", limit=5000)
+        except YtmError as exc:
+            if "could not find that playlist" not in str(exc):
+                raise
+            items = []
+        if items:
+            return items
+        for n, v in enumerate(self.pages("videos", part="snippet", myRating="like")):
+            sn = v.get("snippet") or {}
+            if sn.get("categoryId") == "10" and v.get("id"):
+                items.append({"id": v["id"], "url": watch_url(v["id"]), "title": sn.get("title") or "?",
+                              "artist": (sn.get("channelTitle") or "").removesuffix(" - Topic"), "duration": ""})
+            if len(items) >= 200 or n >= 999:
+                break
+        return items
+
+
+def account():
+    """("data", DataApi) for the Google sign-in, ("browser", YTMusic) for browser headers. OAuth first when both exist."""
+    if has_oauth():
+        if OAUTH_FILE.exists() and OAUTH_CLIENT.exists():
+            return "data", DataApi()
+        if not BROWSER_FILE.is_file():
+            raise YtmError(f"the Google sign-in in {AUTH_DIR} is incomplete. {RELOGIN}")
+    yt = browser_yt()
+    if yt is None:
+        raise SystemExit(NEED_LOGIN)
+    return "browser", yt
+
+
+def browser_call(fn, *a, **kw):
+    """Run a ytmusicapi call on the browser login; failures become one clear line."""
+    try:
+        return fn(*a, **kw)
+    except Exception as exc:  # noqa: BLE001
+        first = (str(exc).splitlines() or [""])[0][:120]
+        raise YtmError(f"YouTube Music rejected the browser login ({exc.__class__.__name__}: {first}). "
+                       "Headers expire after a while; run: ytm login") from None
+
+
+def cmd_login(rest: list[str]) -> int:
+    _private_dir()
+    if "--oauth" in rest:
+        # A saved client means no questions: straight to the sign-in link.
+        saved = {}
+        if OAUTH_CLIENT.exists():
+            try:
+                saved = json.loads(OAUTH_CLIENT.read_text())
+            except Exception:  # noqa: BLE001 - a broken file is the same as none
+                saved = {}
+        if "--client-file" in rest:
+            # The JSON Google offers to download for the client: {"installed": {"client_id": ..., "client_secret": ...}}
+            try:
+                src = Path(rest[rest.index("--client-file") + 1]).expanduser()
+                data = json.loads(src.read_text())
+            except IndexError:
+                raise SystemExit("ytm: give the path, e.g. ytm login --oauth --client-file ~/Downloads/client_secret_XXXX.json")
+            except Exception as exc:  # noqa: BLE001 - say what was wrong with the file
+                raise SystemExit(f"ytm: could not read that client file: {exc}")
+            inner = next((data[k] for k in ("installed", "web") if isinstance(data.get(k), dict)), data)
+            if not (inner.get("client_id") and inner.get("client_secret")):
+                raise SystemExit("ytm: that file has no client_id and client_secret in it; download the OAuth client JSON from the Credentials page")
+            saved = {"client_id": inner["client_id"], "client_secret": inner["client_secret"]}
+            OAUTH_CLIENT.write_text(json.dumps(saved))
+            _lock(OAUTH_CLIENT)
+            print(f"Saved the sign-in client to {OAUTH_CLIENT} (private).")
+        cid = os.environ.get("YTM_CLIENT_ID") or saved.get("client_id")
+        sec = os.environ.get("YTM_CLIENT_SECRET") or saved.get("client_secret")
+        if not (cid and sec):
+            if "--setup" not in rest:
+                raise SystemExit(
+                    "ytm: no Google sign-in client is saved on this machine yet.\n"
+                    "One-time setup (about 5 minutes, free):\n"
+                    "  1. https://console.cloud.google.com/apis/library/youtube.googleapis.com  -> Enable\n"
+                    "  2. https://console.cloud.google.com/apis/credentials  -> Create credentials -> OAuth client ID\n"
+                    "     -> type: TVs and Limited Input devices\n"
+                    "  3. ytm login --oauth --client-file <downloaded .json>\n"
+                    "     (or: ytm login --oauth --setup, and paste the client ID and secret)\n"
+                    "After that, ytm login --oauth only shows a link and a code."
+                )
+            import getpass
+            cid = input("Google OAuth client ID (TVs and Limited Input devices): ").strip()
+            sec = getpass.getpass("Client secret (hidden): ").strip()
+            OAUTH_CLIENT.write_text(json.dumps({"client_id": cid, "client_secret": sec}))
+            _lock(OAUTH_CLIENT)
+        from ytmusicapi import setup_oauth
+        try:
+            setup_oauth(cid, sec, str(OAUTH_FILE), open_browser=False)  # prints the URL + code, waits for consent
+        except Exception as exc:  # noqa: BLE001 - wrong client, consent not given, network
+            first = (str(exc).splitlines() or [""])[0][:160]
+            raise SystemExit(f"ytm: the Google sign-in did not complete ({exc.__class__.__name__}: {first}). Check the client ID and "
+                             "secret (ytm login --oauth --setup), approve the code in the browser, then run ytm login --oauth again")
+        OAUTH_CLIENT.write_text(json.dumps({"client_id": cid, "client_secret": sec}))
+        _lock(OAUTH_CLIENT)
+        _lock(OAUTH_FILE)
+        print(f"Saved {OAUTH_FILE} (private).")
+        try:
+            n = len(DataApi().playlists())
+            print(f"Signed in: {n} playlists found. Try: ytm playlists")
+        except YtmError as exc:
+            raise SystemExit(f"ytm: signed in, but the check failed: {exc}")
+        return 0
+    from ytmusicapi import setup
+    if "--file" in rest:
+        try:
+            raw = Path(rest[rest.index("--file") + 1]).expanduser().read_text()
+        except IndexError:
+            raise SystemExit("ytm: give the path, e.g. ytm login --file headers.txt")
+        except OSError as exc:
+            raise SystemExit(f"ytm: could not read that headers file: {exc.strerror or exc}")
+    else:
+        print("Paste the request headers copied from a POST request to music.youtube.com (README, step 4).")
+        print("When done press Enter, then Ctrl-D (Ctrl-Z then Enter on Windows):")
+        raw = sys.stdin.read()
+    try:
+        setup(str(BROWSER_FILE), raw)
+    except Exception as exc:  # noqa: BLE001 - ytmusicapi explains what is missing
+        BROWSER_FILE.unlink(missing_ok=True)
+        raise SystemExit(f"ytm: could not use those headers: {exc}")
+    _lock(BROWSER_FILE)
+    try:
+        browser_yt().get_library_playlists(limit=1)
+    except Exception as exc:  # noqa: BLE001 - tell him, keep the file out of the way
+        BROWSER_FILE.unlink(missing_ok=True)
+        raise SystemExit(f"ytm: those headers did not log in ({exc.__class__.__name__}); copy a fresh POST request and retry")
+    print(f"Logged in. Saved {BROWSER_FILE} (private). Try: ytm playlists")
+    return 0
+
+
+def _dur(t: dict) -> str:
+    return t.get("duration") or ""
+
+
+def track_items(tracks: list[dict]) -> list[dict]:
+    out = []
+    for t in tracks:
+        if t.get("videoId"):
+            artists = ", ".join(a["name"] for a in t.get("artists") or [] if a.get("name"))
+            out.append({"id": t["videoId"], "url": watch_url(t["videoId"]), "title": t.get("title", "?"),
+                        "artist": artists, "duration": _dur(t)})
+    return out
+
+
+def find_playlist(pls: list[dict], name: str) -> dict:
+    if "list=" in name:  # a playlist URL
+        name = name.split("list=", 1)[1].split("&", 1)[0]
+    for p in pls:
+        if name == p["playlistId"]:
+            return p
+    low = name.lower()
+    for p in pls:
+        if p["title"].lower() == low:
+            return p
+    for p in pls:
+        if low in p["title"].lower():
+            return p
+    if " " not in name and len(name) >= 13 and name.startswith(("PL", "OLAK5uy_", "RDCLAK", "UU", "FL", "VL")):
+        return {"playlistId": name.removeprefix("VL"), "title": name}  # an id that is not one of his own playlists
+    raise SystemExit(f"ytm: no playlist matching {name!r} (list them with: ytm playlists)")
+
+
+def play_items(items: list[dict], shuffle: bool = False, plist: str = "", autoplay: bool = True, quiet: bool = False) -> None:
+    if not items:
+        raise SystemExit("ytm: nothing to play")
+    if shuffle:
+        import random
+        random.shuffle(items)
+    ensure_daemon()
+    load(items, "replace", plist, shuffle, autoplay=autoplay)
+    ipc(["set_property", "pause", False])
+    if not quiet:
+        print(f"Playing {len(items)} tracks, first: {fmt(items[0])}")
+
+
+def playlist_rows(pls: list[dict]) -> list[dict]:
+    """Numbered playlist rows; names that repeat are marked (n of m) but never hidden."""
+    from collections import Counter
+    total = Counter(p["title"].lower() for p in pls)
+    seen: Counter = Counter()
+    rows = []
+    for i, p in enumerate(pls):
+        k = p["title"].lower()
+        seen[k] += 1
+        rows.append({"n": i + 1, "id": p["playlistId"], "title": p["title"], "count": p.get("count"), "nth": seen[k], "of": total[k]})
+    return rows
+
+
+def cached_playlists(max_age: float = 300.0) -> list[dict] | None:
+    """His playlists as rows, from the cache when fresh (no API call per play); None when signed out or on failure."""
+    d = load_json(LAST_PLAYLISTS)
+    if isinstance(d, dict) and time.time() - float(d.get("t") or 0) < max_age and isinstance(d.get("rows"), list):
+        return d["rows"]
+    try:
+        kind, acct = account()
+        pls = acct.playlists() if kind == "data" else browser_call(acct.get_library_playlists, limit=None)
+    except (YtmError, SystemExit):
+        return None
+    rows = playlist_rows(pls)
+    save_json(LAST_PLAYLISTS, {"t": time.time(), "rows": rows})
+    return rows
+
+
+LIKED_WORDS = ("liked", "likes", "likedsongs", "liked songs", "favorites", "favourites")
+
+
+def signed_in() -> bool:
+    return BROWSER_FILE.is_file() or (OAUTH_FILE.exists() and OAUTH_CLIENT.exists())
+
+
+def account_target(q: str, only: str | None) -> tuple[str, dict | None] | None:
+    """("liked", None) or ("playlist", row) when what was typed means his liked music or one of his own playlists."""
+    if not signed_in() or only == "song":
+        return None
+    low = q.strip().lower()
+    if only != "playlist" and low in LIKED_WORDS:
+        return "liked", None
+    rows = cached_playlists()
+    if rows:
+        hit = [r for r in rows if r["title"].lower() == low]
+        if hit:
+            return "playlist", hit[0]
+    if only == "playlist":
+        raise SystemExit(f"ytm: no playlist of yours is called {q!r} (list them: ytm playlists)")
+    return None
+
+
+def cmd_library(argv: list[str]) -> int:
+    cmd, rest = argv[0], argv[1:]
+    shuffle = "--shuffle" in rest
+    autoplay = False if "--no-autoplay" in rest else True
+    rest = [a for a in rest if a not in ("--shuffle", "--no-autoplay")]
+    o, rest = out_opts(rest)
+    if cmd in ("play-playlist", "playlist") and rest == ["-"]:
+        rest = [(sys.stdin.readline().split("\t")[0] or "").strip()]
+    if cmd in ("play-playlist", "playlist") and not rest:
+        raise SystemExit('usage: ytm play-playlist "<name or id>" [--shuffle]')
+    kind, acct = account()
+    if cmd in ("lib", "library"):
+        yt = acct if kind == "browser" else browser_yt()  # the full view only exists on the browser login
+        if yt is not None:
+            try:
+                songs = browser_call(yt.get_library_songs, limit=25)
+                print(f"Songs (latest {len(songs)}):")
+                for i, h in enumerate(track_items(songs)):
+                    print("  " + fmt(h, i))
+                for label, fn in (("Albums", yt.get_library_albums), ("Artists", yt.get_library_artists)):
+                    rows = browser_call(fn, limit=10)
+                    print(f"{label} (first {len(rows)}): " + "; ".join(r.get("title") or r.get("artist", "?") for r in rows))
+                print(f"Playlists: {len(browser_call(yt.get_library_playlists, limit=None))} (ytm playlists)")
+                return 0
+            except YtmError as exc:
+                if kind == "browser":
+                    raise
+                print(f"ytm: {exc}", file=sys.stderr)
+                acct = DataApi() if not isinstance(acct, DataApi) else acct
+        print(f"Playlists: {len(acct.playlists())}  (ytm playlists, ytm play-playlist \"<name>\")")
+        print(f"Liked music: {acct.count('LM')}  (ytm liked)")
+        print("Songs, albums and artists are not available with the Google sign-in: YouTube Music only gives the full\n"
+              "library view to the browser-headers login. For that, run: ytm login   (README, Browser headers)")
+    elif cmd == "playlists":
+        pls = acct.playlists() if kind == "data" else browser_call(acct.get_library_playlists, limit=None)
+        rows = playlist_rows(pls)
+        save_json(LAST_PLAYLISTS, {"t": time.time(), "rows": rows})
+        if "--dupes" in rest:
+            rows = [r for r in rows if r["of"] > 1]
+            if not rows:
+                print("No playlist name appears more than once.", file=sys.stderr)
+        if o["any"] or not sys.stdout.isatty():
+            emit_rows(rows, o, ("id", "title", "count"), str)
+            return 0
+        for r in rows:
+            n = r.get("count")
+            mark = f" ({r['nth']} of {r['of']})" if r["of"] > 1 else ""
+            print(f"{r['n']:>3}. {r['title']}{mark}  [{n} tracks]  ({r['id']})" if n not in (None, "") else f"{r['n']:>3}. {r['title']}{mark}  ({r['id']})")
+        if not pls:
+            print("No playlists on this account.")
+    elif cmd in ("play-playlist", "playlist"):
+        if kind == "data":
+            pl = find_playlist(acct.playlists(), " ".join(rest))
+            items = acct.tracks(pl["playlistId"])
+        else:
+            pl = find_playlist(browser_call(acct.get_library_playlists, limit=None), " ".join(rest))
+            items = track_items(browser_call(acct.get_playlist, pl["playlistId"], limit=None).get("tracks", []))
+        if o["any"]:
+            emit_rows(items, o, ("id", "title", "artist", "duration"), str)
+            return 0
+        print(f"Playlist: {pl['title']}")
+        play_items(items, shuffle, pl["playlistId"], autoplay)
+    elif cmd == "liked":
+        if kind == "data":
+            items = acct.liked()
+        else:
+            items = track_items(browser_call(acct.get_liked_songs, limit=200).get("tracks", []))
+        if o["any"]:
+            emit_rows(items, o, ("id", "title", "artist", "duration"), str)
+            return 0
+        play_items(items, shuffle, "LM", autoplay)
+    return 0
+
+
+def account_cmd(fn, argv: list[str]) -> int:
+    """Run an account command; any failure is one clear line on stderr and a non-zero exit, never a traceback."""
+    try:
+        return fn(argv)
+    except YtmError as exc:
+        print(f"ytm: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("ytm: cancelled", file=sys.stderr)
+        return 130
+    except BrokenPipeError:  # e.g. `ytm playlists | head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+    except Exception as exc:  # noqa: BLE001 - last resort, still one line
+        first = (str(exc).splitlines() or [""])[0][:160]
+        print(f"ytm: {argv[0] if argv else 'login'} failed ({exc.__class__.__name__}: {first}). "
+              "Try again; if it keeps failing run ytm login again", file=sys.stderr)
+    return 1
+
+
+# ---------------------------------------------------------------- search
+
+def watch_url(video_id: str) -> str:
+    return f"https://music.youtube.com/watch?v={video_id}"
+
+
+def looks_like_target(q: str) -> bool:
+    return q.startswith(("http://", "https://")) or (
+        len(q) == 11 and q.replace("-", "").replace("_", "").isalnum() and " " not in q)
+
+
+def search(q: str, n: int = 5) -> list[dict]:
+    from ytmusicapi import YTMusic
+    yt = YTMusic()  # public, no login
+    hits = yt.search(q, filter="songs", limit=max(n, 5))
+    if not hits:
+        hits = yt.search(q, filter="videos", limit=max(n, 5))
+    out = []
+    for h in hits:
+        if not h.get("videoId"):
+            continue
+        artists = ", ".join(a["name"] for a in h.get("artists") or [] if a.get("name"))
+        out.append({"id": h["videoId"], "title": h.get("title", "?"), "artist": artists,
+                    "duration": h.get("duration") or "", "album": (h.get("album") or {}).get("name", "")})
+        if len(out) >= n:
+            break
+    return out
+
+
+def resolve(q: str, n: int) -> list[dict]:
+    if looks_like_target(q):
+        url = q if q.startswith("http") else watch_url(q)
+        return [{"url": url, "title": q, "artist": "", "id": ""}]
+    hits = search(q, n)
+    for h in hits:
+        h["url"] = watch_url(h["id"])
+    return hits
+
+
+# ---------------------------------------------------------------- mpv ipc (client)
+
+def _pipe_ipc(cmd: list, timeout: float):
+    """One command over mpv's Windows named pipe (a file in binary mode). A reader thread gives it a timeout."""
+    import threading
+    out: list = []
+
+    def work():
+        try:
+            with open(PIPE, "r+b", buffering=0) as f:
+                f.write((json.dumps({"command": cmd}) + "\n").encode())
+                buf = b""
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        out.append(OSError("mpv closed the pipe"))
+                        return
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        try:
+                            msg = json.loads(line)
+                        except ValueError:
+                            continue
+                        if "error" in msg:
+                            out.append(msg)
+                            return
+        except OSError as exc:
+            out.append(exc)
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout)
+    if not out:
+        raise OSError("mpv did not answer")
+    if isinstance(out[0], OSError):
+        raise out[0]
+    if out[0]["error"] != "success":
+        raise RuntimeError(out[0]["error"])
+    return out[0].get("data")
+
+
+def ipc(cmd: list, timeout: float = 3.0):
+    """One command to mpv over its socket. Returns the 'data' field."""
+    if WIN:
+        return _pipe_ipc(cmd, timeout)
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    s.connect(str(SOCK))
+    s.sendall((json.dumps({"command": cmd}) + "\n").encode())
+    buf = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+        for line in buf.split(b"\n"):
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "error" in msg:
+                s.close()
+                if msg["error"] != "success":
+                    raise RuntimeError(msg["error"])
+                return msg.get("data")
+    s.close()
+    return None
+
+
+def _pid_alive(pid: int) -> bool:
+    if not WIN:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    import ctypes   # os.kill(pid, 0) would TERMINATE the process on Windows
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+    k32.CloseHandle(h)
+    return bool(ok) and code.value == 259     # STILL_ACTIVE
+
+
+def daemon_alive() -> bool:
+    try:
+        pid = int(PIDF.read_text())
+    except (OSError, ValueError):
+        return False
+    if not _pid_alive(pid):
+        return False
+    return True if WIN else SOCK.exists()
+
+
+def ensure_daemon() -> None:
+    if daemon_alive():
+        return
+    RUN.mkdir(parents=True, exist_ok=True)
+    SOCK.unlink(missing_ok=True)
+    log = open(LOG, "ab")
+    if WIN:   # detached, no console window, own process group: survives the shell that started it
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        exe = str(pyw) if pyw.is_file() else sys.executable
+        subprocess.Popen([exe, os.path.abspath(__file__), "_daemon"], env=tool_env(), stdin=subprocess.DEVNULL,
+                         stdout=log, stderr=log, close_fds=True,
+                         creationflags=0x8 | 0x200 | 0x08000000)   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    else:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_daemon"], env=tool_env(),
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    for _ in range(100):
+        if daemon_alive():
+            try:
+                ipc(["get_property", "idle-active"])
+                return
+            except OSError:
+                pass
+        time.sleep(0.1)
+    raise SystemExit(f"ytm: player did not start (see {LOG})")
+
+
+def vid_of(url: str) -> str:
+    """The video id inside a watch / youtu.be url, or the id itself."""
+    import re
+    m = re.search(r"(?:[?&]v=|youtu\.be/)([A-Za-z0-9_-]{11})", url or "")
+    if m:
+        return m.group(1)
+    return url if re.fullmatch(r"[A-Za-z0-9_-]{11}", url or "") else ""
+
+
+PAUSE_WHY = RUN / "pause-why.json"
+
+
+def mark_pause(why: str) -> None:
+    """Say why a pause is about to happen, so the daemon can show it in `ytm status` (the issuer writes, the daemon reads)."""
+    try:
+        RUN.mkdir(parents=True, exist_ok=True)
+        PAUSE_WHY.write_text(json.dumps({"why": why, "t": time.time()}))
+    except OSError:
+        pass
+
+
+def pause_reason() -> str:
+    d = load_json(PAUSE_WHY)
+    if isinstance(d, dict) and time.time() - float(d.get("t") or 0) < 4:
+        return str(d.get("why") or "")
+    return "unknown: not ytm, MPRIS or the sync service (audio device change?)"
+
+
+def write_meta(items: list[dict], mode: str, plist: str, shuffle: bool, autoplay: bool | None = None) -> None:
+    """Remember titles and playlist id next to the player, so the sync snapshot can name the queue."""
+    try:
+        m = json.loads(META.read_text())
+    except (OSError, ValueError):
+        m = {}
+    t = m.get("titles") or {}
+    for it in items:
+        vid = it.get("id") or vid_of(it.get("url", ""))
+        if vid and it.get("title"):
+            t[vid] = f"{it['title']} - {it['artist']}" if it.get("artist") else it["title"]
+    m["titles"] = dict(list(t.items())[-3000:])
+    if mode == "replace":
+        m["list"], m["shuffle"] = plist, shuffle
+        m["seen"], m["radio"] = [], []          # a new session: radio may repeat nothing played from here on
+    if autoplay is not None:
+        m["autoplay"] = bool(autoplay)
+    seen = [x for x in m.get("seen") or [] if isinstance(x, str)]
+    radio = [x for x in m.get("radio") or [] if isinstance(x, str)]
+    for it in items:
+        vid = it.get("id") or vid_of(it.get("url", ""))
+        if vid and vid not in seen:
+            seen.append(vid)
+        if vid and it.get("radio") and vid not in radio:
+            radio.append(vid)
+    m["seen"], m["radio"] = seen[-500:], radio[-500:]
+    try:
+        RUN.mkdir(parents=True, exist_ok=True)
+        META.write_text(json.dumps(m))
+    except OSError:
+        pass
+
+
+def load(items: list[dict], mode: str, plist: str = "", shuffle: bool = False, start: tuple[int, float] | None = None,
+         autoplay: bool | None = None) -> None:
+    write_meta(items, mode, plist, shuffle, autoplay)
+    for i, it in enumerate(items):
+        title = f"{it['title']} - {it['artist']}" if it.get("artist") else it["title"]
+        m = mode if i == 0 else "append"
+        if mode == "append-play" and i > 0:
+            m = "append"
+        opts = []
+        if start and i == start[0] and start[1] > 0:
+            opts.append(f"start={start[1]:.1f}")
+        if it.get("title"):
+            opts.append("force-media-title=" + title.replace(",", " "))
+        opt = ",".join(opts)
+        try:
+            ipc(["loadfile", it["url"], m, -1, opt])      # mpv >= 0.38
+        except RuntimeError:
+            ipc(["loadfile", it["url"], m, opt])          # mpv 0.37
+
+
+# ---------------------------------------------------------------- daemon (mpv + MPRIS)
+
+def run_daemon() -> None:
+    RUN.mkdir(parents=True, exist_ok=True)
+    PIDF.write_text(str(os.getpid()))
+    asyncio.run(daemon_main())
+
+
+async def daemon_main() -> None:
+    ao = os.environ.get("YTM_AO")
+    args = mpv_cmd() + ["--idle=yes", "--no-video", "--no-terminal", "--force-window=no",
+                        f"--input-ipc-server={PIPE if WIN else SOCK}", f"--script-opts=ytdl_hook-ytdl_path={ytdlp_path()}",
+                        "--ytdl-format=bestaudio/best", "--audio-display=no", "--volume=80",
+                        "--keep-open=no"]
+    if ao:
+        args.append(f"--ao={ao}")
+    if WIN:
+        args.append("--vo=null")   # audio only, never a video window
+        if mpv_has_option("media-controls"):
+            args.append("--media-controls=yes")   # Windows System Media Transport Controls: media keys, headphones
+    kw = {"creationflags": 0x08000000} if WIN else {}   # CREATE_NO_WINDOW
+    proc = await asyncio.create_subprocess_exec(*args, env=tool_env(), **kw)
+    if WIN:
+        reader, writer = await open_pipe_connection(proc)
+    else:
+        for _ in range(100):
+            if SOCK.exists():
+                break
+            await asyncio.sleep(0.1)
+        reader, writer = await asyncio.open_unix_connection(str(SOCK))
+    props: dict = {"idle-active": True}
+    mpris = None
+    if not WIN:
+        try:
+            mpris = await start_mpris(writer, props)
+        except Exception as exc:  # noqa: BLE001 - headless machine without a session bus is fine
+            print("ytm: no MPRIS:", exc, flush=True)
+    for i, p in enumerate(["pause", "media-title", "idle-active", "duration", "volume", "playlist-pos",
+                           "playlist-count", "time-pos", "path"]):
+        writer.write((json.dumps({"command": ["observe_property", i + 1, p]}) + "\n").encode())
+    await writer.drain()
+
+    async def pump():
+        while True:
+            line = await reader.readline()
+            if not line:
+                return
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("event") == "property-change":
+                if msg["name"] == "pause" and msg.get("data") is True and not props.get("idle-active"):
+                    props["why"] = pause_reason()
+                    print(f"ytm: paused ({props['why']})", flush=True)
+                elif msg["name"] == "pause":
+                    props["why"] = ""
+                props[msg["name"]] = msg.get("data")
+                write_state(props)
+                if mpris:
+                    try:
+                        mpris.changed()
+                    except Exception:  # noqa: BLE001 - never let MPRIS kill the state pump
+                        import traceback
+                        traceback.print_exc()
+    pt = asyncio.create_task(pump())
+    side = [asyncio.create_task(sync_publisher(props)), asyncio.create_task(sync_commands()),
+            asyncio.create_task(yield_watcher(props)), asyncio.create_task(autoplay_loop(props))]
+    await proc.wait()
+    pt.cancel()
+    for t in side:
+        t.cancel()
+    await asyncio.to_thread(publish_final, props)
+    for f in (SOCK, PIDF, STATE):
+        f.unlink(missing_ok=True)
+
+
+class _PipeReader:
+    """asyncio-style readline() over a blocking Windows pipe handle (read in a worker thread)."""
+
+    def __init__(self, f) -> None:
+        self.f, self.buf = f, b""
+
+    async def readline(self) -> bytes:
+        while b"\n" not in self.buf:
+            try:
+                chunk = await asyncio.to_thread(self.f.read, 65536)
+            except (OSError, ValueError):
+                chunk = b""
+            if not chunk:
+                rest, self.buf = self.buf, b""
+                return rest
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return line + b"\n"
+
+
+class _PipeWriter:
+    def __init__(self, f) -> None:
+        self.f = f
+
+    def write(self, data: bytes) -> None:
+        self.f.write(data)
+
+    async def drain(self) -> None:
+        pass
+
+
+async def open_pipe_connection(proc):
+    """Connect to mpv's named pipe (it appears a moment after mpv starts). The handle is only read after the
+    observe commands are written: a synchronous Windows handle serialises reads and writes."""
+    for _ in range(100):
+        try:
+            f = open(PIPE, "r+b", buffering=0)
+            return _PipeReader(f), _PipeWriter(f)
+        except OSError:
+            if proc.returncode is not None:
+                raise SystemExit("ytm: mpv exited at start (is mpv installed? see README)")
+            await asyncio.sleep(0.1)
+    raise SystemExit("ytm: mpv's pipe did not appear")
+
+
+def write_state(props: dict) -> None:
+    if props.get("idle-active"):
+        status = "stopped"
+    elif props.get("pause"):
+        status = "paused"
+    else:
+        status = "playing"
+    d = {"status": status, "title": props.get("media-title") or "", "volume": props.get("volume"),
+         "position": props.get("time-pos"), "duration": props.get("duration"),
+         "index": props.get("playlist-pos"), "count": props.get("playlist-count"),
+         "radio": vid_of(str(props.get("path") or "")) in RADIO["ids"], "why": props.get("why") or "" if status == "paused" else ""}
+    tmp = STATE.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(d))
+        tmp.replace(STATE)
+    except OSError:   # Windows: a reader has the file open for a moment
+        pass
+
+
+async def start_mpris(writer, props: dict):
+    from dbus_next.aio import MessageBus
+    from dbus_next.service import ServiceInterface, dbus_property, method
+    from dbus_next import Variant, PropertyAccess
+
+    def send(cmd):
+        writer.write((json.dumps({"command": cmd}) + "\n").encode())
+
+    class Root(ServiceInterface):
+        def __init__(self):
+            super().__init__("org.mpris.MediaPlayer2")
+
+        @method()
+        def Raise(self): pass
+
+        @method()
+        def Quit(self):
+            send(["quit"])
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanQuit(self) -> "b": return True
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanRaise(self) -> "b": return False
+
+        @dbus_property(access=PropertyAccess.READ)
+        def HasTrackList(self) -> "b": return False
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Identity(self) -> "s": return "ytm (YouTube Music)"
+
+        @dbus_property(access=PropertyAccess.READ)
+        def DesktopEntry(self) -> "s": return "ytm"
+
+        @dbus_property(access=PropertyAccess.READ)
+        def SupportedUriSchemes(self) -> "as": return ["https"]
+
+        @dbus_property(access=PropertyAccess.READ)
+        def SupportedMimeTypes(self) -> "as": return ["audio/mpeg"]
+
+    class Player(ServiceInterface):
+        def __init__(self):
+            super().__init__("org.mpris.MediaPlayer2.Player")
+
+        def status(self) -> str:
+            if props.get("idle-active", True):
+                return "Stopped"
+            return "Paused" if props.get("pause") else "Playing"
+
+        @method()
+        def Next(self): threading.Thread(target=go_next, daemon=True).start()      # ytm's queue, with autoplay
+
+        @method()
+        def Previous(self): threading.Thread(target=go_previous, daemon=True).start()
+
+        @method()
+        def Pause(self):
+            mark_pause("media key or desktop (MPRIS)")
+            send(["set_property", "pause", True])
+
+        @method()
+        def PlayPause(self):
+            if not props.get("pause"):
+                mark_pause("media key or desktop (MPRIS)")
+            send(["cycle", "pause"])
+
+        @method()
+        def Stop(self):
+            mark_pause("media key or desktop (MPRIS)")
+            send(["stop"])
+
+        @method()
+        def Play(self): send(["set_property", "pause", False])
+
+        @method()
+        def Seek(self, offset: "x"): send(["seek", offset / 1e6])
+
+        @method()
+        def SetPosition(self, track_id: "o", position: "x"): send(["seek", position / 1e6, "absolute"])
+
+        @dbus_property(access=PropertyAccess.READ)
+        def PlaybackStatus(self) -> "s": return self.status()
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Metadata(self) -> "a{sv}":
+            vid = vid_of(str(props.get("path") or ""))
+            title, artist = split_title(str(props.get("media-title") or ""))
+            md = {"mpris:trackid": Variant("o", "/org/ytm/track/" + (re.sub(r"[^A-Za-z0-9]", "_", vid) or "none")),
+                  "xesam:title": Variant("s", title)}
+            if artist:
+                md["xesam:artist"] = Variant("as", [artist])
+            if vid:
+                md["mpris:artUrl"] = Variant("s", f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg")
+            if props.get("duration"):
+                md["mpris:length"] = Variant("x", int(props["duration"] * 1e6))
+            return md
+
+        @dbus_property()
+        def Volume(self) -> "d": return float(props.get("volume") or 0) / 100.0
+
+        @Volume.setter
+        def Volume(self, v: "d"): send(["set_property", "volume", v * 100])
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Position(self) -> "x": return int((props.get("time-pos") or 0) * 1e6)
+
+        @dbus_property()
+        def Shuffle(self) -> "b": return False
+
+        @Shuffle.setter
+        def Shuffle(self, v: "b"): pass
+
+        @dbus_property()
+        def LoopStatus(self) -> "s": return "None"
+
+        @LoopStatus.setter
+        def LoopStatus(self, v: "s"): pass
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Rate(self) -> "d": return 1.0
+
+        @dbus_property(access=PropertyAccess.READ)
+        def MinimumRate(self) -> "d": return 1.0
+
+        @dbus_property(access=PropertyAccess.READ)
+        def MaximumRate(self) -> "d": return 1.0
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanGoNext(self) -> "b": return True
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanGoPrevious(self) -> "b": return True
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanPlay(self) -> "b": return True
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanPause(self) -> "b": return True
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanSeek(self) -> "b": return True
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanControl(self) -> "b": return True
+
+    bus = await MessageBus().connect()
+    root, player = Root(), Player()
+    bus.export("/org/mpris/MediaPlayer2", root)
+    bus.export("/org/mpris/MediaPlayer2", player)
+    await bus.request_name("org.mpris.MediaPlayer2.ytm")
+
+    class Handle:
+        last = None
+
+        def changed(self):
+            cur = (player.status(), props.get("media-title"), props.get("path"))
+            if cur == Handle.last:
+                return
+            Handle.last = cur
+            player.emit_properties_changed({"PlaybackStatus": player.status(), "Metadata": player.Metadata})
+    return Handle()
+
+
+# ---------------------------------------------------------------- sync (resume on another device)
+
+SYNC_FILE = AUTH_DIR / "sync.json"   # {"url": ..., "token": ..., "device": ...}, mode 600, a secret of its own
+HEARTBEAT = 12
+SYNC = {"last": None, "down": False, "force": None}
+
+
+def sync_cfg() -> dict | None:
+    try:
+        c = json.loads(SYNC_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    if not (isinstance(c, dict) and c.get("url") and c.get("token")):
+        return None
+    c["device"] = str(c.get("device") or socket.gethostname().split(".")[0])
+    return c
+
+
+def sync_req(method: str, path: str, body: dict | None = None, timeout: float = 4, cfg: dict | None = None) -> dict:
+    """One call to the sync service. Failures become a YtmError that never contains the token."""
+    import urllib.error
+    import urllib.request
+    cfg = cfg or sync_cfg()
+    if not cfg:
+        raise YtmError(f"no sync service configured ({SYNC_FILE} missing); see README, Resume on another device")
+    req = urllib.request.Request(cfg["url"].rstrip("/") + path, method=method,
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + cfg["token"], "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        raise YtmError("the sync service refused the request" + (" (wrong token?)" if e.code == 401 else f" (HTTP {e.code})")) from None
+    except (OSError, ValueError) as exc:
+        raise YtmError(f"the sync service is unreachable ({getattr(exc, 'reason', None) or exc.__class__.__name__})") from None
+
+
+def build_snapshot(props: dict) -> dict | None:
+    """This player's session as the sync service wants it: full queue (ids + titles), index, position, state."""
+    try:
+        pl = ipc(["get_property", "playlist"]) or []
+    except (OSError, RuntimeError):
+        return None
+    try:
+        meta = json.loads(META.read_text())
+    except (OSError, ValueError):
+        meta = {}
+    titles = meta.get("titles") or {}
+    queue, index = [], 0
+    for e in pl:
+        vid = vid_of(e.get("filename") or "")
+        if not vid:
+            continue
+        if e.get("current"):
+            index = len(queue)
+        queue.append({"id": vid, "title": titles.get(vid) or e.get("title") or ""})
+    if props.get("idle-active"):
+        state = "stopped"
+    else:
+        state = "paused" if props.get("pause") else "playing"
+    return {"state": state, "queue": queue, "index": index, "position": props.get("time-pos") or 0,
+            "duration": props.get("duration") or 0, "shuffle": bool(meta.get("shuffle")), "list": meta.get("list") or "",
+            "autoplay": bool(meta.get("autoplay", True)), "title": props.get("media-title") or "", "daemon": True}
+
+
+def start_session(queue: list[dict], index: int, position: float, plist: str = "", shuffle: bool = False, autoplay: bool = True) -> None:
+    """Load a whole queue here and start track `index` at `position` seconds. Paused while loading so
+    the first entry never plays out loud when index > 0."""
+    items = [{"id": q["id"], "url": watch_url(q["id"]), "title": q.get("title") or "", "artist": ""} for q in queue]
+    index = max(0, min(index, len(items) - 1))
+    mark_pause("loading a session")
+    ipc(["set_property", "pause", True])
+    load(items, "replace", plist, shuffle, start=(index, position), autoplay=autoplay)
+    if index > 0:
+        ipc(["playlist-play-index", index])
+    ipc(["set_property", "pause", False])
+
+
+def log_sync(msg: str) -> None:
+    print("ytm sync:", msg, flush=True)
+
+
+async def sync_publisher(props: dict) -> None:
+    """Publish the session on every change (track, pause, stop, queue, seek) and as a heartbeat."""
+    key = exp = None
+    last_pub = 0.0
+    SYNC["force"] = asyncio.Event()
+    while True:
+        try:
+            await asyncio.wait_for(SYNC["force"].wait(), 1)
+        except asyncio.TimeoutError:
+            pass
+        forced = SYNC["force"].is_set()
+        SYNC["force"].clear()
+        cfg = sync_cfg()
+        if not cfg:
+            continue
+        now = time.time()
+        k = tuple(props.get(n) for n in ("pause", "idle-active", "playlist-pos", "playlist-count", "media-title", "duration"))
+        pos = props.get("time-pos")
+        seeked = False
+        if pos is not None and exp:
+            seeked = abs(pos - (exp[0] + (0 if props.get("pause") else now - exp[1]))) > 3
+        exp = (pos, now) if pos is not None else None
+        if not (forced or k != key or seeked or now - last_pub >= HEARTBEAT):
+            continue
+        key, last_pub = k, now
+        snap = await asyncio.to_thread(build_snapshot, props)
+        if snap is None:
+            continue
+        if snap["queue"]:
+            SYNC["last"] = snap
+        try:
+            await asyncio.to_thread(sync_req, "PUT", "/v1/session/" + cfg["device"], snap, 5, cfg)
+            SYNC["down"] = False
+        except YtmError as exc:
+            if not SYNC["down"]:
+                log_sync(str(exc))
+            SYNC["down"] = True
+
+
+# ---------------------------------------------------------------- autoplay ("radio": keep going with related tracks)
+
+CONFIG_FILE = AUTH_DIR / "config.json"   # {"autoplay": true}
+RADIO_BATCH = 20
+RADIO = {"ids": set(), "last_fail": 0.0}
+
+
+def autoplay_enabled() -> bool:
+    try:
+        return json.loads(CONFIG_FILE.read_text()).get("autoplay", True) is not False
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+def read_meta() -> dict:
+    try:
+        m = json.loads(META.read_text())
+        return m if isinstance(m, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def session_autoplay() -> bool:
+    return autoplay_enabled() and read_meta().get("autoplay", True) is not False
+
+
+def radio_pick(tracks: list[dict], seen: set, n: int = RADIO_BATCH) -> list[dict]:
+    """Up to n playable tracks from a watch-playlist answer, none already played in this session, no repeats inside the batch."""
+    out, got = [], set(seen)
+    for t in tracks:
+        vid = t.get("videoId")
+        if not vid or vid in got:
+            continue
+        got.add(vid)
+        artists = ", ".join(a["name"] for a in t.get("artists") or [] if a.get("name"))
+        out.append({"id": vid, "url": watch_url(vid), "title": t.get("title", "?"), "artist": artists, "duration": _dur(t), "radio": True})
+        if len(out) >= n:
+            break
+    return out
+
+
+def radio_fetch(last_id: str, seen: set) -> list[dict]:
+    from ytmusicapi import YTMusic
+    yt = YTMusic()
+    for limit in (RADIO_BATCH + 10, 50):
+        out = radio_pick(yt.get_watch_playlist(videoId=last_id, radio=True, limit=limit).get("tracks") or [], seen)
+        if out:
+            return out
+    return []
+
+
+def radio_refill() -> int:
+    """Append a batch of related tracks after the last track of this session (starts playing when the player is idle)."""
+    meta = read_meta()
+    seen = [x for x in meta.get("seen") or [] if isinstance(x, str)]
+    if not seen:
+        return 0
+    try:
+        items = radio_fetch(seen[-1], set(seen))
+    except Exception as exc:  # noqa: BLE001 - network, API change: the caller prints one line
+        raise YtmError(f"autoplay could not fetch related tracks ({exc.__class__.__name__})") from None
+    if not items:
+        raise YtmError("autoplay found no related tracks")
+    load(items, "append-play")
+    return len(items)
+
+
+def mark_radio() -> None:
+    RADIO["ids"] = set(read_meta().get("radio") or [])
+
+
+async def autoplay_loop(props: dict) -> None:
+    """Keep the queue topped up: when 2 or fewer tracks remain, or the queue just ran dry, fetch related tracks."""
+    was_active = False
+    while True:
+        await asyncio.sleep(1.5)
+        mark_radio()
+        idle = props.get("idle-active", True)
+        count, pos = props.get("playlist-count") or 0, props.get("playlist-pos")
+        want = (not idle and pos is not None and count - pos - 1 <= 2) or (idle and was_active)
+        was_active = not idle
+        if not want or time.time() < RADIO["last_fail"] + 30 or not session_autoplay():
+            continue
+        try:
+            n = await asyncio.to_thread(radio_refill)
+            if n:
+                log_sync(f"autoplay: added {n} related tracks")
+        except YtmError as exc:
+            RADIO["last_fail"] = time.time()
+            print(f"ytm: {exc}; stopping at the end of the queue", flush=True)
+
+
+def cmd_toggle_config(rest: list[str], key: str, blurb: str) -> int:
+    path = CONFIG_FILE
+    try:
+        cur = json.loads(path.read_text())
+    except (OSError, ValueError):
+        cur = {}
+    if not rest:
+        print(f"{key}: " + ("off" if cur.get(key, True) is False else "on") + f" ({blurb}; ytm {key} on|off)")
+        return 0
+    if rest[0] not in ("on", "off"):
+        raise YtmError(f"usage: ytm {key} [on|off]")
+    cur[key] = rest[0] == "on"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cur))
+    print(f"{key}: {rest[0]}")
+    return 0
+
+
+# ---------------------------------------------------------------- yield (stop when something else of yours starts playing)
+
+YIELD_AFTER = 3.0    # seconds another session must have been playing before ytm yields to it
+YIELD_MARGIN = 0.5   # it must have started this much after ytm did (a tie is a tie: nobody yields)
+
+
+class YieldTracker:
+    """Decides when this player should pause because another session of the same person started playing.
+
+    update() is fed the other sessions every couple of seconds and returns the label of the session to yield
+    to, or None. Pure logic (no I/O, the clock is passed in) so it can be tested with scripted timelines.
+      - a session already playing when the tracker first looked counts as "before us" and never triggers
+        (so `ytm take` from a browser that is still being paused does not make ytm pause itself);
+      - a session must have been playing for YIELD_AFTER seconds, and (unless it is a ytm player, which
+        publishes on every change, or has no position at all) its reported position must have advanced;
+      - it must have started after ytm's own playback began (a session that pauses and starts again counts as new);
+      - after yielding, ytm is paused, so nobody else can be yielded to until ytm plays again: two daemons
+        cannot pause each other back and forth."""
+
+    def __init__(self) -> None:
+        self.seen: dict[str, dict] = {}
+        self.first = True
+
+    def update(self, now: float, local_since: float, local_playing: bool, sessions: list[dict]) -> str | None:
+        """sessions: dicts with key, label, state, pos (reported seconds or None), updated (report stamp), trusted (bool)."""
+        live = {}
+        for s in sessions:
+            if s.get("state") != "playing":
+                continue
+            e = self.seen.get(s["key"])
+            if e is None:
+                e = {"since": -1.0 if self.first else now, "pos0": s.get("pos"), "upd0": s.get("updated"), "adv": False}
+            elif (s.get("pos") is not None and e["pos0"] is not None and s.get("updated") != e["upd0"]
+                  and s["pos"] - e["pos0"] >= 1.5):
+                e["adv"] = True
+            live[s["key"]] = e
+        self.seen = live            # anything not playing this round starts over when it plays again
+        self.first = False
+        if not local_playing:
+            return None
+        for s in sessions:
+            e = live.get(s["key"])
+            if e is None or e["since"] < local_since + YIELD_MARGIN or now - e["since"] < YIELD_AFTER:
+                continue
+            if s.get("trusted") or s.get("pos") is None or e["adv"]:
+                return s["label"]
+        return None
+
+
+def yield_sessions(r: dict, me: str) -> list[dict]:
+    """Other sessions out of a GET /v1/sessions answer, in the shape YieldTracker wants."""
+    out = []
+    for n, d in (r.get("devices") or {}).items():
+        if n != me and d.get("daemon_up"):
+            out.append({"key": "ytm:" + n, "label": n, "state": d.get("state"), "pos": None, "updated": d.get("updated"), "trusted": True})
+    for x in r.get("external") or []:
+        if isinstance(x, dict) and x.get("key"):
+            out.append({"key": f"ext:{x.get('device')}:{x['key']}", "label": x.get("label") or str(x.get("device")),
+                        "state": x.get("state"), "pos": x.get("position"), "updated": x.get("updated"), "trusted": False})
+    return out
+
+
+async def yield_watcher(props: dict) -> None:
+    tr = YieldTracker()
+    local_since, was = 0.0, False
+    while True:
+        await asyncio.sleep(2)
+        cfg = sync_cfg()
+        if not cfg:
+            continue
+        playing = not props.get("idle-active", True) and not props.get("pause")
+        if playing and not was:
+            local_since = time.time()
+        was = playing
+        try:
+            r = await asyncio.to_thread(sync_req, "GET", "/v1/sessions", None, 4, cfg)
+        except YtmError:
+            continue
+        who = tr.update(time.time(), local_since, playing, yield_sessions(r, cfg["device"]))
+        if who and cfg.get("yield", True) is not False:
+            try:
+                mark_pause(f"yield to {who}")
+                await asyncio.to_thread(ipc, ["set_property", "pause", True])
+            except (OSError, RuntimeError):
+                continue
+            log_sync(f"yielded: {who} started playing, ytm paused")
+            if SYNC["force"]:
+                SYNC["force"].set()
+
+
+def cmd_yield(rest: list[str]) -> int:
+    cfg = sync_cfg()
+    if not rest:
+        on = not cfg or cfg.get("yield", True) is not False
+        print("yield: " + ("on" if on else "off") + " (pause ytm when another of your sessions starts playing; ytm yield on|off)")
+        return 0
+    if rest[0] not in ("on", "off"):
+        raise YtmError("usage: ytm yield [on|off]")
+    try:
+        raw = json.loads(SYNC_FILE.read_text())
+    except (OSError, ValueError):
+        raise YtmError(f"no sync service configured ({SYNC_FILE} missing); yield needs it") from None
+    raw["yield"] = rest[0] == "on"
+    tmp = SYNC_FILE.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(raw, f)
+    tmp.replace(SYNC_FILE)
+    print(f"yield: {rest[0]}")
+    return 0
+
+
+def run_remote(c: dict) -> None:
+    if c.get("action") == "pause":
+        mark_pause("remote: " + str(c.get("by") or "another device or the phone page"))
+        ipc(["set_property", "pause", True])
+    elif c.get("action") == "play_ext":      # from the phone page: a browser/app session to play here
+        queue, plist, _hit = resolve_track(c.get("vid") or "", c.get("list") or "", c.get("title") or "", c.get("artist") or "",
+                                           float(c.get("duration") or 0))
+        start_session(queue, 0, float(c.get("position") or 0), plist, False)
+    elif c.get("action") == "play" and c.get("queue"):
+        start_session(c["queue"], int(c.get("index") or 0), float(c.get("position") or 0), c.get("list") or "", bool(c.get("shuffle")),
+                      c.get("autoplay", True) is not False)
+
+
+async def sync_commands() -> None:
+    """Long-poll the service for commands (`take` pauses us, `send` starts something): no ssh between machines."""
+    while True:
+        cfg = sync_cfg()
+        if not cfg:
+            await asyncio.sleep(10)
+            continue
+        try:
+            r = await asyncio.to_thread(sync_req, "GET", f"/v1/cmd/{cfg['device']}?wait=20", None, 30, cfg)
+        except YtmError:
+            await asyncio.sleep(5)
+            continue
+        for c in r.get("cmds") or []:
+            try:
+                await asyncio.to_thread(run_remote, c)
+            except Exception as exc:  # noqa: BLE001 - one bad command must not stop the loop
+                log_sync(f"command {c.get('action')} failed: {exc.__class__.__name__}")
+        if r.get("cmds") and SYNC["force"]:
+            SYNC["force"].set()
+
+
+def publish_final(props: dict) -> None:
+    """The player is quitting: keep what was playing on the service, marked stopped and not receiving."""
+    cfg, last = sync_cfg(), SYNC["last"]
+    if not cfg:
+        return
+    snap = dict(last, state="stopped", daemon=False, position=props.get("time-pos") or last.get("position") or 0) if last else \
+        {"state": "stopped", "queue": [], "daemon": False}
+    try:
+        sync_req("PUT", "/v1/session/" + cfg["device"], snap, 4, cfg)
+    except YtmError:
+        pass
+
+
+EXT: dict = {"list": [], "devices": []}   # non-ytm sessions from the last fetch_sessions (see ytm_external.py)
+
+
+def fetch_sessions(timeout: float = 4) -> tuple[dict, dict, str]:
+    cfg = sync_cfg()
+    r = sync_req("GET", "/v1/sessions", None, timeout, cfg)
+    EXT["list"] = [x for x in (r.get("external") or []) if isinstance(x, dict)]
+    EXT["devices"] = list(r.get("ext_devices") or [])
+    return r.get("now") or time.time(), r.get("devices") or {}, cfg["device"]
+
+
+def ext_pos(x: dict, now: float) -> float:
+    pos = x.get("position") or 0
+    if x.get("state") == "playing":
+        pos += max(0, now - x.get("updated", now))
+    return pos
+
+
+def ext_rank(x: dict) -> tuple:
+    return (x.get("state") == "playing", x.get("played_at") or 0, x.get("updated") or 0)
+
+
+def ext_caps(x: dict, me: str) -> str:
+    bits = ["take: exact" if x.get("vid") else "take: by name",
+            "pause: phone app over " + x["via"] if x.get("remote") else "pause: flowlink" if x.get("pausable", True) else "pause: not possible"]
+    if x.get("device") == me:
+        bits.insert(0, "this machine")
+    return "[" + ", ".join(bits) + "]"
+
+
+def ext_title(x: dict) -> str:
+    return x["title"] + (f" - {x['artist']}" if x.get("artist") else "")
+
+
+def hit_seconds(text: str) -> float | None:
+    try:
+        parts = [int(p) for p in str(text).split(":")]
+    except ValueError:
+        return None
+    sec = 0
+    for p in parts[-3:]:
+        sec = sec * 60 + p
+    return float(sec) if parts else None
+
+
+def resolve_track(vid: str, plist: str, title: str, artist: str, duration: float) -> tuple[list[dict], str, dict | None]:
+    """(queue, playlist id, matched hit or None) for a track seen outside ytm. With a video id: that track, and
+    the rest of its playlist when a playlist id is known (public watch playlist, no login). Without one:
+    search YouTube Music for title + artist, preferring the hit whose length is within 5 s of the reported one."""
+    if vid:
+        queue = [{"id": vid, "title": title}]
+        if plist:
+            try:
+                from ytmusicapi import YTMusic
+                tr = YTMusic().get_watch_playlist(videoId=vid, playlistId=plist, limit=50).get("tracks") or []
+                ids = [t for t in tr if t.get("videoId")]
+                if ids and ids[0]["videoId"] == vid:
+                    queue = [{"id": t["videoId"], "title": t.get("title") or ""} for t in ids]
+            except Exception:  # noqa: BLE001 - the single track is still right
+                pass
+        return queue, plist, None
+    hits = search(f"{title} {artist}".strip(), 5)
+    if not hits:
+        raise YtmError(f'no YouTube Music match for "{title}"' + (f" - {artist}" if artist else ""))
+    best = hits[0]
+    if duration:
+        def off(h: dict) -> float:
+            sec = hit_seconds(h.get("duration"))
+            return abs(sec - duration) if sec is not None else 1e9
+        close = [h for h in hits if off(h) <= 5]
+        best = close[0] if close else best
+    return [{"id": best["id"], "title": best["title"]}], "", best
+
+
+def live_pos(d: dict, now: float) -> float:
+    pos = d.get("position") or 0
+    if d.get("state") == "playing" and d.get("daemon_up"):
+        pos += max(0, now - d.get("updated", now))
+    return pos
+
+
+def mmss(sec: float) -> str:
+    sec = int(max(0, sec))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def ago(sec: float) -> str:
+    sec = int(max(0, sec))
+    if sec < 20:
+        return "just now"
+    if sec < 3600:
+        return f"{max(1, sec // 60)} min ago"
+    if sec < 86400:
+        return f"{sec // 3600} h ago"
+    return f"{sec // 86400} d ago"
+
+
+def last_played(d: dict, now: float) -> float:
+    """Seconds since this device was last playing (0 while it plays)."""
+    if d.get("state") == "playing":
+        return 0.0
+    return now - (d.get("played_at") or d.get("updated") or now)
+
+
+def cur_title(d: dict) -> str:
+    q = d.get("queue") or []
+    if not q:
+        return ""
+    c = q[min(d.get("index") or 0, len(q) - 1)]
+    return c.get("title") or d.get("title") or c["id"]
+
+
+def local_loaded() -> bool:
+    if not daemon_alive():
+        return False
+    try:
+        return not ipc(["get_property", "idle-active"])
+    except (OSError, RuntimeError):
+        return False
+
+
+def resume_hint() -> None:
+    """One line when nothing is loaded here but another device played recently. Never auto-takes; silent if the service is down."""
+    if local_loaded() or not sync_cfg():
+        return
+    try:
+        now, devs, me = fetch_sessions(2)
+    except YtmError:
+        return
+    best = None
+    for n, d in devs.items():
+        if n != me and d.get("queue") and last_played(d, now) < 6 * 3600:
+            if best is None or (d.get("played_at") or 0) > (devs[best].get("played_at") or 0):
+                best = n
+    if best:
+        d = devs[best]
+        t = cur_title(d)
+        verb = "is playing" if d.get("state") == "playing" else "was playing"
+        when = "" if d.get("state") == "playing" else f", {ago(last_played(d, now))}"
+        print(f'{best} {verb} "{t}" at {mmss(live_pos(d, now))}{when}. Run: ytm take {best}')
+    live = [x for x in EXT["list"] if x.get("state") == "playing"]
+    if live:
+        x = max(live, key=ext_rank)
+        where = f"On this machine, {x['app']} (browser)" if x["device"] == me and x["kind"] == "browser" else \
+            "On this machine, " + x["app"] if x["device"] == me else x["label"]
+        print(f'{where} is playing "{ext_title(x)}" at {mmss(ext_pos(x, now))}. Run: ytm take {x["device"]}')
+
+
+def cmd_devices(rest: list[str]) -> int:
+    if "--forget" in rest:
+        i = rest.index("--forget")
+        if i + 1 >= len(rest):
+            raise YtmError("usage: ytm devices --forget <name>")
+        return cmd_forget(rest[i + 1])
+    o, rest = out_opts(rest)
+    now, devs, me = fetch_sessions()
+    if o["any"] or not sys.stdout.isatty():
+        rows = [{"kind": "ytm", "device": n, "state": d.get("state"), "title": cur_title(d), "position": int(live_pos(d, now)),
+                 "duration": int(d.get("duration") or 0), "this": n == me, "player_running": bool(d.get("daemon_up"))} for n, d in devs.items()]
+        rows += [{"kind": "external", "device": x["device"], "state": x["state"], "title": ext_title(x), "position": int(ext_pos(x, now)),
+                  "duration": int(x.get("duration") or 0), "this": x["device"] == me, "label": x["label"]}
+                 for x in EXT["list"] if x.get("state") != "stopped"]
+        for r in rows:
+            r["id"] = r["device"]
+        emit_rows(rows, o, ("device", "state", "title", "position", "duration"), str)
+        return 0
+    ext = [x for x in EXT["list"] if x.get("state") != "stopped"]
+    if not devs and not ext:
+        print("No device has published a session yet (play something with ytm first).")
+        return 0
+    rows = [(devs[n].get("played_at") or devs[n].get("updated") or 0, "ytm", n) for n in devs]
+    rows += [(x.get("played_at") or 0, "ext", x) for x in ext]
+    rows.sort(key=lambda r: -r[0])
+    for _t, kind, n in rows:
+        if kind == "ext":
+            x = n
+            dur = f"/{mmss(x['duration'])}" if x.get("duration") else ""
+            when = "now" if x["state"] == "playing" else (ago(now - x["played_at"]) if x.get("played_at") else "paused")
+            print(f'{x["label"]:<26} {x["state"]:<8} "{ext_title(x)}"  {mmss(ext_pos(x, now))}{dur}  {when}  {ext_caps(x, me)}')
+            continue
+        d = devs[n]
+        tag = f"{n} (this)" if n == me else n
+        if not d.get("queue"):
+            print(f"{tag:<14} idle, nothing played yet")
+            continue
+        q = d["queue"]
+        when = "now" if d["state"] == "playing" else ago(last_played(d, now))
+        note = "" if d.get("daemon_up") else "  [no player running, cannot receive send]"
+        print(f'{tag:<14} {d["state"]:<8} "{cur_title(d)}"  {mmss(live_pos(d, now))}/{mmss(d.get("duration") or 0)}'
+              f'  [{(d.get("index") or 0) + 1}/{len(q)}]  {when}{note}')
+    if EXT["devices"]:
+        print("(music outside ytm is watched on: " + ", ".join(sorted(EXT["devices"])) + ")")
+    return 0
+
+
+def find_device(devs: dict, name: str, extra: list[str] | tuple = ()) -> str:
+    low = name.lower()
+    for n in list(devs) + [e for e in extra if e not in devs]:
+        if n.lower() == low:
+            return n
+    raise YtmError(f"no device called {name!r}; known: " + (", ".join(list(devs) + [e for e in extra if e not in devs]) or "none"))
+
+
+def cmd_take(rest: list[str]) -> int:
+    now, devs, me = fetch_sessions()
+    want = rest[0].split("(")[0].strip().lower() if rest else None
+    cands = []     # (rank, "ytm" | "ext", device, session)
+    for n, d in devs.items():
+        if n != me and d.get("queue") and (want is None or n.lower() == want):
+            cands.append(((d.get("state") == "playing", d.get("played_at") or 0, d.get("updated") or 0), "ytm", n, d))
+    for x in EXT["list"]:
+        if x.get("state") == "stopped" or (want is not None and x["device"].lower() != want):
+            continue
+        if want is None and x["state"] != "playing" and now - (x.get("played_at") or 0) > 6 * 3600:
+            continue          # a tab paused long ago is not "what was playing"
+        cands.append((ext_rank(x), "ext", x["device"], x))
+    if not cands:
+        if want is None:
+            raise YtmError("no other device or browser has a session to take (play something there first)")
+        name = find_device(devs, rest[0].split("(")[0].strip(), EXT["devices"] + [x["device"] for x in EXT["list"]])
+        if name == me:
+            raise YtmError("that is this machine" + (", and no browser or app here is playing outside ytm" if EXT["devices"] else ""))
+        raise YtmError(f"{name} has not played anything yet")
+    _rank, kind, src, d = max(cands, key=lambda c: c[0])
+    if kind == "ext":
+        return take_external(d, now, me)
+    pos = max(0.0, live_pos(d, now) - 2)
+    if d["state"] == "playing" and d.get("daemon_up"):
+        sync_req("POST", f"/v1/cmd/{src}", {"action": "pause", "by": f"take on {me}"})     # pause the source first, so two machines never play at once
+    ensure_daemon()
+    start_session(d["queue"], d.get("index") or 0, pos, d.get("list") or "", bool(d.get("shuffle")), d.get("autoplay", True) is not False)
+    print(f'Took "{cur_title(d)}" from {src} at {mmss(pos)}, track {(d.get("index") or 0) + 1} of {len(d["queue"])}.')
+    if d["state"] == "playing" and d.get("daemon_up"):
+        for _ in range(8):
+            time.sleep(1)
+            try:
+                if fetch_sessions()[1].get(src, {}).get("state") != "playing":
+                    print(f"{src} is paused.")
+                    return 0
+            except YtmError:
+                break
+        print(f"ytm: {src} did not confirm the pause yet; check: ytm devices")
+    elif d["state"] == "playing":
+        print(f"ytm: note: {src} has no player running any more, nothing to pause")
+    return 0
+
+
+def take_external(x: dict, now: float, me: str) -> int:
+    """Take a browser/app session: resolve it (video id from its URL, else a title + artist search), pause the
+    source through that machine's flowlink mediactl, then play it here from the paused position minus 2 s."""
+    queue, plist, hit = resolve_track(x.get("vid") or "", x.get("list") or "", x["title"], x.get("artist") or "",
+                                      float(x.get("duration") or 0))
+    pos = ext_pos(x, now)
+    if x["state"] == "playing" and not x.get("pausable", True):
+        print(f"ytm: note: {x['label']} cannot be paused from here; pause it in its own app")
+    elif x["state"] == "playing":
+        if x.get("remote"):    # a phone seen through a machine's MPRIS proxy: pause just that player, never the host's own
+            sync_req("POST", f"/v1/cmd/{x['host']}.ext", {"action": "pause_player", "player": x["player"]})
+        else:
+            sync_req("POST", f"/v1/cmd/{x['device']}.ext", {"action": "pause"})
+        for _ in range(10):      # wait for the report; the paused position is exact, the estimate drifts by the delay
+            time.sleep(1)
+            try:
+                n2 = fetch_sessions()[0]
+            except YtmError:
+                break
+            cur = next((e for e in EXT["list"] if e["device"] == x["device"] and e["key"] == x["key"]), None)
+            if cur is None or cur["state"] != "playing":
+                if cur is not None and cur.get("position") is not None:
+                    pos = ext_pos(cur, n2)
+                print(f"{x['label']} is paused.")
+                break
+        else:
+            print(f"ytm: {x['label']} did not confirm the pause; it may still be playing (check: ytm devices)")
+    pos = max(0.0, pos - 2)
+    ensure_daemon()
+    start_session(queue, 0, pos, plist, False)
+    how = f'matched by name, not by link: "{hit["title"]}"' + (f" - {hit['artist']}" if hit.get("artist") else "") if hit else \
+        "by video id" + (", continuing its playlist" if len(queue) > 1 else "")
+    print(f'Took "{ext_title(x)}" from {x["label"]} at {mmss(pos)} ({how}).')
+    return 0
+
+
+def cmd_send(rest: list[str]) -> int:
+    browser = "--browser" in rest
+    rest = [r for r in rest if r != "--browser"]
+    if not rest:
+        raise YtmError("usage: ytm send <device> [--browser]")
+    now, devs, me = fetch_sessions()
+    if browser:
+        return send_browser(find_device({}, rest[0], EXT["devices"]), me)
+    dst = find_device(devs, rest[0])
+    if dst == me:
+        raise YtmError("that is this machine")
+    if not devs[dst].get("daemon_up"):
+        raise YtmError(f"{dst} has no ytm player running, so it cannot receive. Start one there first (ytm play <something>), then retry")
+    if not local_loaded():
+        raise YtmError("nothing is playing here to send (start with: ytm play <query>)")
+    props = {n: ipc(["get_property", n]) for n in ("pause", "idle-active", "time-pos", "duration", "media-title")}
+    snap = build_snapshot(props)
+    if not snap or not snap["queue"]:
+        raise YtmError("nothing is playing here to send")
+    pos = max(0.0, (props.get("time-pos") or 0) - 2)
+    t0 = time.time()
+    sync_req("POST", f"/v1/cmd/{dst}", {"action": "play", "queue": snap["queue"], "index": snap["index"], "position": pos,
+                                        "list": snap["list"], "shuffle": snap["shuffle"], "autoplay": snap["autoplay"], "from": me})
+    mark_pause(f"send to {dst}")
+    ipc(["set_property", "pause", True])
+    print(f'Sent "{snap["title"]}" at {mmss(pos)}, track {snap["index"] + 1} of {len(snap["queue"])} to {dst}. This machine is paused.')
+    for _ in range(30):
+        time.sleep(1)
+        try:
+            d = fetch_sessions()[1].get(dst, {})
+        except YtmError:
+            break
+        if d.get("state") == "playing" and (d.get("seen") or 0) > t0:
+            print(f"{dst} is playing.")
+            return 0
+    print(f"ytm: {dst} has not reported playing yet; check: ytm devices (this machine stays paused, resume with: ytm resume)")
+    return 1
+
+
+def send_browser(dst: str, me: str) -> int:
+    """Open what plays here, at this time, in dst's default browser (its ytm_external publisher does the opening,
+    inside that desktop session). This machine pauses."""
+    if dst == me:
+        raise YtmError("that is this machine")
+    if not local_loaded():
+        raise YtmError("nothing is playing here to send (start with: ytm play <query>)")
+    props = {n: ipc(["get_property", n]) for n in ("pause", "idle-active", "time-pos", "duration", "media-title")}
+    snap = build_snapshot(props)
+    if not snap or not snap["queue"]:
+        raise YtmError("nothing is playing here to send")
+    pos = max(0.0, (props.get("time-pos") or 0) - 2)
+    cur = snap["queue"][snap["index"]]
+    sync_req("POST", f"/v1/cmd/{dst}.ext", {"action": "open", "vid": cur["id"], "list": snap["list"], "position": pos,
+                                            "title": cur["title"], "from": me})
+    ipc(["set_property", "pause", True])
+    print(f'Sent "{snap["title"]}" at {mmss(pos)} to {dst}: it opens in that machine\'s default browser. This machine is paused.')
+    return 0
+
+
+def sync_cmd(fn, argv: list[str]) -> int:
+    try:
+        return fn(argv[1:])
+    except YtmError as exc:
+        print(f"ytm: {exc}", file=sys.stderr)
+        return 1
+
+
+# ---------------------------------------------------------------- view (ASCII terminal viewer)
+
+VIZ_AF = "@ytmviz:lavfi=[astats=metadata=1:reset=1]"
+RAMP = " .:-=+*#%@"
+FPS = 12
+
+
+def term_color_mode(mono: bool) -> str:
+    if mono:
+        return "mono"
+    ct = os.environ.get("COLORTERM", "").lower()
+    if ct in ("truecolor", "24bit") or os.environ.get("WT_SESSION"):
+        return "true"
+    if "256" in os.environ.get("TERM", ""):
+        return "256"
+    return "mono"
+
+
+def enable_vt() -> bool:
+    """Windows: switch the console to ANSI escape handling. Always True elsewhere."""
+    if not WIN:
+        return True
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        ok = True
+        for std in (-11, -12):   # stdout, stderr
+            h = k32.GetStdHandle(std)
+            mode = ctypes.c_ulong()
+            if not k32.GetConsoleMode(h, ctypes.byref(mode)):
+                ok = False
+                continue
+            ok = bool(k32.SetConsoleMode(h, mode.value | 0x4)) and ok   # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        return ok
+    except Exception:  # noqa: BLE001
+        return False
+
+
+ART = {"cache": {}, "pending": set(), "failed": {}}
+
+
+def fetch_thumb(vid: str) -> bytes | None:
+    """The track's thumbnail (cached on disk per video id)."""
+    d = HOME / "art"
+    f = d / f"{vid}.jpg"
+    try:
+        if f.is_file():
+            return f.read_bytes()
+    except OSError:
+        pass
+    import urllib.request
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+                                                           headers={"User-Agent": "ytm"}), timeout=6) as r:
+            data = r.read(2_000_000)
+    except OSError:
+        return None
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(data)
+        for old in sorted(d.glob("*.jpg"), key=lambda p: p.stat().st_mtime)[:-200]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return data
+
+
+def image_to_art(data: bytes, w: int, h: int, mode: str) -> list[str]:
+    """Rows of exactly w visible characters: a luminance ramp, coloured with ANSI unless mode is mono. Needs Pillow."""
+    import io
+    from PIL import Image
+    im = Image.open(io.BytesIO(data)).convert("RGB")
+    sq = min(im.size)   # centre square: the thumbnail's side bars are not part of the art
+    l, t = (im.width - sq) // 2, (im.height - sq) // 2
+    im = im.crop((l, t, l + sq, t + sq)).resize((w, h), Image.LANCZOS)
+    px = im.load()
+    rows = []
+    for y in range(h):
+        out, last = [], None
+        for x in range(w):
+            r, g, b = px[x, y]
+            ch = RAMP[min(len(RAMP) - 1, int((0.299 * r + 0.587 * g + 0.114 * b) / 256 * len(RAMP)))]
+            if mode != "mono":
+                col = f"\x1b[38;2;{r};{g};{b}m" if mode == "true" else \
+                    f"\x1b[38;5;{16 + 36 * (r * 6 // 256) + 6 * (g * 6 // 256) + b * 6 // 256}m"
+                if col != last:
+                    out.append(col)
+                    last = col
+            out.append(ch)
+        rows.append("".join(out) + ("\x1b[0m" if mode != "mono" else ""))
+    return rows
+
+
+def logo_art(w: int, h: int) -> list[str]:
+    """A framed text logo, for when there is no Pillow or no thumbnail."""
+    inner = max(1, w - 2)
+    lines = [" ", " ytm ", " YouTube ", " Music ", " ", " (no art) "]
+    rows = ["+" + "-" * inner + "+"]
+    body = max(0, h - 2)
+    pad = max(0, (body - len(lines)) // 2)
+    for i in range(body):
+        k = i - pad
+        txt = lines[k] if 0 <= k < len(lines) else ""
+        rows.append("|" + txt.strip().center(inner)[:inner].ljust(inner) + "|")
+    rows.append("+" + "-" * inner + "+")
+    return rows[:h] if h >= 2 else ["+" + "-" * inner + "+"]
+
+
+def start_art(vid: str, w: int, h: int, mode: str) -> list[str]:
+    """Art rows now (cached, or the logo while a background thread fetches and converts)."""
+    key = (vid, w, h, mode)
+    if key in ART["cache"]:
+        return ART["cache"][key]
+    if not vid or time.time() < ART["failed"].get(key, 0):
+        return logo_art(w, h)
+    if key not in ART["pending"]:
+        ART["pending"].add(key)
+
+        def work() -> None:
+            try:
+                data = fetch_thumb(vid)
+                if data is None:
+                    raise OSError("no thumbnail")
+                ART["cache"][key] = image_to_art(data, w, h, mode)
+                if len(ART["cache"]) > 40:
+                    ART["cache"].pop(next(iter(ART["cache"])))
+            except Exception:  # noqa: BLE001 - no Pillow, no network, bad image: keep the logo, retry in a minute
+                ART["failed"][key] = time.time() + 60
+            finally:
+                ART["pending"].discard(key)
+        import threading
+        threading.Thread(target=work, daemon=True).start()
+    return logo_art(w, h)
+
+
+def db_level(v) -> float:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(1.0, (f + 60.0) / 60.0))   # -60 dB .. 0 dB -> 0..1
+
+
+class Bars:
+    """Bar heights 0..1, driven by the measured level (RMS and left/right peak from mpv's astats filter).
+    The bands are NOT a spectrum: each is the level shaped by a fixed bass-heavy curve, a slow wobble and smoothing."""
+
+    def __init__(self) -> None:
+        self.h: list[float] = []
+
+    def step(self, n: int, rms: float, pl: float, pr: float, t: float) -> list[float]:
+        if len(self.h) != n:
+            self.h = [0.0] * n
+        for i in range(n):
+            x = i / max(1, n - 1)
+            peak = pl + (pr - pl) * x
+            shape = 1.0 - 0.5 * x
+            wob = 0.78 + 0.22 * math.sin(t * 3.1 + i * 1.7) * math.sin(t * 1.3 + i * 0.6)
+            target = min(1.0, (0.6 * rms + 0.4 * peak) * 1.35 * shape * wob)
+            cur = self.h[i]
+            self.h[i] = cur + (target - cur) * 0.65 if target > cur else max(target, cur - 0.09)
+        return self.h
+
+
+def read_levels(meta) -> tuple[float, float, float]:
+    """(rms, peak left, peak right) as 0..1 from the af-metadata map; zeros when there is none."""
+    if not isinstance(meta, dict):
+        return 0.0, 0.0, 0.0
+    g = lambda k: meta.get("lavfi.astats." + k)  # noqa: E731
+    rms = db_level(g("Overall.RMS_level"))
+    pl = db_level(g("1.Peak_level") or g("Overall.Peak_level"))
+    pr = db_level(g("2.Peak_level") or g("1.Peak_level") or g("Overall.Peak_level"))
+    return rms, pl, pr
+
+
+def split_title(t: str) -> tuple[str, str]:
+    if " - " in t:
+        a, b = t.rsplit(" - ", 1)
+        return a, b
+    return t, ""
+
+
+def fit(s: str, w: int) -> str:
+    s = str(s)
+    return s if len(s) <= w else s[:max(0, w - 1)] + "~" if w > 1 else s[:w]
+
+
+def build_frame(cols: int, rows: int, d: dict, art: list[str] | None, bars: list[float] | None, color: bool = True) -> list[str]:
+    """The whole screen as `rows` strings (each may carry ANSI codes). d holds the player state:
+    local, status, title, pos, dur, vol, index, count, next, others (list of strings), msg, vid."""
+    B, R, DIM = ("\x1b[1m", "\x1b[0m", "\x1b[2m") if color else ("", "", "")
+    cols = max(20, cols)
+    out: list[str] = []
+    big = cols >= 64 and rows >= 16
+    aw = ah = 0
+    if big:
+        ah = min(rows - 4, 20)
+        aw = ah * 2
+        if aw > cols // 2:
+            aw, ah = (cols // 2) // 2 * 2, (cols // 2) // 4 * 2
+    rw = cols - (aw + 3 if aw else 0)
+    right: list[str] = []
+    if d.get("local"):
+        t, a = split_title(d.get("title") or "")
+        right.append(B + fit(t or "(loading)", rw) + R)
+        right.append(fit(a, rw))
+        right.append("")
+        pos, dur = d.get("pos") or 0, d.get("dur") or 0
+        tm, td = mmss(pos), mmss(dur)
+        bw = max(8, rw - len(tm) - len(td) - 4)
+        fill = int(bw * min(1.0, pos / dur)) if dur else 0
+        right.append(f"{tm} [" + "=" * max(0, fill - 1) + (">" if fill else "") + "-" * (bw - fill) + f"] {td}")
+        state = (d.get("status") or "stopped").upper()
+        right.append(f"{state}   vol {int(d.get('vol') or 0)}   track {(d.get('index') or 0) + 1}/{d.get('count') or 0}")
+        right.append(DIM + fit("next: " + (d.get("next") or "(end of queue)"), rw) + R)
+        right.append("")
+        if bars is not None:
+            room = max(0, min(10, rows - 3 - len(right) - 1))
+            for lv in range(room, 0, -1):
+                right.append("".join("#" if b * room >= lv - 0.5 else " " for b in bars)[:rw])
+    else:
+        right.append(B + "Nothing is playing on this machine" + R)
+        right.append("")
+        if d.get("others"):
+            right.append("Other devices:")
+            right += [fit("  " + o, rw) for o in d["others"]]
+            if d.get("hint"):
+                right += ["", fit(d["hint"], rw)]
+        else:
+            right.append(fit("Start something with: ytm play <query>", rw))
+    if d.get("msg"):
+        right.append("")
+        right.append(fit(d["msg"], rw))
+    body_h = rows - 2
+    for i in range(body_h):
+        r = right[i] if i < len(right) else ""
+        if aw:
+            left = art[i] if art and i < len(art) else " " * aw
+            out.append(left + R + "\x00" + r)   # left | right: painted separately, so bars never repaint the art
+        else:
+            out.append(r)
+    out.append("")
+    out.append(DIM + fit("space pause  n next  p prev  +/- volume  left/right seek 10s  t take  q quit", cols) + R)
+    return out
+
+
+def paint(prev: list[str] | None, lines: list[str], rcol: int = 0) -> str:
+    """Escape codes that bring the screen from prev to lines, touching only what changed. A line may be
+    "left\x00right": the right part starts at column rcol and is repainted on its own."""
+    buf = []
+    for i, ln in enumerate(lines):
+        old = prev[i] if prev is not None and i < len(prev) else None
+        if old == ln:
+            continue
+        if "\x00" in ln and rcol:
+            left, right = ln.split("\x00", 1)
+            oleft, _, oright = (old or "").partition("\x00")
+            if old is None or left != oleft:
+                buf.append(f"\x1b[{i + 1};1H{left}\x1b[0m")
+            if old is None or right != oright:
+                buf.append(f"\x1b[{i + 1};{rcol}H{right}\x1b[0m\x1b[K")
+        else:
+            buf.append(f"\x1b[{i + 1};1H{ln.replace(chr(0), ' ')}\x1b[0m\x1b[K")
+    return "".join(buf)
+
+
+def read_key(timeout: float) -> str:
+    """One key ('' when none within timeout): ' ', letters, 'LEFT', 'RIGHT', 'UP', 'DOWN'."""
+    if WIN:
+        import msvcrt
+        end = time.time() + timeout
+        while time.time() < end:
+            if msvcrt.kbhit():
+                c = msvcrt.getwch()
+                if c in ("\x00", "\xe0"):
+                    return {"K": "LEFT", "M": "RIGHT", "H": "UP", "P": "DOWN"}.get(msvcrt.getwch(), "")
+                return c
+            time.sleep(0.02)
+        return ""
+    import select
+    if not select.select([sys.stdin], [], [], timeout)[0]:
+        return ""
+    data = os.read(sys.stdin.fileno(), 32).decode("utf-8", "ignore")
+    if data.startswith("\x1b["):
+        return {"C": "RIGHT", "D": "LEFT", "A": "UP", "B": "DOWN"}.get(data[2:3], "")
+    return data[:1]
+
+
+def cmd_view(rest: list[str]) -> int:
+    mono = "--mono" in rest
+    if not (sys.stdout.isatty() and sys.stdin.isatty()) or os.environ.get("TERM", "") == "dumb":
+        print(status_text())
+        return 0
+    vt = enable_vt()
+    mode = term_color_mode(mono) if vt else "mono"
+    color = vt
+    import threading
+    st = {"others": [], "hint": "", "msg": "", "msg_until": 0.0, "busy": False}
+    bars_state = Bars()
+    out = sys.stdout
+    old_term = None
+    if not WIN:
+        import signal
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        old_term = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(0)))
+    out.write("\x1b[?1049h\x1b[?25l\x1b[2J")
+    out.flush()
+    filt = False
+    prev: list[str] | None = None
+    size = (0, 0)
+    q_info = {"t": 0.0, "pl": [], "vid": "", "next": ""}
+    levels = (0.0, 0.0, 0.0)
+
+    def say(msg: str) -> None:
+        st["msg"], st["msg_until"] = msg, time.time() + 6
+
+    def refresh_others() -> None:
+        try:
+            now, devs, me = fetch_sessions(3)
+        except YtmError:
+            return
+        rows_, best = [], None
+        for n, dd in devs.items():
+            if n != me and dd.get("queue"):
+                rows_.append(f'{n}: {dd["state"]} "{cur_title(dd)}" {mmss(live_pos(dd, now))}')
+                if best is None or (dd.get("played_at") or 0) > (devs[best].get("played_at") or 0):
+                    best = n
+        for x in EXT["list"]:
+            if x.get("state") != "stopped":
+                rows_.append(f'{x["label"]}: {x["state"]} "{ext_title(x)}"')
+        st["others"], st["hint"] = rows_[:8], (f"Run: ytm take {best}   (or press t)" if best else "")
+
+    def do_take() -> None:
+        import contextlib
+        import io
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                cmd_take([])
+            say((buf.getvalue().strip().splitlines() or ["took"])[0])
+        except YtmError as exc:
+            say(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            say(f"take failed ({exc.__class__.__name__})")
+        finally:
+            st["busy"] = False
+
+    try:
+        last_other = 0.0
+        while True:
+            t0 = time.time()
+            cols, rws = shutil.get_terminal_size((80, 24))
+            if (cols, rws) != size:
+                size, prev = (cols, rws), None
+                out.write("\x1b[2J")
+            local = daemon_alive()
+            d: dict = {"local": False}
+            if local:
+                try:
+                    d = dict(json.loads(STATE.read_text()), local=True)
+                except (OSError, ValueError):
+                    d = {"local": True, "status": "stopped"}
+                d["pos"], d["dur"], d["vol"] = d.get("position"), d.get("duration"), d.get("volume")
+                d["local"] = d.get("status") != "stopped"
+            if d["local"]:
+                try:
+                    if not filt:
+                        ipc(["af", "add", VIZ_AF])
+                        filt = True
+                    if t0 - q_info["t"] > 1.5:
+                        q_info["t"] = t0
+                        pl = ipc(["get_property", "playlist"]) or []
+                        q_info["pl"] = pl
+                        cur = next((i for i, e in enumerate(pl) if e.get("current")), 0)
+                        q_info["vid"] = vid_of(pl[cur].get("filename") or "") if pl else ""
+                        nxt = pl[cur + 1] if cur + 1 < len(pl) else None
+                        q_info["next"] = (nxt.get("title") or vid_of(nxt.get("filename") or "")) if nxt else ""
+                    levels = read_levels(ipc(["get_property", "af-metadata/ytmviz"])) if d.get("status") == "playing" else (0.0, 0.0, 0.0)
+                except (OSError, RuntimeError):
+                    levels = (0.0, 0.0, 0.0)
+                d["next"] = q_info["next"]
+            else:
+                filt = False
+                if t0 - last_other > 5:
+                    last_other = t0
+                    threading.Thread(target=refresh_others, daemon=True).start()
+                d["others"], d["hint"] = st["others"], st["hint"]
+            d["msg"] = st["msg"] if t0 < st["msg_until"] else ""
+            big = cols >= 64 and rws >= 16
+            ah = min(rws - 4, 20) if big else 0
+            aw = ah * 2
+            if aw > cols // 2:
+                aw, ah = (cols // 2) // 2 * 2, (cols // 2) // 4 * 2
+            art = start_art(q_info["vid"], aw, ah, mode) if (d["local"] and aw) else None
+            nb = max(8, min(60, cols - (aw + 3 if aw else 0)))
+            bars = bars_state.step(nb, *levels, t0) if d["local"] else None
+            frame = build_frame(cols, rws, d, art, bars, color)
+            buf = paint(prev, frame, aw + 4 if aw else 0)
+            if buf:
+                out.write(buf)
+                out.flush()
+            prev = frame
+            key = read_key(max(0.0, 1.0 / FPS - (time.time() - t0)))
+            if key in ("q", "Q", "\x03"):
+                break
+            if not key:
+                continue
+            try:
+                if key == " " and daemon_alive():
+                    ipc(["cycle", "pause"])
+                elif key == "n" and daemon_alive():
+                    ipc(["playlist-next", "force"])
+                elif key == "p" and daemon_alive():
+                    ipc(["playlist-prev", "force"])
+                elif key in ("+", "="):
+                    ipc(["add", "volume", 5.0])
+                elif key in ("-", "_"):
+                    ipc(["add", "volume", -5.0])
+                elif key == "RIGHT":
+                    ipc(["seek", 10.0])
+                elif key == "LEFT":
+                    ipc(["seek", -10.0])
+                elif key in ("t", "T") and not st["busy"]:
+                    st["busy"] = True
+                    say("taking from the most recent other device ...")
+                    threading.Thread(target=do_take, daemon=True).start()
+            except (OSError, RuntimeError):
+                pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if filt and daemon_alive():
+            try:
+                ipc(["af", "remove", "@ytmviz"])
+            except (OSError, RuntimeError):
+                pass
+        out.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+        out.flush()
+        if old_term is not None:
+            import termios
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term)
+    return 0
+
+
+# ---------------------------------------------------------------- cli
+
+def fmt(h: dict, i: int | None = None) -> str:
+    pre = f"{i + 1:>2}. " if i is not None else ""
+    d = f" [{h['duration']}]" if h.get("duration") else ""
+    a = f" - {h['artist']}" if h.get("artist") else ""
+    return f"{pre}{h['title']}{a}{d}"
+
+
+def need_daemon() -> None:
+    if not daemon_alive():
+        raise SystemExit("ytm: nothing is playing (start with: ytm play <query>)")
+
+
+def parse_n(argv: list[str], default: int) -> tuple[list[str], int]:
+    n = default
+    if "-n" in argv:
+        i = argv.index("-n")
+        n = int(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
+    return argv, n
+
+
+def status_text() -> str:
+    try:
+        d = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return "stopped" if daemon_alive() else "not running"
+    if d["status"] == "stopped":
+        return "stopped"
+    pos, dur = d.get("position") or 0, d.get("duration") or 0
+    return (f"{d['status']}: {d['title']}  {int(pos) // 60}:{int(pos) % 60:02d}/{int(dur) // 60}:{int(dur) % 60:02d}"
+            f"  vol {int(d.get('volume') or 0)}  [{(d.get('index') or 0) + 1}/{d.get('count') or 0}]" + ("  [radio]" if d.get("radio") else "")
+            + (f"  (paused by {d['why']})" if d["status"] == "paused" and d.get("why") else ""))
+
+
+def also_lines(now: float, devs: dict, ext: list[dict], me: str) -> list[str]:
+    """One line per OTHER session that is playing right now (other ytm devices, browsers, apps, a phone)."""
+    out = []
+    for n, d in devs.items():
+        if n != me and d.get("state") == "playing" and d.get("daemon_up") and d.get("queue"):
+            out.append(f'also playing: {n}  "{cur_title(d)}"  {mmss(live_pos(d, now))}/{mmss(d.get("duration") or 0)}   (ytm take {n})')
+    for x in sorted((x for x in ext if x.get("state") == "playing"), key=lambda x: -(x.get("played_at") or 0)):
+        art = f" - {x['artist']}" if x.get("artist") else ""
+        dur = f"/{mmss(x['duration'])}" if x.get("duration") else ""
+        out.append(f'also playing: {x["label"]}  "{x["title"]}"{art}  {mmss(ext_pos(x, now))}{dur}   (ytm take {x["device"]})')
+    return out
+
+
+def also_playing() -> list[str]:
+    """The lines above from one quick sync request; empty and silent when there is no service or it is slow."""
+    if not sync_cfg():
+        return []
+    try:
+        now, devs, me = fetch_sessions(1)
+    except YtmError:
+        return []
+    return also_lines(now, devs, EXT["list"], me)
+
+
+def pause_all(resume: bool = False) -> int:
+    """Pause our player here, then ask the local flowlink (mediactl plugin) to pause everything
+    playing on this machine and on every other machine on the tailnet."""
+    import urllib.request
+    if daemon_alive() and not resume:
+        try:
+            mark_pause("ytm pause --all")
+            ipc(["set_property", "pause", True])
+        except (OSError, RuntimeError):
+            pass
+    tok = next((p for p in (Path.home() / ".config/flowlink/local-token", Path.home() / "flowlink-tab/config/local-token",
+                            Path(os.environ.get("APPDATA", "")) / "flowlink/local-token") if p.is_file()), None)
+    if tok is None:
+        print("ytm: no flowlink here; only the local player was paused")
+        return 1
+    req = urllib.request.Request("http://127.0.0.1:24811/v1/mediactl/" + ("resume" if resume else "pause"), data=b'{"fanout": true}', method="POST",
+                                 headers={"Authorization": "Bearer " + tok.read_text().strip(),
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            res = json.loads(r.read().decode()).get("results", {})
+    except Exception as exc:  # noqa: BLE001
+        print(f"ytm: flowlink pause failed: {exc}")
+        return 1
+    for m, r in res.items():
+        print(f"{m}: " + (f"error {r['error']}" if isinstance(r, dict) else (", ".join(r) or "nothing playing")))
+    return 0
+
+
+# ---------------------------------------------------------------- cli: output, numbers, stdin, seek
+
+LAST_SEARCH = HOME / "last-search.json"
+LAST_PLAYLISTS = HOME / "last-playlists.json"
+
+
+def tsv_clean(x) -> str:
+    return str("" if x is None else x).replace("\t", " ").replace("\n", " ").replace("\r", " ")
+
+
+def out_opts(rest: list[str]) -> tuple[dict, list[str]]:
+    """Pull --ids / --json / --jsonl / --format <template> out of the arguments."""
+    o = {"ids": False, "json": False, "jsonl": False, "fmt": None, "any": False}
+    keep, i = [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("--ids", "--json", "--jsonl"):
+            o[a[2:]] = True
+        elif a == "--format":
+            if i + 1 >= len(rest):
+                raise SystemExit("ytm: --format needs a template, e.g. --format '{title} - {artist}'")
+            o["fmt"] = rest[i + 1]
+            i += 1
+        else:
+            keep.append(a)
+        i += 1
+    o["any"] = bool(o["ids"] or o["json"] or o["jsonl"] or o["fmt"])
+    return o, keep
+
+
+class _Safe(dict):
+    def __missing__(self, key):
+        raise KeyError(key)
+
+
+def fmt_template(t: str, row: dict) -> str:
+    try:
+        return t.replace(r"\t", "\t").replace(r"\n", "\n").format_map(_Safe({k: ("" if v is None else v) for k, v in row.items()}))
+    except (KeyError, IndexError, ValueError) as exc:
+        raise SystemExit(f"ytm: bad --format template ({exc.__class__.__name__}: {exc}); fields: " + ", ".join(sorted(row))) from None
+
+
+def emit_rows(rows: list[dict], o: dict, cols: tuple, human) -> None:
+    """One result per line. A terminal gets the human view; a pipe gets tab-separated `cols`; --json, --jsonl, --ids
+    and --format override both."""
+    if o["json"]:
+        print(json.dumps(rows, ensure_ascii=False))
+    elif o["jsonl"]:
+        for r in rows:
+            print(json.dumps(r, ensure_ascii=False))
+    elif o["ids"]:
+        for r in rows:
+            print(r.get("id", ""))
+    elif o["fmt"]:
+        for r in rows:
+            print(fmt_template(o["fmt"], r))
+    elif sys.stdout.isatty():
+        for i, r in enumerate(rows):
+            print(human(r, i))
+    else:
+        for r in rows:
+            print("\t".join(tsv_clean(r.get(c)) for c in cols))
+
+
+def save_json(path: Path, obj) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(obj, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def load_json(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def piped_stdin() -> bool:
+    import stat
+    try:
+        m = os.fstat(sys.stdin.fileno()).st_mode
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISFIFO(m) or stat.S_ISREG(m)
+
+
+def parse_refs(tokens: list[str]) -> list[int] | None:
+    """`3`, `1 4 6`, `2-5` -> [3] / [1, 4, 6] / [2, 3, 4, 5]; None when the tokens are not all numbers."""
+    import re
+    out: list[int] = []
+    for t in tokens:
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", t)
+        if not m:
+            return None
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) else a
+        if b < a or b - a > 200:
+            raise SystemExit(f"ytm: bad range {t!r}")
+        out += list(range(a, b + 1))
+    return out or None
+
+
+def stdin_items() -> list[dict]:
+    """Tracks from piped lines: video ids, YouTube / YouTube Music URLs, ytm's own tab-separated lines, or free text queries."""
+    items = []
+    for raw in sys.stdin.read().splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        parts = ln.split("\t")
+        first = parts[0].strip()
+        if looks_like_target(first):
+            vid = vid_of(first)
+            it = {"id": vid, "url": watch_url(vid) if vid else first, "title": (parts[1] if len(parts) > 1 else first),
+                  "artist": parts[2] if len(parts) > 2 else ""}
+            items.append(it)
+        else:
+            hits = resolve(first, 1)
+            if hits:
+                items.append(hits[0])
+            else:
+                print(f"ytm: no result for {first!r}", file=sys.stderr)
+    return items
+
+
+def remember_search(q: str, hits: list[dict]) -> None:
+    save_json(LAST_SEARCH, {"t": time.time(), "query": q, "results": hits})
+
+
+def last_search() -> list[dict]:
+    d = load_json(LAST_SEARCH)
+    return [h for h in (d or {}).get("results") or [] if isinstance(h, dict) and h.get("id")] if isinstance(d, dict) else []
+
+
+def with_url(h: dict) -> dict:
+    return dict(h, url=watch_url(h["id"]))
+
+
+def pick_items(rest: list[str], n: int, interactive: bool, force_search: bool) -> tuple[list[dict], list[str]]:
+    """The tracks `ytm play` / `ytm queue` should use, and a label for each ("#3" when taken from the last search)."""
+    if rest == ["-"] or (not rest and piped_stdin()):
+        items = stdin_items()
+        return items, [""] * len(items)
+    q = " ".join(rest)
+    if interactive:
+        hits = [with_url(h) for h in search(q, 8)]
+        if not hits:
+            return [], []
+        remember_search(q, hits)
+        for i, h in enumerate(hits):
+            print(fmt(h, i))
+        if not sys.stdin.isatty():
+            raise SystemExit("ytm: -i needs a terminal")
+        try:
+            ans = input("Pick a number (Enter cancels): ").strip()
+        except EOFError:
+            ans = ""
+        refs = parse_refs(ans.split()) if ans else None
+        if not refs or any(r < 1 or r > len(hits) for r in refs):
+            raise SystemExit("ytm: cancelled" if not ans else f"ytm: pick 1-{len(hits)}")
+        return [hits[r - 1] for r in refs], [f"#{r}" for r in refs]
+    if force_search:
+        items = resolve(q, n)
+        return items, [""] * len(items)
+    refs = parse_refs(rest)
+    if refs is not None:
+        last = last_search()
+        if not last:
+            raise SystemExit(f"ytm: no search to take #{refs[0]} from; run ytm search <query> first (or ytm queue --search {q} to search for that text)")
+        bad = [r for r in refs if r < 1 or r > len(last)]
+        if bad:
+            raise SystemExit(f"ytm: the last search has {len(last)} results, there is no #{bad[0]} (search for the text with: ytm queue --search {q})")
+        return [with_url(last[r - 1]) for r in refs], [f"#{r}" for r in refs]
+    if looks_like_target(q):
+        items = resolve(q, 1)
+        return items, [""] * len(items)
+    last = last_search()
+    low = q.lower()
+    same = [i for i, h in enumerate(last) if low in (h.get("title") or "").lower()]
+    if len(same) == 1:
+        return [with_url(last[same[0]])], [f"#{same[0] + 1}"]
+    items = resolve(q, n)
+    return items, [""] * len(items)
+
+
+def tm(sec: float) -> str:
+    return mmss(sec)
+
+
+def parse_seek(arg: str) -> tuple[str, float]:
+    """("rel", +-seconds) | ("abs", seconds) | ("pct", 0..100). Raises ValueError for anything else.
+    10, +10, -12, 5s, -30s, 1m, +1m30s are relative (a bare positive number too); 1:30, 1:02:03, @90 are absolute; 50% is a percentage."""
+    import re
+    a = arg.strip()
+    if not a:
+        raise ValueError(a)
+    if a.endswith("%"):
+        v = float(a[:-1])
+        if not 0 <= v <= 100:
+            raise ValueError(a)
+        return "pct", v
+    if a.startswith("@"):
+        v = float(a[1:])
+        if v < 0:
+            raise ValueError(a)
+        return "abs", v
+    if ":" in a:
+        parts = [float(p) for p in a.split(":")]
+        if len(parts) > 3 or any(p < 0 for p in parts):
+            raise ValueError(a)
+        sec = 0.0
+        for p in parts:
+            sec = sec * 60 + p
+        return "abs", sec
+    m = re.fullmatch(r"([+-]?)((?:\d+(?:\.\d+)?[hms]?)+)", a)
+    if not m or not any(ch.isdigit() for ch in a):
+        raise ValueError(a)
+    total = 0.0
+    for num, unit in re.findall(r"(\d+(?:\.\d+)?)([hms]?)", m.group(2)):
+        total += float(num) * {"h": 3600, "m": 60, "s": 1, "": 1}[unit]
+    return "rel", -total if m.group(1) == "-" else total
+
+
+SEEK_USAGE = """usage: ytm seek <where>
+  relative   +10   -12   10   5s   -30s   1m   +1m30s
+  absolute   1:30  0:45  1:02:03  @90
+  percent    50%
+also: ytm ff [seconds]   ytm rw [seconds]   ytm restart   (seeking past the end goes to the next track)"""
+
+
+def do_seek(arg: str) -> int:
+    try:
+        kind, v = parse_seek(arg)
+    except ValueError:
+        raise SystemExit(f"ytm: cannot read {arg!r} as a time\n{SEEK_USAGE}") from None
+    pos = float(ipc(["get_property", "time-pos"]) or 0)
+    dur = float(ipc(["get_property", "duration"]) or 0)
+    target = pos + v if kind == "rel" else v if kind == "abs" else dur * v / 100
+    label = f"{v:+.0f}s" if kind == "rel" else f"@{tm(v)}" if kind == "abs" else f"{v:g}%"
+    target = max(0.0, target)
+    if dur and target >= dur - 0.2:
+        go_next()
+        time.sleep(0.15)
+        print(f"seek {label} -> past the end, next track")
+        return 0
+    ipc(["seek", target, "absolute"])
+    time.sleep(0.15)
+    print(f"seek {label} -> {tm(float(ipc(['get_property', 'time-pos']) or target))}/{tm(dur)}")
+    return 0
+
+
+def queue_rows() -> list[dict]:
+    meta = read_meta()
+    radio, titles = set(meta.get("radio") or []), meta.get("titles") or {}
+    rows = []
+    for i, e in enumerate(ipc(["get_property", "playlist"]) or []):
+        vid = vid_of(e.get("filename") or "")
+        full = e.get("title") or titles.get(vid) or e.get("filename") or ""
+        t, a = split_title(full) if vid else (full, "")
+        rows.append({"n": i + 1, "id": vid, "title": t, "artist": a, "duration": "", "current": bool(e.get("current")), "radio": vid in radio})
+    return rows
+
+
+def cmd_queue_list(rest: list[str]) -> int:
+    o, rest = out_opts(rest)
+    rows = queue_rows()
+    emit_rows(rows, o, ("id", "title", "artist", "duration"),
+              lambda r, i: ("> " if r["current"] else "  ") + f"{r['n']}. {r['title']}" + (f" - {r['artist']}" if r["artist"] else "")
+              + ("  [radio]" if r["radio"] else ""))
+    if sys.stdout.isatty() and not o["any"]:
+        pos = next((i for i, r in enumerate(rows) if r["current"]), 0)
+        left = (ipc(["get_property", "playtime-remaining"]) or 0) if rows else 0
+        print(f"{len(rows)} tracks, {len(rows) - pos - 1} after the current one" + (f", about {tm(left)} left in this track" if left else ""))
+    return 0
+
+
+def queue_index(arg: str, count: int) -> int:
+    try:
+        n = int(arg)
+    except ValueError:
+        raise SystemExit(f"ytm: {arg!r} is not a queue position (see: ytm queue)") from None
+    if not 1 <= n <= count:
+        raise SystemExit(f"ytm: the queue has {count} tracks, there is no #{n}")
+    return n - 1
+
+
+def go_previous() -> None:
+    """Restart the current track when it is more than 3 s in, else the previous queue item (the first track restarts)."""
+    pos = ipc(["get_property", "time-pos"]) or 0
+    idx = ipc(["get_property", "playlist-pos"]) or 0
+    if pos > 3 or idx <= 0:
+        ipc(["seek", 0, "absolute"])
+    else:
+        ipc(["playlist-prev", "force"])
+
+
+def go_next() -> None:
+    """Next track; on the last one, autoplay first fetches related tracks so the queue does not just stop."""
+    pos, count = ipc(["get_property", "playlist-pos"]), ipc(["get_property", "playlist-count"]) or 0
+    if pos is not None and pos >= count - 1 and session_autoplay():
+        try:
+            radio_refill()
+        except YtmError as exc:
+            print(f"ytm: {exc}; stopping at the end of the queue", file=sys.stderr)
+    ipc(["playlist-next", "force"])
+
+
+def status_fields() -> dict:
+    d = load_json(STATE) if daemon_alive() else None
+    if not isinstance(d, dict):
+        return {"state": "stopped" if daemon_alive() else "not running", "title": "", "artist": "", "pos": "0:00", "dur": "0:00",
+                "vol": 0, "index": 0, "count": 0, "radio": False, "why": ""}
+    t, a = split_title(d.get("title") or "")
+    return {"state": d.get("status") or "stopped", "title": t, "artist": a, "pos": tm(d.get("position") or 0), "dur": tm(d.get("duration") or 0),
+            "vol": int(d.get("volume") or 0), "index": (d.get("index") or 0) + 1, "count": d.get("count") or 0,
+            "radio": bool(d.get("radio")), "why": d.get("why") or ""}
+
+
+def cmd_status(rest: list[str]) -> int:
+    quiet = "-q" in rest or "--quiet" in rest
+    fmt_t = None
+    if "--format" in rest:
+        i = rest.index("--format")
+        if i + 1 >= len(rest):
+            raise SystemExit("ytm: --format needs a template, e.g. --format '{state} {title} {pos}/{dur}'")
+        fmt_t = rest[i + 1]
+    time.sleep(0.15)
+    f = status_fields()
+    playing = f["state"] == "playing"
+    if quiet:
+        return 0 if playing else 1
+    if "--json" in rest:
+        print(json.dumps(f, ensure_ascii=False))
+    elif fmt_t:
+        print(fmt_template(fmt_t, f))
+    else:
+        print(status_text())
+        if "--local" not in rest:
+            for ln in also_playing():
+                print(ln)
+    return 0 if playing else 1
+
+
+def cmd_forget(name: str) -> int:
+    import urllib.error
+    import urllib.request
+    cfg = sync_cfg()
+    if not cfg:
+        raise YtmError(f"no sync service configured ({SYNC_FILE} missing)")
+    req = urllib.request.Request(cfg["url"].rstrip("/") + "/v1/device/" + name, method="DELETE", headers={"Authorization": "Bearer " + cfg["token"]})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            res = json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        raise YtmError(f"the sync service refused the request (HTTP {e.code})") from None
+    except (OSError, ValueError) as exc:
+        raise YtmError(f"the sync service is unreachable ({getattr(exc, 'reason', None) or exc.__class__.__name__})") from None
+    print(f"forgot {name}" if res.get("forgot") else f"no device called {name!r}")
+    return 0
+
+
+HELP = """ytm: a terminal YouTube Music player (mpv + yt-dlp + ytmusicapi)
+
+PLAY
+  ytm play "daft punk get lucky"       search, play the top hit (-n 5 queues five hits; -i to pick; --no-autoplay)
+  ytm play 3                           play result #3 of your last `ytm search` (also: 1 4 6, 2-5)
+  ytm playlist 2                       play playlist #2 from `ytm playlist` (or a name; --shuffle; needs ytm login)
+  ytm liked --shuffle                  your liked songs   ytm play-playlist "<name or id>"
+
+QUEUE
+  ytm queue "song name"                add to the queue (numbers, ranges, -, -i work like play)
+  ytm queue                            show the queue (alias: ytm q, ytm list)
+  ytm jump 3 | ytm remove 3 | ytm clear
+
+CONTROL
+  ytm pause | resume | toggle | next | prev | stop        ytm vol 50 | vol +5
+  ytm seek 5s | -30s | 1m30s | 1:30 | @90 | 50%          ytm ff [s] | rw [s] | restart
+  ytm status [--json | --format '{state} {title} {pos}/{dur}' | -q | --local]     ytm pause --all | resume --all
+
+LIBRARY AND SEARCH
+  ytm search "some artist" [-n 8]        numbered results; lists accept --ids, --json, --jsonl, --format '{title} - {artist}'
+  ytm playlists | lib | login [--oauth]
+
+DEVICES
+  ytm devices [--forget <name>]        ytm take [device]      ytm send <device>      ytm resume --from <device>
+
+VIEWER
+  ytm view [--mono]                    full-screen ASCII album art, progress and level bars (alias: viz)
+
+SETTINGS
+  ytm yield [on|off]    pause when another of your sessions starts playing
+  ytm autoplay [on|off] keep going with related tracks when the queue runs out
+
+PIPES   ytm search "some artist" | head -3 | ytm queue -     ytm liked --ids | shuf | head -20 | ytm play -
+ALIASES skip=next  back,previous=prev  np,now=status  q=list  ff/rw  restart  pl=playlist  viz=view
+"""
+
+ALIASES = {"skip": "next", "back": "prev", "previous": "prev", "np": "status", "now": "status", "q": "list",
+           "playpause": "toggle", "unpause": "resume", "pl": "playlist", "viz": "view", "ls": "list"}
+KNOWN = ["play", "queue", "search", "pause", "resume", "toggle", "next", "prev", "stop", "seek", "vol", "status", "list", "login", "lib",
+         "playlists", "play-playlist", "playlist", "liked", "devices", "take", "send", "yield", "autoplay", "view", "help", "ff", "rw",
+         "restart", "jump", "remove", "clear", "skip", "back", "previous", "np", "now", "q", "pl", "viz", "library", "pause-all", "resume-all"]
+
+
+def cmd_play_queue(cmd: str, rest: list[str]) -> int:
+    rest, n = parse_n(rest, 1)
+    autoplay = False if "--no-autoplay" in rest else None
+    interactive = "-i" in rest
+    force = "--search" in rest
+    rest = [a for a in rest if a not in ("--no-autoplay", "-i", "--search")]
+    only = "song" if "--song" in rest else "playlist" if "--playlist" in rest else None
+    shuffle = "--shuffle" in rest
+    rest = [a for a in rest if a not in ("--song", "--playlist", "--shuffle")]
+    if cmd == "queue" and not rest and not piped_stdin():
+        return cmd_queue_list(rest)
+    q_text = " ".join(rest)
+    if rest and rest != ["-"] and not interactive and not force and parse_refs(rest) is None and not looks_like_target(q_text):
+        tgt = account_target(q_text, only)
+        if tgt and tgt[0] == "liked":
+            if cmd == "play":
+                return account_cmd(cmd_library, ["liked"] + (["--shuffle"] if shuffle else []) + (["--no-autoplay"] if autoplay is False else []))
+            raise SystemExit("ytm: queueing all liked songs is not supported; use ytm play liked")
+        if tgt:
+            row = tgt[1]
+            dup = f" (first of {row['of']} with that name; use the number or id from ytm playlists)" if row["of"] > 1 else ""
+            kind, acct = account()
+            pl = {"playlistId": row["id"], "title": row["title"]}
+            items = acct.tracks(pl["playlistId"]) if kind == "data" else track_items(browser_call(acct.get_playlist, pl["playlistId"], limit=None).get("tracks", []))
+            if cmd == "queue":
+                ensure_daemon()
+                load(items, "append")
+                print(f'Queued playlist "{pl["title"]}" ({len(items)} tracks){dup}')
+                return 0
+            print(f'Playing playlist "{pl["title"]}" ({len(items)} tracks){dup}')
+            play_items(items, shuffle, pl["playlistId"], autoplay is not False, quiet=True)
+            return 0
+    if cmd == "play" and not rest and not piped_stdin():
+        raise SystemExit("usage: ytm play <query | number | -> [-n N] [-i] [--no-autoplay]")
+    items, labels = pick_items(rest, n, interactive, force)
+    if not items:
+        raise SystemExit("ytm: no results")
+    ensure_daemon()
+    idle = bool(ipc(["get_property", "idle-active"]))
+    replace = cmd == "play" or idle
+    load(items, "replace" if replace else "append", autoplay=autoplay if autoplay is not None else (True if replace else None))
+    if replace:
+        ipc(["set_property", "pause", False])
+    for i, h in enumerate(items):
+        print(("Playing" if replace and i == 0 or cmd == "play" else "Queued") + (f" {labels[i]}" if labels[i] else "") + ": " + fmt(h))
+    return 0
+
+
+def cmd_playlist_pick(cmd: str, rest: list[str]) -> int:
+    """`ytm playlist` / `ytm pl`: numbered list, play by number, by name (fuzzy). `play-playlist` keeps its exact behaviour."""
+    o, rest = out_opts(rest)
+    kind, acct = account()
+    pls = acct.playlists() if kind == "data" else browser_call(acct.get_library_playlists, limit=None)
+    rows = playlist_rows(pls)
+    shuffle = "--shuffle" in rest
+    autoplay = "--no-autoplay" not in rest
+    rest = [a for a in rest if a not in ("--shuffle", "--no-autoplay")]
+    if not rest or o["any"]:
+        save_json(LAST_PLAYLISTS, {"t": time.time(), "rows": rows})
+        emit_rows(rows, o, ("id", "title", "count"),
+                  lambda r, i: f"{i + 1:>2}. {r['title']}" + (f" ({r['nth']} of {r['of']})" if r["of"] > 1 else "")
+                  + (f"  [{r['count']} tracks]" if r.get("count") not in (None, "") else ""))
+        if not rows:
+            print("No playlists on this account.", file=sys.stderr)
+        elif sys.stdout.isatty() and not o["any"]:
+            print("ytm playlist <number or name> [--shuffle]")
+        return 0
+    if rest == ["-"]:
+        rest = [sys.stdin.readline().split("\t")[0].strip()]
+    refs = parse_refs(rest) if len(rest) == 1 else None
+    if refs and len(refs) == 1:
+        cached = (load_json(LAST_PLAYLISTS) or {}).get("rows") if isinstance(load_json(LAST_PLAYLISTS), dict) else None
+        if not cached:
+            save_json(LAST_PLAYLISTS, {"t": time.time(), "rows": rows})
+            cached = rows
+        if not 1 <= refs[0] <= len(cached):
+            raise SystemExit(f"ytm: you have {len(cached)} playlists, there is no #{refs[0]} (list them: ytm playlist)")
+        pl = {"playlistId": cached[refs[0] - 1]["id"], "title": cached[refs[0] - 1]["title"]}
+    else:
+        name = " ".join(rest)
+        low = name.lower()
+        exact = [p for p in pls if p["playlistId"] == name or p["title"].lower() == low]
+        part = exact or [p for p in pls if low in p["title"].lower()]
+        if not part:
+            import difflib
+            close = difflib.get_close_matches(low, [p["title"].lower() for p in pls], n=3, cutoff=0.6)
+            part = [p for p in pls if p["title"].lower() in close]
+        if not part:
+            return cmd_library_fallback(name, shuffle, autoplay, pls, kind, acct)
+        if len(part) > 1 and len({p["title"].lower() for p in part}) == 1:
+            print(f"ytm: {len(part)} playlists are called {part[0]['title']!r}; playing the first (use the number or id from ytm playlists for another)", file=sys.stderr)
+            part = part[:1]
+        if len(part) > 1:
+            print(f"ytm: {len(part)} playlists match {name!r}; pick one:", file=sys.stderr)
+            for p in part:
+                print(f"  {pls.index(p) + 1:>2}. {p['title']}", file=sys.stderr)
+            return 1
+        pl = part[0]
+    return play_playlist_obj(kind, acct, pl, shuffle, autoplay)
+
+
+def cmd_library_fallback(name, shuffle, autoplay, pls, kind, acct) -> int:
+    pl = find_playlist(pls, name)     # an id or URL that is not one of his own: exits with one line if it is not valid
+    return play_playlist_obj(kind, acct, pl, shuffle, autoplay)
+
+
+def play_playlist_obj(kind, acct, pl: dict, shuffle: bool, autoplay: bool) -> int:
+    items = acct.tracks(pl["playlistId"]) if kind == "data" else track_items(browser_call(acct.get_playlist, pl["playlistId"], limit=None).get("tracks", []))
+    print(f"Playlist: {pl['title']}")
+    play_items(items, shuffle, pl["playlistId"], autoplay)
+    return 0
+
+
+def dispatch(argv: list[str]) -> int:
+    if argv and argv[0] in ALIASES:
+        argv = [ALIASES[argv[0]]] + argv[1:]
+    if WIN:
+        for st in (sys.stdout, sys.stderr):
+            try:
+                st.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(HELP)
+        if not argv:
+            resume_hint()
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "_daemon":
+        run_daemon()
+        return 0
+    if cmd == "login":
+        return account_cmd(lambda a: cmd_login(a[1:]), argv)
+    if cmd == "playlist":
+        return account_cmd(lambda a: cmd_playlist_pick(cmd, a[1:]), argv)
+    if cmd in ("lib", "library", "playlists", "play-playlist", "liked"):
+        return account_cmd(cmd_library, argv)
+    if cmd == "search":
+        o, rest = out_opts(rest)
+        rest, n = parse_n(rest, 8)
+        if not rest:
+            raise SystemExit("usage: ytm search <query> [-n N] [--ids | --json | --jsonl | --format '{title} - {artist}']")
+        q = " ".join(rest)
+        hits = search(q, n)
+        remember_search(q, hits)
+        emit_rows(hits, o, ("id", "title", "artist", "duration"), lambda h, i: fmt(h, i) + f"   ({h['id']})")
+        return 0 if hits else 1
+    if cmd in ("play", "queue"):
+        return cmd_play_queue(cmd, rest)
+    if cmd in ("resume-all", "resumeall") or (cmd in ("resume", "unpause") and "--all" in rest):
+        return pause_all(True)
+    if cmd in ("pause-all", "pauseall") or (cmd == "pause" and "--all" in rest):
+        return pause_all()
+    if cmd == "devices":
+        return sync_cmd(cmd_devices, argv)
+    if cmd == "take" or (cmd in ("resume", "unpause") and "--from" in rest):
+        if cmd != "take":
+            i = rest.index("--from")
+            rest = rest[i + 1:i + 2]
+            if not rest:
+                raise SystemExit("usage: ytm resume --from <device>")
+            argv = ["take"] + rest
+        return sync_cmd(cmd_take, argv)
+    if cmd == "send":
+        return sync_cmd(cmd_send, argv)
+    if cmd == "yield":
+        return sync_cmd(cmd_yield, argv)
+    if cmd == "autoplay":
+        return sync_cmd(lambda r: cmd_toggle_config(r, "autoplay", "keep playing related tracks when the queue runs out"), argv)
+    if cmd == "view":
+        return cmd_view(rest)
+    if cmd in ("resume", "unpause") and not local_loaded():
+        resume_hint()
+    if cmd == "status":
+        if not daemon_alive() and "--local" not in rest and not any(a in rest for a in ("-q", "--quiet", "--json", "--format")):
+            lines = also_playing()
+            if lines:
+                print(status_text())
+                print("\n".join(lines))
+                return 1
+        if not daemon_alive() and not any(a in rest for a in ("-q", "--quiet", "--json", "--format")):
+            raise SystemExit("ytm: nothing is playing (start with: ytm play <query>)")
+        return cmd_status(rest)
+    if cmd == "list" and not daemon_alive():
+        raise SystemExit("ytm: nothing is playing (start with: ytm play <query>)")
+    if cmd in ("list",):
+        return cmd_queue_list(rest)
+    if cmd not in KNOWN:
+        import difflib
+        near = difflib.get_close_matches(cmd, KNOWN, n=1, cutoff=0.5)
+        raise SystemExit(f"ytm: unknown command {cmd!r}" + (f" (did you mean: {ALIASES.get(near[0], near[0])}?)" if near else " (try: ytm help)"))
+    need_daemon()
+    if cmd == "pause":
+        mark_pause("ytm pause")
+        ipc(["set_property", "pause", True])
+    elif cmd in ("resume", "unpause"):
+        ipc(["set_property", "pause", False])
+    elif cmd in ("toggle", "playpause"):
+        mark_pause("ytm toggle")
+        ipc(["cycle", "pause"])
+    elif cmd == "next":
+        go_next()
+    elif cmd == "prev":
+        go_previous()
+    elif cmd == "stop":
+        ipc(["quit"])
+        print("stopped")
+        return 0
+    elif cmd in ("seek", "ff", "rw"):
+        if cmd == "seek":
+            if not rest:
+                raise SystemExit(SEEK_USAGE)
+            return do_seek(rest[0])
+        step = rest[0] if rest else "10"
+        try:
+            kind, v = parse_seek(step.lstrip("+-"))
+        except ValueError:
+            raise SystemExit(f"usage: ytm {cmd} [seconds]   (default 10; e.g. 30, 1m)") from None
+        if kind != "rel":
+            raise SystemExit(f"usage: ytm {cmd} [seconds]   (default 10; e.g. 30, 1m)")
+        return do_seek(("+" if cmd == "ff" else "-") + str(int(v)) + "s")
+    elif cmd == "restart":
+        ipc(["seek", 0, "absolute"])
+    elif cmd == "vol":
+        if not rest:
+            raise SystemExit("usage: ytm vol <0-150 | +N | -N>")
+        v = rest[0]
+        try:
+            num = float(v)
+        except ValueError:
+            raise SystemExit(f"usage: ytm vol <0-150 | +N | -N>   (not a number: {v!r})") from None
+        if v[0] in "+-":
+            ipc(["add", "volume", num])
+        else:
+            if not 0 <= num <= 150:
+                raise SystemExit("usage: ytm vol <0-150 | +N | -N>   (0 to 150)")
+            ipc(["set_property", "volume", num])
+    elif cmd in ("jump", "remove", "clear"):
+        count = int(ipc(["get_property", "playlist-count"]) or 0)
+        if cmd == "clear":
+            pos = int(ipc(["get_property", "playlist-pos"]) or 0)
+            ipc(["playlist-clear"])      # keeps the track that is playing
+            print(f"cleared {max(0, count - 1)} tracks from the queue")
+            return 0
+        if not rest:
+            raise SystemExit(f"usage: ytm {cmd} <position>   (see: ytm queue)")
+        i = queue_index(rest[0], count)
+        if cmd == "jump":
+            ipc(["playlist-play-index", i])
+            ipc(["set_property", "pause", False])
+        else:
+            ipc(["playlist-remove", i])
+    else:
+        raise SystemExit(f"ytm: unknown command {cmd!r} (try: ytm help)")
+    time.sleep(0.15)
+    print(status_text())
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    """Run one command. Whatever goes wrong ends as one line on stderr and a non-zero exit, never a traceback."""
+    try:
+        return int(dispatch(argv) or 0)
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        print("ytm: cancelled", file=sys.stderr)
+        return 130
+    except BrokenPipeError:       # `ytm search x | head -1`
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+        return 0
+    except YtmError as exc:
+        print(f"ytm: {exc}", file=sys.stderr)
+        return 1
+    except (ConnectionError, FileNotFoundError) as exc:
+        if os.environ.get("YTM_DEBUG"):
+            raise
+        what = "the player is not running" if isinstance(exc, (ConnectionError, FileNotFoundError)) and "mpv" in str(exc) + str(getattr(exc, "filename", "")) else \
+            f"{exc.__class__.__name__}: {(str(exc).splitlines() or [''])[0][:120]}"
+        print(f"ytm: {what}; run with YTM_DEBUG=1 for details", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        if os.environ.get("YTM_DEBUG"):
+            raise
+        print(f"ytm: {exc.__class__.__name__}: {(str(exc).splitlines() or [''])[0][:140]}; run with YTM_DEBUG=1 for details", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

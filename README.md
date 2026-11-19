@@ -1,0 +1,238 @@
+# ytm: a terminal YouTube Music player
+
+`ytm` plays YouTube Music from the terminal. It searches with [ytmusicapi](https://github.com/sigma67/ytmusicapi) (no login needed),
+streams audio with [mpv](https://mpv.io) and [yt-dlp](https://github.com/yt-dlp/yt-dlp), and runs as a small background player that
+you control with short commands. It works on Linux and Windows from one codebase, and several machines can hand a session to each other.
+
+It is a personal tool: it uses yt-dlp and mpv to play audio you could play in YouTube Music yourself, with your own account when you
+sign in. Use it for personal listening and respect the terms of the services involved.
+
+## Features
+
+- Search and play with no account: `ytm play "daft punk get lucky"`
+- Queue, jump, remove, seek, volume, and a numbered `ytm search` you can pick from (`ytm play 3`)
+- Autoplay (radio): when the queue runs out it continues with related tracks, like the app does
+- Your playlists and liked songs after a one time login (browser headers or Google sign-in)
+- A system media player: MPRIS on Linux (media keys, headphone buttons, KDE and GNOME widgets), Windows media controls through mpv
+- Resume on another device: `ytm devices`, `ytm take`, `ytm send`, plus a phone web page
+- Yield: pauses itself when something else of yours starts playing (a browser tab, another device, your phone)
+- `ytm view`: a full screen ASCII viewer with album art and level bars
+- Pipe friendly: tab separated output, `--json`, `--ids`, reads from stdin
+
+```mermaid
+flowchart TB
+    subgraph laptop[Laptop]
+        L1[ytm commands] --> L2[ytm daemon: mpv and queue]
+        L3[ytm_external publisher]
+    end
+    subgraph pc[Windows PC]
+        P1[ytm commands] --> P2[ytm daemon: mpv and queue]
+        P3[ytm_external publisher]
+    end
+    L2 <-->|sessions and commands| S[ytm_sync service]
+    P2 <-->|sessions and commands| S
+    L3 -->|browser tabs and apps| S
+    P3 -->|browser tabs and apps| S
+    S --> W[Phone web page /m]
+    W -->|play here, pause everything| S
+```
+
+## Install
+
+### Linux
+
+Needs `python3` (with `venv`) and `mpv`. `playerctl` is optional.
+
+    git clone <this repository> && cd ytm
+    ./install.sh
+
+This creates a venv under `~/.local/share/ytm`, installs `ytmusicapi`, `yt-dlp`, `pillow` and `dbus-next`, copies the program, and
+writes a `~/.local/bin/ytm` launcher. Add `~/.local/bin` to your `PATH` if it is not there.
+
+### Windows
+
+Needs Python 3.10 or newer on `PATH`. No administrator rights are required.
+
+    powershell -ExecutionPolicy Bypass -File install.ps1
+
+It creates a venv in `%LOCALAPPDATA%\ytm`, downloads the mpv Windows build from `github.com/shinchiro/mpv-winbuild-cmake` (the build
+mpv.io points to) over HTTPS, checks it against the SHA-256 digest GitHub publishes for that release asset, unpacks it to
+`%LOCALAPPDATA%\ytm\mpv`, and writes `ytm.cmd` into `%USERPROFILE%\.local\bin`, adding that folder to your user `PATH`. Open a new
+terminal afterwards. Data and logs live in `%LOCALAPPDATA%\ytm`, settings in `%APPDATA%\ytm` (an existing
+`%USERPROFILE%\.config\ytm\sync.json` is used if it is already there). On Windows the daemon is started detached with `pythonw.exe`
+and talks to mpv over a named pipe (`\\.\pipe\ytm-mpv`).
+
+## Commands
+
+    ytm help                          all commands, grouped by task
+    ytm play <query | number | ->     search and play the top hit   (-n 5 queues five, -i picks interactively, --no-autoplay)
+    ytm search <query> [-n 8]         numbered results; `ytm play 3`, `ytm queue 1 4 6` and `ytm queue 2-5` use the last search
+    ytm queue [<query>]               add to the queue; with no argument show it (alias q, list). [radio] marks autoplayed tracks
+    ytm jump 3 | remove 3 | clear     act on queue positions as numbered by `ytm queue`
+    ytm pause | resume | toggle | next | prev | stop        (aliases: skip, back; prev restarts the track after 3 seconds)
+    ytm vol 50 | +5 | -5
+    ytm seek 5s | -30s | 1m30s | 1:30 | @90 | 50%          ytm ff [s] | rw [s] | restart
+    ytm status [--json | --format '{state} {title} {pos}/{dur}' | -q | --local]
+    ytm view [--mono]                 the ASCII viewer (alias viz)
+    ytm autoplay [on|off]             related tracks when the queue ends (default on)
+    ytm yield [on|off]                pause when another session of yours starts playing (default on)
+
+Numbers refer to your last `ytm search`. To search for a song whose title is a number use `ytm queue --search 3`. Text arguments are
+first matched against the titles of the last search, then searched afresh. With `--no-autoplay`, `ytm play` stops at the end of the
+queue. `ytm next` on the last track continues with related tracks while autoplay is on. `pause --all` and `resume --all` ask a local
+flowlink mediactl helper to pause every player on every machine; they only work where that helper is installed.
+
+## Your library: playlists and liked songs
+
+Search and play never need a login. For your own playlists and liked songs sign in once per machine. Nothing is copied between
+machines: sign in on each one yourself. Secrets stay in your user profile (`~/.config/ytm` with mode 700 and 600 on Linux,
+`%APPDATA%\ytm` on Windows).
+
+    ytm playlists [--dupes]           numbered list; repeated names are marked (2 of 2) and never hidden; --dupes lists only repeated names
+    ytm playlist [<number or name>] [--shuffle]     (alias pl) list, or play by number or case-insensitive name
+    ytm play-playlist "<name or id>"  ytm liked [--shuffle]    ytm lib
+    ytm play liked | ytm play <playlist name>      when signed in, these words and exact playlist names play your music
+    ytm play --song workout | --playlist workout     force the song search or the playlist
+
+When signed in, `play` and `queue` first check the keywords `liked`, `likes`, `likedsongs`, `favorites`, then your playlist names
+(cached for five minutes), and only then search for a song. The output says which: `Playing playlist "workout" (70 tracks)` versus
+`Playing: Workout - Some Artist [2:52]`. When signed out nothing changes.
+
+### Option 1: browser headers (`ytm login`)
+1. Log in at https://music.youtube.com in a browser and click around once so requests fire.
+2. Open the developer tools, Network tab, filter `youtubei`, click a POST request with status 200.
+3. Copy the request headers (they must include `cookie`, `authorization` and `x-goog-authuser`).
+4. Run `ytm login`, paste, press Enter, then Ctrl-D (Ctrl-Z then Enter on Windows).
+
+Headers expire after days or weeks; repeat when ytm says so. ytmusicapi marks this method as deprecated but it works. It is the only
+login that gives the full `ytm lib` view (songs, albums, artists).
+
+### Option 2: Google sign-in (`ytm login --oauth`)
+Create a Google Cloud project, enable "YouTube Data API v3", create an OAuth client of type "TVs and Limited Input devices", add yourself
+as a test user, then run `ytm login --oauth --client-file <downloaded json>` (or `--setup` to paste the id and secret) and approve the code
+it prints. YouTube Music's internal API rejects OAuth tokens, so with this login ytm uses the official YouTube Data API v3 instead.
+
+| Command | Google sign-in | Browser headers |
+|---|---|---|
+| `playlists`, `play-playlist`, `liked` | Data API (1 quota unit per 50 items, 10000 per day) | ytmusicapi |
+| `lib` | playlist and liked counts only | songs, albums, artists |
+| search, play, queue | public, no login | same |
+
+With the sign-in, tracks show the channel name as the artist and no duration, deleted and private videos are skipped, and playlists
+shared by others are not listed (but `play-playlist <id or URL>` plays any you can open). While the consent screen is in "Testing"
+Google expires the token after 7 days; set the app to "In production" (no review needed for personal use) to avoid that.
+
+## Resume on another device
+
+Each machine's daemon publishes its session (queue, current track, position, state) to a small sync service, `ytm_sync.py`, and
+long-polls it for commands. The service keeps the last session of every device.
+
+    ytm devices [--forget <name>]    every device, what it plays or played, how long ago
+    ytm take [device]                continue that device's session here (it pauses there)
+    ytm send <device>                start what plays here on another machine (this one pauses)
+    ytm resume --from <device>       same as take
+
+Setup: run the service on one always-on machine, bound to a private address (a VPN or LAN address, never `0.0.0.0`; the service
+refuses it): `python3 ytm_sync.py --bind <address> --port 8996 --config ~/.config/ytm/sync.json` (see `examples/ytm-sync.service`).
+On every machine create `~/.config/ytm/sync.json` (see `examples/sync.json.example`):
+`{"url": "http://<address>:8996", "token": "<long random secret>", "device": "<name>"}`. The token is its own secret, the same on all
+machines, unrelated to any Google account. Without the file ytm works as a single machine player. If the service is unreachable
+playback is unaffected and ytm prints one short note. `send` needs a ytm player running on the target.
+
+When something else of yours starts playing after ytm did, ytm pauses itself (yield, on by default, `ytm yield off` to disable). It
+ignores sessions that were already playing before it started, needs the other session to play for about 3 seconds with an advancing
+position, and cannot ping-pong with another ytm. `ytm status` says why a pause happened, for example `(paused by remote: phone page)`,
+`(paused by yield to laptop)` or `(paused by media key or desktop (MPRIS))`. `ytm status` also lists other sessions that are playing
+(`also playing: ...`); `--local` skips that lookup.
+
+### Phone page
+Open `http://<address>:8996/m?t=<token>` on a phone (private network only). The page updates live every two seconds without reloading,
+shows each device's state, progress and queue position, and has a button "I'm listening on this phone now: pause everything else"
+(pauses every ytm player and, through each machine's publisher, browser tabs and apps), per session **Play on this phone**, **Play on
+<device>** and **Pause** buttons, and a box to paste a YouTube Music link and play it on a computer.
+
+Limit: the YouTube Music app on a phone does not expose what it plays, so the page cannot see it, except in the two cases below. To
+make the terminal stop when the phone starts:
+- **Bluetooth or KDE Connect.** A phone connected to a Linux machine that runs the publisher shows up there as an MPRIS player. ytm
+  recognises it by the bus name (`bluez` or `mpris-proxy`, or `kdeconnect`), shows it as `phone (via <host> bluetooth|kdeconnect)`,
+  applies the yield rule to it, and `ytm take phone` pauses only that player. This works only while the phone is connected to such a machine.
+- **Notification forwarding (any Android).** With MacroDroid or Tasker add a rule triggered by the YouTube Music media notification that
+  sends an HTTP request: `PUT http://<address>:8996/v1/external/phone` with header `Authorization: Bearer <token>`, content type
+  `application/json` and body
+  `{"sessions":[{"key":"phone","kind":"app","app":"YouTube Music","title":"[title]","artist":"[artist]","state":"playing"}]}` (use
+  `"paused"` when the notification shows pause). Repeat the request every 15 seconds while playing; entries expire after 45 seconds.
+  The yield rule treats it like any other device. It cannot be paused from the terminal; use the phone page's pause or the app.
+
+## Music playing outside ytm
+
+`ytm_external.py` runs on each machine you want watched (a systemd user unit on Linux, a scheduled task on Windows, see `examples/`).
+It reads the operating system's media sessions through flowlink's `mediactl` helpers (MPRIS on Linux, System Media Transport Controls
+on Windows) and publishes browser tabs and apps as extra sessions of that device, so they appear in `ytm devices`, can be taken with
+`ytm take`, and appear on the phone page. Limits: title, artist, state, position and duration are available everywhere, but the page URL
+(an exact video id) only on Linux and only from players that report it (Firefox, KDE plasma-browser-integration); otherwise `take`
+matches by title and artist and says so. Sessions live in memory only and vanish 45 seconds after the publisher stops. ytm's own player
+is excluded by its bus name. This feature needs flowlink's `mediactl.py` (set `YTM_MEDIACTL=<path>` to point at it).
+
+## Media keys and headphones
+- Linux: the daemon owns `org.mpris.MediaPlayer2.ytm` on the session bus with metadata (title, artist, length, art URL),
+  `PlaybackStatus`, `Position`, volume, and `Next` and `Previous` mapped to ytm's queue (including autoplay). Media keys, Bluetooth
+  headphone buttons, the KDE and GNOME media widgets and `playerctl` control it. With no session bus (an ssh login, a server) it is skipped silently.
+- Windows: mpv's built in `--media-controls` (System Media Transport Controls) is enabled when the mpv build supports it.
+
+## The ASCII viewer
+`ytm view` draws a full screen: album art as characters (truecolor or 256 colours when available, `--mono` for plain ASCII; needs Pillow,
+otherwise a framed logo), title, artist, progress bar, volume, state, queue position, the next track, and level bars. The bars are driven
+by real measured levels (an mpv `astats` filter attached only while the viewer is open), but they are level driven bars, not a true
+FFT spectrum: each bar is the measured level shaped by a fixed curve and smoothed. Keys: space pause, n next, p previous, plus and minus
+volume, left and right seek 10 s, t take from the most recent other device, q quit. Not a terminal: it prints one status line.
+
+```
++------------------------------------+   Example Song
+|          ...::--==++**##           |   Example Artist
+|        ..::--==++**##%%@@          |
+|       ::--==++**##%%@@@@@          |   1:23 [=============>--------------] 3:20
+|        ..::--==++**##%%@@          |   PLAYING   vol 80   track 3/27
+|          ...::--==++**##           |   next: Next Track - Other Band
++------------------------------------+   #  # ##    #
+                                         ####### ##### #### # ##
+                                         ############################
+space pause  n next  p prev  +/- volume  left/right seek 10s  t take  q quit
+```
+
+## Scripting and pipes
+When stdout is not a terminal there are no colours and no redraws, one result per line, tab separated, errors on stderr, data on stdout.
+
+| Command | Columns |
+|---|---|
+| `search`, `queue`, `liked` and `play-playlist` (with a list flag) | `videoId`, `title`, `artist`, `duration` |
+| `playlists`, `playlist` | `playlistId`, `title`, `count` |
+| `devices` | `device`, `state`, `title`, `position`, `duration` |
+
+Every list command takes `--ids`, `--json` (one document), `--jsonl` and `--format '{title} - {artist}'`. `ytm liked --ids` and
+`ytm play-playlist <name> --ids` list instead of playing. `ytm play -` and `ytm queue -` read stdin (also when stdin is piped and no
+argument is given): lines may be video ids, YouTube or YouTube Music URLs, ytm's own tab separated lines, or free text queries.
+
+    ytm search "some artist" | head -3 | ytm queue -
+    ytm search "daft punk" --ids | ytm play -
+    cat songs.txt | ytm queue -
+    ytm liked --ids | shuf | head -20 | ytm play -
+    ytm playlists | grep -i car | ytm play-playlist -
+    ytm status --format '{state} {title} {pos}/{dur}'      # for a prompt, tmux or polybar
+    ytm status -q && echo "something is playing"           # exit 0 when playing, 1 when not
+
+## Troubleshooting
+- `ytm: player did not start`: mpv is missing or not found. Linux: install mpv. Windows: re-run `install.ps1`. Read the daemon log
+  (`$XDG_RUNTIME_DIR/ytm/daemon.log`, or `%LOCALAPPDATA%\ytm\run\daemon.log`).
+- A command prints `ytm: ...; run with YTM_DEBUG=1 for details`: set `YTM_DEBUG=1` to get the full traceback.
+- Silent test: `YTM_AO=null ytm play ...` uses a null audio output. On Windows the player is audio only (`--vo=null`).
+- Unexplained pauses: `ytm status` shows the reason. `unknown` usually means the audio device changed or another program paused mpv.
+- `ytm devices` shows a stale device: `ytm devices --forget <name>`.
+- Windows: processes started from a remote or job controlled shell can be killed when that shell exits; start ytm from a normal terminal.
+
+## Tests
+`python3 -m unittest discover tests` covers the yield rule with scripted timelines, pipes, numbering, seek parsing and "no traceback for
+bad arguments". Search is stubbed, so no network or player is needed.
+
+## Files
+`ytm.py` the player and CLI, `ytm_sync.py` the sync service and phone page, `ytm_external.py` the publisher, `install.sh`, `install.ps1`,
+`examples/` (config, systemd units, a Windows scheduled task), `tests/`. License: MIT.

@@ -1,0 +1,4 @@
+ytmusicapi>=1.8
+yt-dlp
+pillow
+dbus-next; sys_platform == "linux"

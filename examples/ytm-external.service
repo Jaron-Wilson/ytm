@@ -1,0 +1,16 @@
+# ~/.config/systemd/user/ytm-external.service   (systemctl --user enable --now ytm-external)
+# Publishes what plays outside ytm (browser tabs, apps) on this machine. Needs flowlink's mediactl module,
+# or set YTM_MEDIACTL=<path to mediactl.py> below.
+[Unit]
+Description=ytm external media publisher
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/ytm/ytm_external.py
+Restart=always
+RestartSec=10
+# Environment=YTM_MEDIACTL=%h/path/to/mediactl.py
+
+[Install]
+WantedBy=graphical-session.target
