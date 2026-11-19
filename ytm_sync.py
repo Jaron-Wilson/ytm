@@ -221,7 +221,7 @@ def clean_ext_cmd(c: dict) -> dict:
     return out if out["vid"] or out["title"] else {}
 
 
-CTL_OPS = ("pause", "resume", "toggle", "next", "prev", "seek", "vol", "jump", "remove", "move", "clear", "watch", "add", "playnext", "playnow")
+CTL_OPS = ("pause", "resume", "toggle", "next", "prev", "seek", "vol", "jump", "remove", "move", "clear", "clear_after", "clear_before", "watch", "shuffle", "add", "playnext", "playnow")
 
 
 def clean_ctl(c: dict) -> dict:
@@ -409,7 +409,7 @@ def card_items(snap: dict) -> list[dict]:
         cur = d["queue"][min(d.get("index", 0), len(d["queue"]) - 1)]
         items.append({"k": "d:" + n, "kind": "ytm", "name": n, "state": d["state"], "taken_by": d.get("taken_by") or "", "title": cur["title"] or cur["id"], "artist": "",
                       "pos": d.get("position") or 0, "dur": d.get("duration") or 0, "upd": d.get("updated", now),
-                      "ticking": d["state"] == "playing" and d["daemon_up"], "q": f"track {d.get('index', 0) + 1} of {len(d['queue'])}",
+                      "ticking": d["state"] == "playing" and d["daemon_up"], "q": f"track {d.get('index', 0) + 1} of {len(d['queue'])}" + (" (shuffled)" if d.get("shuffle") else ""),
                       "link": watch_link(d, now), "pause": d["state"] == "playing" and d["daemon_up"],
                       "played_at": d.get("played_at") or d.get("updated", now)})
     for x in snap["external"]:
