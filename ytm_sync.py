@@ -721,6 +721,8 @@ class H(BaseHTTPRequestHandler):
                 out = HUB.lock(dev, bool(b.get("on")))
             elif op == "settings":
                 out = HUB.settings(dev, {k: v for k, v in b.items() if k != "device"})
+            elif op == "rename":
+                out = HUB.rename(dev, str(b.get("name") or ""))
             elif op == "approve":
                 out = HUB.approve(dev, member, bool(b.get("on", True)))
             elif op == "publish":

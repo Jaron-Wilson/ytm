@@ -247,51 +247,80 @@ class ArtBrightnessReset(unittest.TestCase):
             ytm.ART_ADJ["b"] = 1.0
 
 
-# the Jam panel: a fake sync service (no network), the real viewer in a pty, the screen read back through pyte
-JAM_STUBS = r'''
-JP = {"view": {"role": "host", "code": "ABC234", "host": "server", "members": ["laptop"], "pending": ["pc"], "locked": False,
-               "state": {"title": "Song 1 - Band", "state": "playing", "pos": 10.0, "duration": 200.0}, "queue": []},
-      "jams": [{"code": "ABC234", "host": "server", "members": 1, "title": "Song 1 - Band", "state": "playing", "locked": False},
-               {"code": "ZZZ999", "host": "laptop", "members": 0, "title": "", "state": "stopped", "locked": False}]}
+# the Jam panel: a fake sync service (no network), the real viewer in a pty, the screen read back through pyte.
+# The fake hub is stateful: start makes this device a host, end makes it a stranger again.
+JAM_STUBS = r"""
+DEFAULTS = {"add": "everyone", "insert": "end", "ai": "host", "search": True, "vote": 50, "locked": False}
+JP = {"view": {"role": "none"}, "jams": [{"code": "ZZZ999", "host": "laptop", "name": "", "members": 0, "title": "", "state": "stopped", "locked": False}]}
 ytm.jam_get_view = lambda: ("server", JP["view"])
 ytm.jam_open_list = lambda: JP["jams"]
 def fake_post(op, body=None):
     P.setdefault("posts", []).append([op, body]); dump()
-    if op == "accept": JP["view"]["pending"] = []
-    if op == "start": JP["view"] = dict(JP["view"], role="host", code="NEW123")
+    if op == "start":
+        JP["view"] = {"role": "host", "code": "NEW123", "host": "server", "name": "", "members": [], "pending": [], "queue": [],
+                      "state": {}, "locked": False, "settings": dict(DEFAULTS)}
+    elif op == "end":
+        JP["view"] = {"role": "none"}
+    elif op == "rename":
+        JP["view"] = dict(JP["view"], name=body["name"])
+    elif op == "settings" and JP["view"].get("role") == "host":
+        JP["view"]["settings"].update(body)
     return dict(JP["view"])
 ytm.jam_post = fake_post
 ytm.daemon_alive = lambda: True
-'''
+"""
 JAM_CHILD = CHILD.replace("sys.exit(ytm.cmd_view([]))", JAM_STUBS + "sys.exit(ytm.cmd_view([]))")
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "needs a pty")
 class JamPanelTests(unittest.TestCase):
-    def screen_after(self, script):
+    def screen_after(self, script, cols=120):
         import pyte
-        state, buf, _b, _a = ViewPtyTests.run_view(self, script, child=JAM_CHILD)
-        screen = pyte.Screen(110, 30)
+        state, buf, _b, _a = ViewPtyTests.run_view(self, script, cols=cols, child=JAM_CHILD)
+        screen = pyte.Screen(cols, 30)
         pyte.ByteStream(screen).feed(buf.encode("utf-8"))
         return state, "\n".join(screen.display)
 
-    def test_j_opens_a_panel_that_shows_state_pending_and_jams(self):
+    def setUp(self):
         try:
             import pyte  # noqa: F401
         except ImportError:
             self.skipTest("pyte not installed")
-        state, text = self.screen_after(["J", "q"])
-        self.assertIn("State: hosting", text)
-        self.assertIn("pc wants to join", text)
-        self.assertIn("Open jams on your devices", text)
-        self.assertIn("ABC234", text)
-        self.assertIn("Y accept", text)
 
-    def test_keys_post_the_right_actions(self):
-        try:
-            import pyte  # noqa: F401
-        except ImportError:
-            self.skipTest("pyte not installed")
-        state, _text = self.screen_after(["J", "\x1b[B", "\r", "Y", "S", "E", "L", "\x1b", "q"])
-        self.assertEqual(state["posts"], [["join", {"code": "ZZZ999"}], ["accept", {"member": "pc"}], ["start", {"vote": 50}],
-                                          ["end", None], ["leave", None]])
+    def test_not_in_a_jam_offers_to_host_and_settings(self):
+        _state, text = self.screen_after(["J", "q"])
+        self.assertIn("[S] Host a jam from this song", text)
+        self.assertIn("[O] Host settings", text)
+        self.assertIn("ZZZ999", text)
+
+    def test_host_flow_start_see_code_then_end(self):
+        for cols in (120, 70):
+            state, text = self.screen_after(["J", "S", "1", "E", "q"], cols=cols)
+            self.assertEqual(state["posts"][0][0], "start")
+            self.assertEqual(state["posts"][1], ["end", None])
+        state, text = self.screen_after(["J", "S", "1", "q"], cols=70)
+        self.assertIn("NEW123", text)
+        self.assertIn("HOSTING", text)
+        self.assertIn("Members: none yet", text)
+
+    def test_end_returns_to_the_host_line(self):
+        state, text = self.screen_after(["J", "S", "1", "E", "q"], cols=120)
+        self.assertIn("[S] Host a jam from this song", text)
+        self.assertIn("Hosting stopped", text)
+
+    def test_public_is_refused_when_no_relay_is_set_up(self):
+        state, text = self.screen_after(["J", "S", "2", "q"], cols=120)
+        self.assertEqual(state.get("posts", []), [])
+        self.assertIn("not set up yet", text)
+
+    def test_rename_and_settings_while_hosting(self):
+        state, text = self.screen_after(["J", "S", "1", "R", "x", "y", "\r", "O", "5", "\x1b", "q"], cols=120)
+        self.assertIn(["rename", {"name": "xy"}], state["posts"])
+        self.assertIn(["settings", {"vote": 75}], state["posts"])     # 50 -> 75 in the cycle
+        state, text = self.screen_after(["J", "O", "q"], cols=70)        # q quits from the settings screen (no text entry there)
+        self.assertIn("Who may add songs", text)
+        self.assertIn("Host settings", text)
+
+    def test_keys_post_the_right_actions_for_a_member(self):
+        state, _text = self.screen_after(["J", "\x1b[B", "\r", "L", "\x1b", "q"])
+        self.assertEqual(state["posts"], [["join", {"code": "ZZZ999"}], ["leave", None]])

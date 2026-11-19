@@ -133,7 +133,7 @@ class Hub:
         self.cond.notify_all()
 
     def _new_jam(self, host: str, vote: int, now: float) -> dict:
-        return {"host": host, "vote": vote, "locked": False, "created": now, "host_seen": now,
+        return {"host": host, "vote": vote, "locked": False, "created": now, "host_seen": now, "name": "",
                 "members": {}, "pending": {}, "state": {}, "index": 0, "queue": [], "asks": [],
                 "settings": {"add": "everyone", "insert": "end", "ai": "host", "search": True},
                 "skip": {"seq": 0, "vid": "", "votes": set()}}
@@ -200,7 +200,7 @@ class Hub:
         jam = self.jams.get(code) if code else None
         if jam:
             role = "host" if jam["host"] == device else "member"
-            out.update(role=role, code=code, host=jam["host"], vote=jam["vote"], locked=jam["locked"],
+            out.update(role=role, code=code, host=jam["host"], vote=jam["vote"], locked=jam["locked"], name=jam["name"] or f"{jam['host']}'s jam",
                        members=sorted(jam["members"]), state=dict(jam["state"]), index=jam["index"],
                        queue=[dict(q) for q in jam["queue"]], skip_seq=jam["skip"]["seq"], skip_vid=jam["skip"]["vid"],
                        created=jam["created"], settings=dict(jam["settings"], vote=jam["vote"], locked=jam["locked"]),
@@ -371,6 +371,17 @@ class Hub:
                 changed = changed or bool(body["locked"]) != jam["locked"]
                 jam["locked"] = bool(body["locked"])
             if changed:
+                self._bump()
+            return self._view(device, now)
+
+    def rename(self, device: str, name: str) -> dict:
+        """Host only: the name members see for the jam (1 to 40 characters; empty = the default)."""
+        with self.cond:
+            now = self.clock()
+            code, jam = self._host_jam(device)
+            clean = " ".join(str(name or "").split())[:40]
+            if clean != jam["name"]:
+                jam["name"] = clean
                 self._bump()
             return self._view(device, now)
 

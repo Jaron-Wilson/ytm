@@ -291,6 +291,13 @@ class JamSettings(unittest.TestCase):
         self.hub.add("laptop", "cccccccccc1", "C")
         self.assertEqual([q["id"] for q in self.hub.status("laptop")["queue"]], [VID, "cccccccccc1", VID2])
 
+    def test_rename_is_host_only_and_shows_in_views(self):
+        with self.assertRaises(JamError):
+            self.hub.rename("laptop", "mine")
+        self.assertEqual(self.hub.status("laptop")["name"], "server's jam")
+        self.hub.rename("server", "  Friday   drive  ")
+        self.assertEqual(self.hub.status("laptop")["name"], "Friday drive")
+
     def test_lock_still_works_through_settings(self):
         self.hub.settings("server", {"locked": True})
         with self.assertRaises(JamError) as e:

@@ -2328,45 +2328,134 @@ def jam_load(V) -> None:
     V.jam_sel = max(0, min(V.jam_sel, len(V.jam_jams) - 1))
 
 
+JAM_DEFAULT_SETTINGS = {"add": "everyone", "insert": "end", "ai": "host", "search": True, "vote": 50, "locked": False}
+JAM_VOTE_STEPS = [0, 25, 50, 75, 100]
+
+
+def jam_setting_values(V) -> dict:
+    """The settings as shown: a jam's own values when in one, else what the next jam will start with."""
+    v = V.jam_view or {}
+    if v.get("role") in ("host", "member") and isinstance(v.get("settings"), dict):
+        return dict(v["settings"])
+    return dict(JAM_DEFAULT_SETTINGS, **V.jam_presettings)
+
+
+def jam_public_check() -> None:
+    """A public jam (anyone with the link, through the relay) needs jam.relay set; the relay client is not built yet."""
+    if not setting_value("jam.relay")[0]:
+        raise YtmError("Public jam: not set up yet (it needs a relay address, see the README). Local jam works now.")
+    raise YtmError("Public jam: the relay client is not in this version yet. Local jam works now.")
+
+
 def jam_do(V, op: str, body: dict | None = None) -> None:
     """One action from the Jam panel. The result (or the refusal) goes to the panel's message line."""
     role = (V.jam_view or {}).get("role")
     try:
         if op == "start":
-            v = jam_post("start", {"vote": int(setting_value("jam.vote")[0] if setting_value("jam.vote")[0] is not None else 50)})
-            V.jam_msg = f"Started jam {v.get('code')}. The song playing here is shared; others press Enter on it to join."
+            if (body or {}).get("kind") == "public":
+                jam_public_check()
+            vote = int(jam_setting_values(V).get("vote", 50))
+            v = jam_post("start", {"vote": vote})
+            code = v.get("code")
+            for key, val in V.jam_presettings.items():
+                if key == "vote":
+                    continue
+                jam_post("settings", {key: val})
+            V.jam_presettings = {}
+            V.jam_msg = f"Hosting a local jam now. Code {code}: others run ytm jam join {code}, or join from the Jam panel."
             if not daemon_alive():
                 V.jam_msg += " (ytm is not playing here yet: start something with ytm play)"
         elif op == "join":
             if not V.jam_jams:
-                raise YtmError("no open jam to join (press S to start one here)")
+                raise YtmError("no open jam to join (press S to host one here)")
             code = V.jam_jams[V.jam_sel]["code"]
-            v = jam_post("join", {"code": code})
+            jam_post("join", {"code": code})
             V.jam_msg = f"Asked to join {code}. The host presses Y to accept."
         elif op == "leave":
             jam_post("leave")
             V.jam_msg = "Left the jam. If you were following, your own queue comes back paused."
         elif op == "end":
             if role != "host":
-                raise YtmError("only the host can end the jam")
+                raise YtmError("only the host can stop the jam (you are not hosting)")
             jam_post("end")
-            V.jam_msg = "Jam ended for everyone."
+            V.jam_msg = "Hosting stopped. The jam is over for everyone."
         elif op in ("accept", "decline"):
             jam_post(op, body)
             V.jam_msg = f"{'Accepted' if op == 'accept' else 'Declined'} {body['member']}."
+        elif op == "settings":
+            if role in ("host", "member"):
+                jam_post("settings", body)
+                V.jam_msg = "Saved: " + ", ".join(f"{k} {v}" for k, v in body.items())
+            else:
+                V.jam_presettings.update(body)
+                V.jam_msg = "Saved. These apply when you host (S)."
+        elif op == "rename":
+            jam_post("rename", {"name": body["name"]})
+            V.jam_msg = f"Renamed to {body['name'] or 'the default name'}."
     except YtmError as exc:
         V.jam_msg = str(exc)
     jam_load(V)
 
 
+def jam_settings_step(V, key: str) -> dict | None:
+    """The settings change one number key makes, or None for a key that changes nothing."""
+    cur = jam_setting_values(V)
+    if key == "1":
+        return {"add": {"everyone": "host", "host": "approval"}.get(cur["add"], "everyone")}
+    if key == "2":
+        return {"insert": "next" if cur["insert"] == "end" else "end"}
+    if key == "3":
+        return {"ai": "guest" if cur["ai"] == "host" else "host"}
+    if key == "4":
+        return {"search": not cur["search"]}
+    if key == "5":
+        steps = JAM_VOTE_STEPS
+        nxt = steps[(steps.index(cur["vote"]) + 1) % len(steps)] if cur["vote"] in steps else 50
+        return {"vote": nxt}
+    if key == "6":
+        return {"locked": not cur["locked"]}
+    return None
+
+
 def jam_panel_key(V, k: str, hooks: dict) -> bool:
-    """Keys while the Jam panel is open (it takes the keys; q still quits)."""
+    """Keys while the Jam panel is open (it takes the keys; q still quits outside a text entry)."""
+    role = (V.jam_view or {}).get("role")
+    if V.jam_mode == "rename":
+        if k == "ENTER":
+            V.jam_mode = "list"
+            hooks["jam_do"]("rename", {"name": V.jam_name_input.strip()})
+        elif k == "ESC":
+            V.jam_mode = "list"
+        elif k == "BACK":
+            V.jam_name_input = V.jam_name_input[:-1]
+        elif len(k) == 1 and k.isprintable() and len(V.jam_name_input) < 40:
+            V.jam_name_input += k
+        return False
+    if k == "CTRL_C" or (k in ("q", "Q") and V.jam_mode in ("list", "settings", "start")):
+        V.jam_on = False
+        return True
+    if V.jam_mode == "start":
+        if k in ("1", "ENTER"):
+            V.jam_mode = "list"
+            hooks["jam_do"]("start", {"kind": "local"})
+        elif k == "2":
+            V.jam_mode = "list"
+            hooks["jam_do"]("start", {"kind": "public"})
+        elif k == "ESC":
+            V.jam_mode = "list"
+        return False
+    if V.jam_mode == "settings":
+        if k in ("ESC", "o", "O"):
+            V.jam_mode = "list"
+            return False
+        body = jam_settings_step(V, k)
+        if body is not None:
+            hooks["jam_do"]("settings", body)
+        return False
+    # list mode
     if k in ("ESC", "J"):
         V.jam_on = False
         return False
-    if k in ("q", "Q", "CTRL_C"):
-        V.jam_on = False
-        return True
     n = len(V.jam_jams)
     if k in ("UP", "k") and n:
         V.jam_sel = max(0, V.jam_sel - 1)
@@ -2375,40 +2464,81 @@ def jam_panel_key(V, k: str, hooks: dict) -> bool:
     elif k == "ENTER":
         hooks["jam_do"]("join")
     elif k in ("s", "S"):
-        hooks["jam_do"]("start")
+        V.jam_mode = "start"
     elif k in ("l", "L"):
         hooks["jam_do"]("leave")
     elif k in ("e", "E"):
         hooks["jam_do"]("end")
+    elif k in ("o", "O"):
+        V.jam_mode = "settings"
+    elif k in ("r", "R"):
+        if role == "host":
+            V.jam_mode = "rename"
+            V.jam_name_input = str((V.jam_view or {}).get("name") or "")
+        else:
+            hooks["jam_load"]()
     elif k in ("y", "Y", "n", "N"):
         waiting = (V.jam_view or {}).get("pending") or []
-        if (V.jam_view or {}).get("role") != "host" or not waiting:
+        if role != "host" or not waiting:
             V.jam_msg = "Nobody is waiting to join."
         else:
             hooks["jam_do"]("accept" if k in ("y", "Y") else "decline", {"member": waiting[0]})
-    elif k in ("r", "R"):
-        hooks["jam_load"]()
     return False
 
 
 def jam_panel_lines(V, me: str) -> dict:
-    """The Jam panel: state at the top, pending requests, the open jams (the highlighted one selectable), the message, the keys.
-    Returns {"lines": [...], "sel": index of the highlighted line or None}."""
+    """The Jam panel. Not in a jam: the host line first, then the open jams. Hosting: the name, the join code and the
+    members first. Host settings (O) is its own screen. Returns {"lines": [...], "sel": highlighted line index or None}."""
     v = V.jam_view or {}
     role = v.get("role") or "none"
     lines = []
     if V.jam_err:
         lines.append("Sync service: " + V.jam_err)
     members = list(v.get("members") or [])
-    if role == "none":
-        lines.append("State: not in a jam. Press S to start one from what plays here.")
+    if V.jam_mode == "settings":
+        vals = jam_setting_values(V)
+        lines.append("Host settings (press the number to change it; Esc goes back)")
+        lines.append("")
+        lines.append(f"1  Who may add songs:  {vals['add']}   (everyone, host, approval)")
+        lines.append(f"2  Where songs go:     {'after the playing track' if vals['insert'] == 'next' else 'end of the queue'}")
+        lines.append(f"3  AI requests:        {'this computer' if vals['ai'] == 'host' else 'guests use their own'}")
+        lines.append(f"4  Search for guests:  {'on' if vals['search'] else 'off'} (no login needed)")
+        lines.append(f"5  Skip votes:         {vals['vote']}% of the others (0 = anyone skips at once)")
+        lines.append(f"6  Lock the queue:     {'locked' if vals['locked'] else 'open'}")
+        lines.append("")
+        if role == "none":
+            lines.append("Not hosting yet: these are kept and used when you press S.")
+        elif role != "host":
+            lines.append("Only the host can change these.")
+        if V.jam_msg:
+            lines.append(V.jam_msg)
+        return {"lines": lines, "sel": None}
+    if V.jam_mode == "start":
+        lines.append("Start a jam. Which kind?")
+        lines.append("1  Local jam: your own devices over your private network (Enter does this)")
+        lines.append("2  Public jam: anyone with the link, through the relay" + ("" if setting_value("jam.relay")[0] else "  (not set up yet)"))
+        lines.append("Esc goes back")
+        if V.jam_msg:
+            lines.append(V.jam_msg)
+        return {"lines": lines, "sel": None}
+    if V.jam_mode == "rename":
+        lines.append("Rename the jam (Enter saves, Esc cancels):")
+        lines.append(f"> {V.jam_name_input}_")
+        return {"lines": lines, "sel": None}
+    if role == "host":
+        lines.append(f"HOSTING: {v.get('name') or 'your jam'}   code {v.get('code')}")
+        lines.append(f"Join: ytm jam join {v.get('code')}   (or pick it in the Jam list on another device)")
+        lines.append("Members: " + (", ".join(members) if members else "none yet"))
+        if v.get("pending"):
+            lines.append(f'{v["pending"][0]} wants to join.   Y accept   N decline' + (f"   (+{len(v['pending']) - 1} more)" if len(v["pending"]) > 1 else ""))
+    elif role == "member":
+        lines.append(f"LISTENING: {v.get('name') or 'a jam'} hosted by {v.get('host')}   code {v.get('code')}")
+        lines.append("Members: " + ", ".join([v.get("host") or "?"] + members))
     elif role == "pending":
-        lines.append(f'State: waiting. Asked to join jam {v.get("code")} on "{v.get("host")}".')
-    elif role == "host":
-        lines.append(f'State: hosting as "{V.jam_me}", jam {v.get("code")}: ' + (f"{len(members)} other device(s) listening: " + ", ".join(members)
-                                                                              if members else "no one else listening yet"))
+        lines.append(f'Waiting: asked to join {v.get("code")} on "{v.get("host")}"; the host accepts or declines.')
     else:
-        lines.append(f'State: listening to "{v.get("host")}", jam {v.get("code")}: {len(members) + 1} device(s) in the jam')
+        lines.append("[S] Host a jam from this song (local or public)")
+        lines.append("Not in a jam. Pick an open jam below and press Enter, or host one.")
     if role in ("host", "member"):
         st = v.get("state") or {}
         if st.get("title") or st.get("vid"):
@@ -2416,25 +2546,32 @@ def jam_panel_lines(V, me: str) -> dict:
         else:
             lines.append("Playing: nothing yet")
         lines.append(f"Queue: {len(v.get('queue') or [])} track(s), " + ("locked by the host" if v.get("locked") else "anyone may add"))
-    if role == "host" and v.get("pending"):
-        lines.append(f'{v["pending"][0]} wants to join.   Y accept   N decline' + (f"   (+{len(v['pending']) - 1} more)" if len(v["pending"]) > 1 else ""))
     lines.append("")
-    lines.append("Open jams on your devices:")
+    lines.append("[O] Host settings" + (f"   (add: {jam_setting_values(V)['add']}, skips: {jam_setting_values(V)['vote']}%)"))
+    lines.append("")
+    if role != "host" and role != "member":
+        lines.append("Open jams on your devices:")
     sel_line = None
-    if not V.jam_jams:
-        lines.append("   none (press S to start one here)")
+    if not V.jam_jams and role not in ("host", "member"):
+        lines.append("   none right now")
     for i, j in enumerate(V.jam_jams):
-        mark = "(yours)" if j.get("host") == V.jam_me or j.get("code") == v.get("code") else ""
+        if role in ("host", "member") and j.get("code") == v.get("code"):
+            continue
+        mark = "(yours)" if j.get("host") == V.jam_me else ""
         what = f"{j.get('title')} ({j.get('state')})" if j.get("title") else "nothing playing"
-        row = f"{'>' if i == V.jam_sel else ' '} {j['code']}  hosted by {j['host']}, {j['members'] + 1} device(s)  {what} {mark}".rstrip()
+        row = f"{'>' if i == V.jam_sel else ' '} {j['code']}  {j.get('name') or 'hosted by ' + j['host']}, {j['members'] + 1} device(s)  {what} {mark}".rstrip()
         if i == V.jam_sel:
             sel_line = len(lines)
         lines.append(row)
     lines.append("")
     if V.jam_msg:
         lines.append(V.jam_msg)
-    lines.append("Up/Down choose   Enter join   S start here   L leave   E end (host)")
-    lines.append("Y accept   N decline (host)   R refresh   Esc or J close")
+    if role == "host":
+        lines.append("E stop hosting   R rename   O settings   Y/N accept or decline   Esc close")
+    elif role == "member":
+        lines.append("L leave   Enter join another   O settings   Esc close")
+    else:
+        lines.append("S host from this song   Enter join   O settings   Esc close")
     return {"lines": lines, "sel": sel_line}
 
 
@@ -2454,6 +2591,11 @@ def cmd_jam(rest: list[str]) -> int:
             print(line)
         return 0
     if sub == "start":
+        if "--public" in args:
+            try:
+                jam_public_check()
+            except YtmError as exc:
+                raise YtmError(str(exc)) from None
         v = setting_value("jam.vote")[0]
         vote = int(50 if v is None else v)
         view = post("start", {"vote": vote})
@@ -3945,6 +4087,9 @@ class ViewState:
         self.jam_msg = ""               # result of the last key in the panel
         self.jam_err = ""               # the sync service could not be reached
         self.jam_me = ""                # this device's name on the sync service
+        self.jam_mode = "list"          # list | settings | rename
+        self.jam_name_input = ""
+        self.jam_presettings: dict = {} # settings chosen before hosting; sent with the start
         self.hscroll = 0
         self.redraw = False
         self.note_until = 0.0

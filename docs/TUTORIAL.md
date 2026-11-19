@@ -94,6 +94,20 @@ Your machines can share one sync service. It runs on one machine, reachable over
 Easiest way: press `J` in `ytm view` and use the keys shown in the panel (no typing needed for the common cases).
 The commands below do the same thing from a terminal.
 
+**Hosting from the viewer:** press `J`, then `S`. Choose `1` for a local jam (your own devices, over your private network)
+or `2` for a public jam. A public jam needs a relay address first; until one is set up, `2` says so and does not start.
+Once you host, the top of the panel shows the jam name, the join code and who is in it. `R` renames the jam,
+`E` stops hosting, and `O` opens Host settings, which you can also change before you start:
+
+- `1` who may add songs (everyone, host only, or approval),
+- `2` where added songs go (end of the queue or after the playing track),
+- `3` AI requests (this computer, or guests use their own),
+- `4` search for guests,
+- `5` skip votes (0 lets anyone skip at once),
+- `6` lock the queue.
+
+From a terminal the same start is `ytm jam start` (local) or `ytm jam start --public`.
+
 A jam lets several of your machines play the same track at the same position. One machine hosts it, the others follow.
 Members follow the host's track, its position, and its queue. A follower that drifts more than 1 s is moved back into
 step. Small drifts are corrected slowly, so you should not hear jumps.
