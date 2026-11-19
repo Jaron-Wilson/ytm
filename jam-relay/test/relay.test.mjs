@@ -27,6 +27,22 @@ function freePort() {
 }
 
 // ---------- wrangler process ----------
+// Every wrangler we start is a process group (npx > wrangler > workerd, esbuild). Whatever happens to the test run (a failed hook, a
+// timeout, Ctrl+C, a crash) the groups are killed when node exits, so nothing is left running.
+const WRANGLERS = new Set();
+function killGroup(pid, sig) {
+  try {
+    process.kill(-pid, sig);
+  } catch {}
+}
+function killAllWranglers() {
+  for (const pid of WRANGLERS) killGroup(pid, "SIGKILL");
+  WRANGLERS.clear();
+}
+process.on("exit", killAllWranglers);
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { killAllWranglers(); process.exit(1); });
+process.on("uncaughtException", (e) => { killAllWranglers(); throw e; });
+
 async function startWrangler(vars = {}) {
   const port = await freePort();
   const persist = mkdtempSync(join(tmpdir(), "jam-relay-"));
@@ -36,14 +52,15 @@ async function startWrangler(vars = {}) {
   const args = ["wrangler", "dev", "--local", "--port", String(port), "--ip", "127.0.0.1", "--persist-to", persist];
   for (const [k, v] of Object.entries(vars)) args.push("--var", `${k}:${v}`);
   const child = spawn("npx", args, { cwd: ROOT, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  WRANGLERS.add(child.pid);
   let out = "";
   child.stdout.on("data", (d) => (out += d));
   child.stderr.on("data", (d) => (out += d));
   const base = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 90000;
   for (;;) {
-    if (child.exitCode !== null) throw new Error("wrangler exited early:\n" + out);
-    if (Date.now() > deadline) throw new Error("wrangler not ready:\n" + out);
+    if (child.exitCode !== null) { killGroup(child.pid, "SIGKILL"); WRANGLERS.delete(child.pid); throw new Error("wrangler exited early:\n" + out); }
+    if (Date.now() > deadline) { killGroup(child.pid, "SIGKILL"); WRANGLERS.delete(child.pid); throw new Error("wrangler not ready:\n" + out); }
     try {
       await fetch(base + "/ready-probe");
       break;
@@ -56,14 +73,8 @@ async function startWrangler(vars = {}) {
     base,
     ws: `ws://127.0.0.1:${port}`,
     stop() {
-      try {
-        process.kill(-child.pid, "SIGTERM"); // our own process group only
-      } catch {}
-      setTimeout(() => {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {}
-      }, 3000).unref();
+      killGroup(child.pid, "SIGTERM"); // our own process group only
+      setTimeout(() => { killGroup(child.pid, "SIGKILL"); WRANGLERS.delete(child.pid); }, 3000).unref();
       rmSync(persist, { recursive: true, force: true });
     },
   };

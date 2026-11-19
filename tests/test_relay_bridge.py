@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 import ytm  # noqa: E402
 import ytm_relay  # noqa: E402
-from test_relay_client import free_port, start_relay, VID  # noqa: E402
+from test_relay_client import free_port, start_relay, stop_relay, VID  # noqa: E402
 
 VID2 = "bbbbbbbbbbb"
 
@@ -54,11 +54,7 @@ class BridgeEndToEnd(unittest.TestCase):
             ytm.relay_end()
         except Exception:  # noqa: BLE001 - teardown only
             pass
-        cls.proc.terminate()
-        try:
-            cls.proc.wait(10)
-        except Exception:  # noqa: BLE001
-            cls.proc.kill()
+        stop_relay(cls.proc)
         for k, v in cls.saved.items():
             setattr(ytm, k, v)
         shutil.rmtree(cls.relay_state, ignore_errors=True)

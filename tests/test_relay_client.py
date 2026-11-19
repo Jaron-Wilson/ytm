@@ -29,6 +29,45 @@ def free_port() -> int:
     return p
 
 
+_RELAYS: list = []
+
+
+def stop_relay(proc: subprocess.Popen) -> None:
+    """End a relay started by start_relay with everything under it: npx starts wrangler, which starts workerd and esbuild, and
+    killing only the first leaves the rest running. The whole process group gets TERM, then KILL after a short wait."""
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            break
+        try:
+            proc.wait(5 if sig == signal.SIGTERM else 2)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    try:
+        proc.wait(1)
+    except subprocess.TimeoutExpired:
+        pass
+    if proc in _RELAYS:
+        _RELAYS.remove(proc)
+    for stream in (proc.stdout,):
+        try:
+            stream and stream.close()
+        except OSError:
+            pass
+
+
+def _stop_all_relays() -> None:
+    for p in list(_RELAYS):
+        stop_relay(p)
+
+
+import atexit  # noqa: E402
+atexit.register(_stop_all_relays)           # a crash or a timeout of the test run still ends every wrangler tree
+
+
 def start_relay(port: int, state_dir: str) -> subprocess.Popen:
     """A fresh local relay with its own state folder: the Worker's per-IP limits (rooms per hour) start from zero."""
     env = dict(os.environ, WRANGLER_SEND_METRICS="false", CI="1")
@@ -42,7 +81,7 @@ def start_relay(port: int, state_dir: str) -> subprocess.Popen:
             break
         if "Ready on" in line:
             return proc
-    proc.kill()
+    stop_relay(proc)
     raise RuntimeError("wrangler dev did not start")
 
 
@@ -57,11 +96,7 @@ class RelayEndToEnd(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.proc.terminate()
-        try:
-            cls.proc.wait(10)
-        except subprocess.TimeoutExpired:
-            cls.proc.kill()
+        stop_relay(cls.proc)
         shutil.rmtree(cls.state, ignore_errors=True)
 
     def frame_of(self, link, kind, tries=12, want=None):

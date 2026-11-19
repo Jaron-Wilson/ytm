@@ -19,7 +19,11 @@ const out = [];
 const check = (name, ok, extra = "") => { out.push(ok); console.log((ok ? "PASS " : "FAIL ") + name + (extra ? " - " + extra : "")); };
 
 const wrangler = spawn("npx", ["wrangler", "dev", "--local", "--port", String(PORT), "--ip", "127.0.0.1",
-  "--persist-to", mkdtempSync(path.join(tmpdir(), "jamcheck-state-"))], { cwd: process.env.RELAY_DIR || path.resolve(here, ".."), shell: true, stdio: "ignore" });
+  "--persist-to", mkdtempSync(path.join(tmpdir(), "jamcheck-state-"))], { cwd: process.env.RELAY_DIR || path.resolve(here, ".."), shell: true, stdio: "ignore", detached: process.platform !== "win32" });
+// kill the whole wrangler tree (not only the shell) however this script ends
+const killWrangler = () => { try { if (process.platform === "win32") spawn("taskkill", ["/PID", String(wrangler.pid), "/T", "/F"]); else process.kill(-wrangler.pid, "SIGKILL"); } catch {} };
+process.on("exit", killWrangler);
+for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { killWrangler(); process.exit(1); });
 let browser, host;
 try {
   for (let i = 0; ; i++) {                     // wait until the local worker answers
@@ -82,7 +86,7 @@ try {
 } finally {
   if (browser) await browser.close().catch(() => {});
   if (host) host.close();
-  wrangler.kill();
+  killWrangler();
 }
 const ok = out.length > 0 && out.every(Boolean);
 console.log(ok ? `ALL ${out.length} CHECKS PASSED` : `FAILED: ${out.filter((x) => !x).length} of ${out.length}`);
