@@ -733,6 +733,8 @@ class H(BaseHTTPRequestHandler):
                 out = HUB.add(dev, str(b.get("vid") or ""), str(b.get("title") or ""))
             elif op == "skip":
                 out = HUB.skip(dev)
+            elif op == "unskip":
+                out = HUB.skip(dev, withdraw=True)
             elif op == "leave":
                 out = HUB.leave(dev)
             elif op == "end":

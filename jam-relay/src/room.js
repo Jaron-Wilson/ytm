@@ -5,7 +5,7 @@
 // Message contents (names, titles, searches) are never logged.
 
 export const CODE_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz";
-export const DEFAULT_SETTINGS = { listen: true, add: true, vote: 50, approval: true, max: 10, locked: false };
+export const DEFAULT_SETTINGS = { listen: true, add: true, vote: 50, approval: true, review: false, search: true, ask: true, max: 10, locked: false };
 
 const VID = /^[A-Za-z0-9_-]{11}$/;
 const MODES = ["listen", "queue", "both"];
@@ -34,7 +34,7 @@ export function sanitizeSettings(input, base) {
   const out = { ...base };
   if (input === undefined || input === null) return { ok: true, settings: out };
   if (typeof input !== "object" || Array.isArray(input)) return { ok: false };
-  for (const k of ["listen", "add", "approval", "locked"]) {
+  for (const k of ["listen", "add", "approval", "review", "search", "ask", "locked"]) {
     if (k in input) {
       if (typeof input[k] !== "boolean") return { ok: false };
       out[k] = input[k];
@@ -351,7 +351,7 @@ export class Room {
       v: this.v,
       now: Date.now(),
       host_online: hostOnline,
-      settings: { listen: s.listen, add: s.add, vote: s.vote, locked: s.locked },
+      settings: { listen: s.listen, add: s.add, review: !!s.review, search: s.search !== false, ask: s.ask !== false, vote: s.vote, locked: s.locked },
       members: g.map((x) => ({ name: c.members[x.att.id]?.name || "", mode: c.members[x.att.id]?.mode || "both" })),
       play: c.play,
       queue: c.queue,
@@ -674,6 +674,7 @@ export class Room {
       case "search": {
         const q = cleanStr(m.q, 100);
         const rid = typeof m.rid === "string" ? cleanStr(m.rid, 16) : "";
+        if (c.meta.settings.search === false) return this.send(ws, { t: "error", msg: "search is turned off" });
         if (!q || !rid) return this.send(ws, { t: "error", msg: "bad search" });
         if (!this.win.hit("s:" + id, 6, 60000, now) || !this.win.hit("s:room", 30, 60000, now)) {
           return this.send(ws, { t: "error", msg: "slow down, too many searches" });
@@ -685,11 +686,13 @@ export class Room {
       case "ask": {
         // a guest asks for songs by description; the host's own machine asks its AI and sends suggestions back for approval
         const q = cleanStr(m.text, 120);
+        const rid = typeof m.rid === "string" ? cleanStr(m.rid, 16) : "";
+        if (c.meta.settings.ask === false || !c.meta.settings.add) return this.send(ws, { t: "error", msg: "the host is not taking requests" });
         if (!q) return this.send(ws, { t: "error", msg: "say what you want to hear" });
         if (!this.win.hit("k:" + id, 3, 600000, now) || !this.win.hit("k:room", 20, 3600000, now)) {
           return this.send(ws, { t: "error", msg: "slow down, too many requests" });
         }
-        if (!this.sendHost({ t: "askai", id, name: mem.name, text: q })) return this.send(ws, { t: "error", msg: "host is offline" });
+        if (!this.sendHost({ t: "askai", id, name: mem.name, text: q, rid })) return this.send(ws, { t: "error", msg: "host is offline" });
         await this.touch();
         return this.send(ws, { t: "ack", what: "ask" });
       }

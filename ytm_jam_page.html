@@ -54,9 +54,18 @@ a{color:var(--ac)}
 #toast{position:fixed;left:16px;right:16px;bottom:16px;max-width:448px;margin:0 auto;background:var(--s2);padding:12px 16px;border-radius:14px;display:none;text-align:center}
 #yt-wrap{position:fixed;left:-9999px;top:0;width:200px;height:200px;overflow:hidden}
 #yt-err{color:var(--bad);font-size:14px;margin-top:8px}
-@media (min-width:900px){main{padding-top:48px}}
+body.term{background:#000;color:#d4d4d4;font:14px/1.25 ui-monospace,Menlo,Consolas,"DejaVu Sans Mono",monospace}
+body.term main{max-width:104ch;padding:12px}
+body.term .head{display:none}
+#look{position:fixed;top:8px;right:8px;z-index:5;min-height:32px;font-size:13px;padding:0 12px}
+#term{margin:0;white-space:pre;overflow:hidden;font:inherit}
+#term .b{font-weight:700}#term .d{color:#767676}#term .c{color:#4fc3d9}#term .g{color:#6bd36b}#term .y{color:#e5c07b}#term .r{color:#ff6b6b}#term .sel{background:#d4d4d4;color:#000}
+#term .k{cursor:pointer}
+#tin{position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;border:0;padding:0}
+@media (min-width:900px){main{padding-top:48px}.art{width:300px;margin:0 auto}.title,.artist{text-align:center}}
 </style></head><body>
 <main>
+<button class="quiet" id="look" aria-label="Switch look">Terminal</button>
 <div class="head"><span>Jam</span><span class="code" id="code"></span></div>
 
 <section id="v-join" hidden>
@@ -79,6 +88,8 @@ a{color:var(--ac)}
 </section>
 
 <section id="v-main" hidden>
+<pre id="term" hidden></pre><input id="tin" type="text" autocomplete="off" autocapitalize="off" aria-hidden="true" tabindex="-1">
+<div id="simple">
   <div class="art"><img id="np-art" alt="" referrerpolicy="no-referrer" hidden><button id="tap" hidden>Tap to start</button></div>
   <div class="title" id="np-title"></div>
   <div class="artist" id="np-artist"></div>
@@ -108,6 +119,8 @@ a{color:var(--ac)}
   <h2>In the jam</h2>
   <div class="chips" id="members"></div>
   <div class="foot"><button class="quiet" id="b-leave">Leave jam</button></div>
+</div>
+</section>
 </main>
 <div id="yt-wrap"><div id="yt"></div></div>
 <div id="toast"></div>
@@ -382,21 +395,30 @@ function fmtTime(s) {
       mem.appendChild(el("span", "", x.name + (x.mode === "queue" ? " (queue)" : x.mode === "listen" ? " (listening)" : "")));
     });
     renderQueue();
+    renderTerm();
     var v = S.votes || { n: 0, needed: 0, mine: false };
-    $("b-vote").textContent = (v.mine ? "Voted" : "Skip") + (v.n ? " · " + v.n + " of " + v.needed : "");
+    $("b-vote").textContent = (v.mine ? "Voted, tap to undo" : "Skip") + (v.n ? " · " + v.n + " of " + v.needed : "");
+    $("b-vote").title = v.mine ? "Tap again to take your skip vote back" : "Vote to skip this song";
     var canAdd = !!(S.settings && S.settings.add);
     $("search-card").hidden = myMode === "listen";
-    ["q", "b-search", "b-mode"].forEach(function (id) {
-      $(id).disabled = !canAdd;
-      $(id).title = canAdd ? "" : "The host is not taking requests right now";
-    });
-    $("add-rule").textContent = !canAdd ? "The host is not taking requests right now."
-      : (S.settings.review ? "Songs you add wait for the host to approve them." : "");
+    applyRules();
     var canListen = !!(S.settings && S.settings.listen) && myMode !== "queue";
     $("b-listen").hidden = !canListen;
     $("vol").hidden = !canListen;
     if (!canListen) stopListening();
     else if (!listening && !autoTried) { autoTried = true; startListening(); }
+  }
+
+  // what the box may do under the host's current rules (they arrive with every state frame, so a change shows at once)
+  function applyRules() {
+    if (!S || !S.settings) return;
+    var st = S.settings, canAdd = !!st.add;
+    var kindOk = mode === "ask" ? st.ask !== false : st.search !== false;
+    var why = !canAdd ? "The host is not taking requests right now" : !kindOk ? (mode === "ask" ? "The host turned off asking the AI" : "The host turned off search") : "";
+    ["q", "b-search"].forEach(function (id) { $(id).disabled = !!why; $(id).title = why; });
+    $("b-mode").disabled = !canAdd;
+    $("b-mode").title = canAdd ? "Search or ask the AI" : "The host is not taking requests right now";
+    $("add-rule").textContent = why ? why + "." : (st.review ? "Songs you add wait for the host to approve them." : "");
   }
 
   function renderNow() {
@@ -407,7 +429,7 @@ function fmtTime(s) {
     $("host-off").hidden = !!S.host_online;
     var art = $("np-art");
     if (VID.test(p.vid || "")) {
-      var u = "https://i.ytimg.com/vi/" + p.vid + "/hqdefault.jpg";
+      var u = "https://i.ytimg.com/vi/" + p.vid + "/mqdefault.jpg";
       if (art.getAttribute("src") !== u) art.src = u;
       art.hidden = false;
     } else art.hidden = true;
@@ -424,8 +446,17 @@ function fmtTime(s) {
   }
   setInterval(updateBar, 250);
 
+  function addSong(it, b) {
+    b.disabled = true; b.textContent = "\u2026";
+    b._song = { id: it.id, title: String(it.title || ""), artist: String(it.artist || "") };
+    addButtons.push(b);
+    send({ t: "add", vid: it.id, title: String(it.title || ""), artist: String(it.artist || "") });
+  }
+  var lastResults = [], termNote = "";
   function renderResults(m) {
     if (m.rid !== lastRid && m.rid !== lastAskRid) return;
+    lastResults = (Array.isArray(m.items) ? m.items : []).filter(function (it) { return it && VID.test(String(it.id)); });
+    term.sel = 0; term.showResults = true; renderTerm();
     var ul = $("results");
     ul.textContent = "";
     var items = Array.isArray(m.items) ? m.items : [];
@@ -476,6 +507,7 @@ function fmtTime(s) {
     mode = mode === "search" ? "ask" : "search";
     $("b-mode").textContent = mode === "search" ? "Search" : "Ask AI";
     $("q").placeholder = mode === "search" ? "Search songs" : "Ask the host's AI, e.g. calm piano to read to";
+    applyRules();
     $("q").focus();
   };
   $("b-vote").onclick = function () { send({ t: "vote" }); };
@@ -567,15 +599,19 @@ function fmtTime(s) {
     driftTimer = setInterval(driftTick, 250);
   }
 
+  var blockedVid = "";     // a track the browser cannot play (embedding turned off by the owner): skipped until the host moves on
   function onPlayerError(e) {
     var c = e && e.data;
     var box = $("yt-err");
     box.textContent = "";
     var vid = S && S.play && S.play.vid;
-    if (c === 101 || c === 150) box.appendChild(document.createTextNode("This video cannot be played here: "));
-    else box.appendChild(document.createTextNode("This video could not be played here: "));
+    blockedVid = vid || "";
+    clearInterval(fadeTimer);
+    $("tap").hidden = true;
+    setSync("can't play here");
+    box.appendChild(document.createTextNode("This song can't play in the browser" + (c === 101 || c === 150 ? " (the owner turned off embedding)" : "") + ". It will pick up with the next song. "));
     if (vid && VID.test(vid)) {
-      var a = el("a", "", "open in YouTube Music");
+      var a = el("a", "", "Open in YouTube Music");
       a.href = "https://music.youtube.com/watch?v=" + vid;
       a.target = "_blank"; a.rel = "noopener noreferrer";
       box.appendChild(a);
@@ -628,6 +664,13 @@ function fmtTime(s) {
       $("yt-err").hidden = true;
       join = { phase: "idle", since: 0, lead: 0.3, locked: false };
     }
+    if (blockedVid && p.vid !== blockedVid) blockedVid = "";
+    if (blockedVid && p.vid === blockedVid) {       // this one cannot play here: stay quiet (no reloads, no overlay) until the next track
+      $("tap").hidden = true;
+      setSync("can't play here");
+      try { if (ps === 1 || ps === 3) player.pauseVideo(); } catch (x) {}
+      return;
+    }
     if (join.phase === "load" && now - join.since > 6000 && ps !== 1 && ps !== 3) $("tap").hidden = false;   // nothing starts: the browser wants a tap
     else if (join.phase === "run" || ps === 1) $("tap").hidden = true;
     if (p.state === "paused" && join.phase === "run") {
@@ -655,6 +698,179 @@ function fmtTime(s) {
       return true;
     } catch (e) { return false; }
   }
+
+  // ---------- Terminal look: a character grid in the style of the ytm viewer, drawn from the same jam state (never a real terminal) ----------
+  var term = { input: null, kind: "search", sel: 0, help: false, showResults: false };
+  var look = ls("ytm_jam_look") === "terminal" ? "terminal" : "simple";
+  var artCells = null, artVid = "";
+
+  function applyLook() {
+    var t = look === "terminal";
+    document.body.className = t ? "term" : "";
+    $("simple").hidden = t;
+    $("term").hidden = !t;
+    $("look").textContent = t ? "Simple" : "Terminal";
+    if (t) renderTerm();
+  }
+  $("look").onclick = function () { look = look === "terminal" ? "simple" : "terminal"; ls("ytm_jam_look", look); applyLook(); };
+
+  function loadArt(vid) {
+    if (artVid === vid) return;
+    artVid = vid; artCells = null;
+    if (!VID.test(vid || "")) return;
+    var im = new Image();
+    im.crossOrigin = "anonymous";
+    im.onload = function () {
+      try {
+        var w = 40, h = 11, c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        var x = c.getContext("2d");
+        x.drawImage(im, 0, 0, w, h);
+        var d = x.getImageData(0, 0, w, h).data, ramp = " .:-=+*#%@", rows = [];
+        for (var y = 0; y < h; y++) {
+          var r = [];
+          for (var i = 0; i < w; i++) {
+            var k = (y * w + i) * 4, R = d[k], G = d[k + 1], B = d[k + 2];
+            var l = (0.299 * R + 0.587 * G + 0.114 * B) / 255;
+            r.push([ramp.charAt(Math.min(9, Math.floor(l * 10))), "rgb(" + R + "," + G + "," + B + ")"]);
+          }
+          rows.push(r);
+        }
+        if (artVid === vid) { artCells = rows; renderTerm(); }
+      } catch (e) { /* a tainted canvas: the frame shows a plain logo box instead */ }
+    };
+    im.src = "https://i.ytimg.com/vi/" + vid + "/mqdefault.jpg";
+  }
+
+  function tlen(line) { var n = 0; for (var i = 0; i < line.length; i++) n += line[i][0].length; return n; }
+  function tfit(str, w) { str = String(str); return str.length > w ? str.slice(0, Math.max(0, w - 1)) + "~" : str; }
+  function T(text, cls) { return [text, cls || ""]; }
+
+  function termLines(cols) {
+    var out = [], p = (S && S.play) || {}, v = (S && S.votes) || { n: 0, needed: 0, mine: false };
+    var artW = 42, hasArt = cols >= 70;
+    var left = [];
+    if (hasArt) {
+      left.push([T("+" + "-".repeat(40) + "+", "d")]);
+      for (var y = 0; y < 11; y++) {
+        var row = [T("|", "d")];
+        if (artCells) artCells[y].forEach(function (c) { row.push(T(c[0], c[1])); });
+        else row.push(T(y === 5 ? "               ytm jam               " .slice(0, 40).padEnd(40) : " ".repeat(40), "d"));
+        row.push(T("|", "d"));
+        left.push(row);
+      }
+      left.push([T("+" + "-".repeat(40) + "+", "d")]);
+    }
+    var rw = cols - (hasArt ? artW + 3 : 0) - 1;
+    var right = [];
+    right.push([T("jam " + code, "c")]);
+    right.push([T(tfit(p.vid ? (p.title || p.vid) : "Nothing playing", rw), "b")]);
+    right.push([T(tfit(p.artist || "", rw))]);
+    right.push([T("")]);
+    var pos = targetPos(p, relayNow()), dur = p.dur || 0;
+    var bw = Math.max(4, rw - 14), fill = dur ? Math.floor(bw * Math.min(1, pos / dur)) : 0;
+    right.push([T(fmtTime(pos) + " [" + "=".repeat(Math.max(0, fill - 1)) + (fill ? ">" : "") + "-".repeat(bw - fill) + "] " + fmtTime(dur))]);
+    var st = (p.state === "paused" ? "PAUSED" : p.state === "stopped" ? "STOPPED" : "PLAYING");
+    right.push([T(st + "   ", "g"), T(((S && S.host_online) === false ? "host offline   " : "")), T(join.phase === "run" && join.locked ? "in sync" : (listening ? "syncing..." : "not listening"), listening && join.phase === "run" && join.locked ? "g" : "y"),
+                T(v.needed ? "   skip votes " + v.n + "/" + v.needed + (v.mine ? " (yours)" : "") : "")]);
+    var q = (S && S.queue) || [], cur = curIndex();
+    var nx = q[cur + 1];
+    right.push([T(tfit("next: " + (nx ? (nx.title || nx.id) : "(end of queue)"), rw), "d")]);
+    right.push([T(tfit("in the jam: " + ((S && S.members) || []).map(function (m) { return m.name; }).join(", "), rw), "d")]);
+    var n = Math.max(left.length, right.length);
+    for (var i = 0; i < n; i++) {
+      var l = left[i] || [T(" ".repeat(hasArt ? artW : 0))];
+      out.push(hasArt ? l.concat([T("   ")], right[i] || []) : (right[i] || []));
+    }
+    out.push([T("")]);
+    var rows = Math.max(6, Math.floor(window.innerHeight / 18) - n - 6);
+    if (term.showResults && lastResults.length) {
+      out.push([T("Results (j/k move, Enter adds, Esc closes)", "b")]);
+      lastResults.slice(0, rows).forEach(function (it, i) {
+        out.push([T(tfit((i === term.sel ? "> " : "  ") + (i + 1) + " " + (it.title || it.id) + (it.artist ? " - " + it.artist : ""), cols - 1), i === term.sel ? "sel" : "")]);
+      });
+    } else {
+      out.push([T("Up next: " + Math.max(0, q.length - cur - 1) + " track(s)", "b")]);
+      q.slice(cur + 1, cur + 1 + rows).forEach(function (it, i) {
+        out.push([T(tfit("  " + (cur + 2 + i) + " " + (it.title || it.id) + (it.artist ? " - " + it.artist : "") + "   " + (it.by ? "added by " + it.by : ""), cols - 1))]);
+      });
+      waiting.forEach(function (w) { out.push([T(tfit("    " + (w.title || w.id) + "   waiting for host", cols - 1), "d")]); });
+    }
+    if (term.help) {
+      var h = ["Keys", "  space   play / mute", "  n       vote to skip", "  /       search          a   ask the host's AI", "  j k     move in results; Enter adds", "  v       Simple look", "  ?       close this", "Only jam state is shown here, never a real terminal."];
+      out.push([T("")]);
+      out.push([T("+" + "-".repeat(56) + "+", "d")]);
+      h.forEach(function (x) { out.push([T("| ", "d"), T(x.padEnd(55).slice(0, 55)), T("|", "d")]); });
+      out.push([T("+" + "-".repeat(56) + "+", "d")]);
+    }
+    out.push([T("")]);
+    if (term.input !== null) out.push([T((term.kind === "ask" ? "ask> " : "search> "), "c"), T(term.input + "_")]);
+    else if (termNote) out.push([T(termNote, "y")]);
+    else out.push([T("")]);
+    var keys = [["space", "play/mute"], ["n", "skip vote"], ["/", "search"], ["a", "ask"], ["?", "help"], ["v", "simple"]];
+    var foot = [];
+    keys.forEach(function (k) { var sp = T(cols < 60 ? k[0] + " " + k[1].split("/")[0].slice(0, 4) + " " : k[0] + " " + k[1] + "  ", "d k"); sp.push(k[0]); foot.push(sp); });
+    out.push(foot);
+    return out;
+  }
+
+  function renderTerm() {
+    if (look !== "terminal" || !S || $("v-main").hidden) return;
+    var pre = $("term");
+    var probe = pre._cw || (function () { var s = el("span", "", "0000000000"); pre.appendChild(s); var w = s.getBoundingClientRect().width / 10; pre.textContent = ""; return (pre._cw = w || 8); })();
+    var cols = Math.max(40, Math.min(104, Math.floor((pre.parentNode.clientWidth || window.innerWidth) / probe) - 1));
+    loadArt((S.play && S.play.vid) || "");
+    var lines = termLines(cols);
+    pre.textContent = "";
+    lines.forEach(function (line) {
+      line.forEach(function (seg) {
+        var sp = document.createElement("span");
+        sp.textContent = seg[0];
+        var cls = seg[1] || "";
+        if (cls.indexOf("rgb(") === 0) sp.style.color = cls; else if (cls) sp.className = cls;
+        if (seg[2]) sp.onclick = function () { termKey(seg[2] === "space" ? " " : seg[2]); };
+        pre.appendChild(sp);
+      });
+      pre.appendChild(document.createTextNode("\n"));
+    });
+  }
+  setInterval(function () { if (look === "terminal") renderTerm(); }, 500);
+
+  function termKey(k) {
+    termNote = "";
+    if (k === " ") $("b-listen").click();
+    else if (k === "n") $("b-vote").click();
+    else if (k === "/" || k === "a") {
+      term.input = ""; term.kind = k === "a" ? "ask" : "search"; $("tin").value = ""; $("tin").focus();
+    } else if (k === "?") term.help = !term.help;
+    else if (k === "v") { look = "simple"; ls("ytm_jam_look", look); applyLook(); return; }
+    else if (k === "Escape") { term.help = false; term.showResults = false; }
+    else if ((k === "j" || k === "ArrowDown") && lastResults.length) term.sel = Math.min(lastResults.length - 1, term.sel + 1);
+    else if ((k === "k" || k === "ArrowUp") && lastResults.length) term.sel = Math.max(0, term.sel - 1);
+    else if (k === "Enter" && term.showResults && lastResults[term.sel]) {
+      var fake = { textContent: "", disabled: false }, it = lastResults[term.sel];
+      if (S && S.settings && !S.settings.add) termNote = "The host is not taking requests right now";
+      else { addSong(it, fake); termNote = "adding: " + (it.title || it.id); }
+    }
+    renderTerm();
+  }
+  function termInputKey(e) {
+    if (e.key === "Enter") {
+      var text = term.input.trim(); term.input = null; $("tin").blur();
+      if (text) { mode = term.kind; $("q").value = text; go(); termNote = mode === "ask" ? "asking the host's AI..." : "searching..."; }
+      e.preventDefault();
+    } else if (e.key === "Escape") { term.input = null; $("tin").blur(); e.preventDefault(); }
+    renderTerm();
+  }
+  $("tin").oninput = function () { if (term.input !== null) { term.input = $("tin").value.slice(0, 120); renderTerm(); } };
+  $("tin").onkeydown = termInputKey;
+  document.addEventListener("keydown", function (e) {
+    if (look !== "terminal" || $("v-main").hidden || term.input !== null || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target && e.target.tagName === "INPUT") return;
+    var k = e.key;
+    if ([" ", "n", "/", "a", "?", "v", "Escape", "j", "k", "ArrowDown", "ArrowUp", "Enter"].indexOf(k) >= 0) { e.preventDefault(); termKey(k); }
+  });
+  applyLook();
 
   connect();
 })();

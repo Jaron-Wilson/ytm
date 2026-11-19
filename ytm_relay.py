@@ -227,11 +227,16 @@ class GuestLink:
         self.token = ""
         self.id = ""
 
-    def hello(self, name: str, mode: str = "both", token: str = "") -> None:
-        """Ask to join. The answer ("joined", "pending", "denied", "locked", "full") comes through wait_joined()."""
+    def hello(self, name: str, mode: str = "both", token: str = "", xt: str = "", client: str = "") -> None:
+        """Ask to join. The answer ("joined", "pending", "denied", "locked", "full") comes through wait_joined().
+        xt: a one-time ticket from a host transfer (no request needed); client="ytm" marks a ytm player (it may be offered the jam)."""
         frame = {"t": "hello", "name": name[:24], "mode": mode}
         if token:
             frame["token"] = token
+        if xt:
+            frame["xt"] = xt
+        if client:
+            frame["client"] = client
         self.ws.send_json(frame)
 
     def wait_joined(self, timeout: float = 60.0) -> dict:

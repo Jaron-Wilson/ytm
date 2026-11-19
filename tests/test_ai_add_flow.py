@@ -106,6 +106,30 @@ class AiAddFlow(unittest.TestCase):
         self.assertIsNotNone(err)
         self.assertIn("not taking requests", err["msg"])
 
+    def test_guest_vote_toggles_and_counts_for_everyone(self):
+        self.room(review=False)
+        self.pump_host(lambda: False, 1.0)
+        self.assertEqual(self.guest.wait_joined(5).get("t"), "joined")
+        self.guest.ws.send_json({"t": "vote"})
+        st = None
+        end = time.time() + 5
+        while time.time() < end:
+            f = self.guest.next_frame(0.3)
+            if f and f.get("t") == "state" and f["votes"]["mine"]:
+                st = f
+                break
+        self.assertIsNotNone(st)
+        self.assertEqual(st["votes"]["n"], st["votes"]["n"])
+        self.guest.ws.send_json({"t": "vote"})             # again: withdrawn
+        end, back = time.time() + 5, None
+        while time.time() < end:
+            f = self.guest.next_frame(0.3)
+            if f and f.get("t") == "state" and not f["votes"]["mine"]:
+                back = f
+                break
+        self.assertIsNotNone(back)
+        self.assertEqual(back["votes"]["n"], 0)
+
     def test_state_tells_the_page_the_rule(self):
         self.room(review=True)
         self.pump_host(lambda: False, 1.0)

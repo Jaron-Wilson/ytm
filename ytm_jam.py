@@ -262,6 +262,7 @@ class Hub:
             sk = jam["skip"]       # the open skip vote for the playing track (0 once it fired or the track changed)
             cur = jam["state"].get("vid") or ""
             out.update(skip_votes=len(sk["votes"]) if cur and sk["vid"] == cur else 0,
+                       skip_mine=bool(cur and sk["vid"] == cur and device in sk["votes"]),
                        skip_needed=votes_needed(len(jam["members"]), jam["vote"]))
             if role == "host":
                 out["pending"] = sorted(jam["pending"])
@@ -544,8 +545,9 @@ class Hub:
             self._bump()
             return self._view(device, now)
 
-    def skip(self, device: str) -> dict:
-        """Host: skip now. Member: a vote for the current track; enough votes skip it (see votes_needed)."""
+    def skip(self, device: str, withdraw: bool = False) -> dict:
+        """Host: skip now. Member: a vote for the current track; enough votes skip it (see votes_needed). A member who
+        votes again (or calls with withdraw=True) takes the vote back; votes belong to the track and reset when it changes."""
         with self.cond:
             now = self.clock()
             self._prune(now)
@@ -559,7 +561,15 @@ class Hub:
             if jam["skip"]["vid"] != vid:
                 jam["skip"]["vid"], jam["skip"]["votes"] = vid, set()
             need = votes_needed(len(jam["members"]), jam["vote"])
-            if jam["host"] == device or need == 0:
+            withdrawn = False
+            if jam["host"] != device and need and device in jam["skip"]["votes"]:
+                jam["skip"]["votes"].discard(device)           # a second press takes the vote back
+                fire, withdrawn = False, True
+            elif withdraw:
+                fire = False
+                withdrawn = device in jam["skip"]["votes"]
+                jam["skip"]["votes"].discard(device)
+            elif jam["host"] == device or need == 0:
                 fire = True
             else:
                 jam["skip"]["votes"].add(device)
@@ -570,7 +580,7 @@ class Hub:
                 jam["skip"]["vid"], jam["skip"]["votes"] = vid, set()
             self._bump()       # a fired skip or a new vote count: the members hear about it
             out = self._view(device, now)
-            out.update(skipped=fire, votes=votes, needed=need)
+            out.update(skipped=fire, votes=votes, needed=need, withdrawn=withdrawn)
             return out
 
     def leave(self, device: str) -> dict:

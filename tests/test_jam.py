@@ -172,6 +172,25 @@ class HubRules(unittest.TestCase):
         self.hub.skip("pc")                                   # it fired: no vote is open any more
         self.assertEqual(self.hub.status("server")["skip_votes"], 0)
 
+    def test_vote_can_be_withdrawn_and_resets_with_the_track(self):
+        self.start_with_members("laptop", "pc")           # two members, both must vote
+        self.publish(vid=VID)
+        r = self.hub.skip("laptop")
+        self.assertEqual((r["skipped"], r["votes"], r["withdrawn"]), (False, 1, False))
+        self.assertTrue(self.hub.status("laptop")["skip_mine"])
+        r = self.hub.skip("laptop")                        # pressing again takes it back
+        self.assertEqual((r["skipped"], r["votes"], r["withdrawn"]), (False, 0, True))
+        self.assertFalse(self.hub.status("laptop")["skip_mine"])
+        self.hub.skip("laptop")
+        r = self.hub.skip("laptop", withdraw=True)         # the explicit unskip
+        self.assertEqual((r["votes"], r["withdrawn"]), (0, True))
+        r = self.hub.skip("laptop", withdraw=True)         # nothing left to withdraw
+        self.assertEqual((r["votes"], r["withdrawn"]), (0, False))
+        self.hub.skip("pc")
+        self.assertEqual(self.hub.status("server")["skip_votes"], 1)
+        self.publish(vid="ccccccccccc")                    # the track changed: votes are gone
+        self.assertEqual(self.hub.status("server")["skip_votes"], 0)
+
     def test_skip_is_free_when_vote_is_zero(self):
         self.start_with_members("laptop", "pc", vote=0)
         self.publish(vid=VID)

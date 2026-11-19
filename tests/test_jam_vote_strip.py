@@ -47,6 +47,14 @@ class VoteUnit(unittest.TestCase):
             self.assertEqual(ytm.jam_skip_try(), "vote counted: 1 of 3 needed")
             t.join()
 
+    def test_a_skip_frame_from_the_room_moves_the_player_on(self):
+        """The room tells the host's bridge to skip once enough guests voted: relay_handle must run go_next (it once crashed
+        with UnboundLocalError because of a function-local import)."""
+        ran = threading.Event()
+        with mock.patch.object(ytm, "go_next", ran.set):
+            ytm.relay_handle(mock.Mock(), {"t": "skip"})
+            self.assertTrue(ran.wait(3), "go_next never ran for a skip frame")
+
     def test_restart_with_nothing_playing_does_not_crash(self):
         with mock.patch.object(ytm, "daemon_alive", return_value=False):
             import io

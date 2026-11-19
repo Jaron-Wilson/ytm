@@ -740,7 +740,8 @@ describe("page source and pure functions", () => {
     assert.deepEqual(f.driftAction(-0.14), { kind: "none", rate: 1 });
     assert.deepEqual(f.driftAction(0.5), { kind: "rate", rate: 0.95 });
     assert.deepEqual(f.driftAction(-0.5), { kind: "rate", rate: 1.05 });
-    assert.deepEqual(f.driftAction(1.5), { kind: "seek", rate: 1 });
+    assert.deepEqual(f.driftAction(1.5), { kind: "rate", rate: 0.95 });
+    assert.deepEqual(f.driftAction(2.5), { kind: "seek", rate: 1 });
     assert.deepEqual(f.driftAction(-3), { kind: "seek", rate: 1 });
     assert.equal(f.fmtTime(65), "1:05");
   });

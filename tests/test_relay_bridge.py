@@ -125,14 +125,10 @@ class BridgeEndToEnd(unittest.TestCase):
         self.assertIsNotNone(st, "the guest never heard the host's current position")
         self.assertEqual(st["play"]["title"], "Host song")
         self.assertAlmostEqual(st["play"]["pos"], 12.0, delta=0.1)
-        guest.add(VID2, "Ask", "Act")
-        asks = self.wait_for(lambda: ytm.load_json(ytm.RELAY_ASKS))
-        self.assertTrue(asks, "the guest's add never reached the host")
-        self.assertEqual(asks[0]["id"], VID2)
-        self.assertEqual(self.enqueued, [], "an add played without the host's approval")
-        ytm.save_json(ytm.RELAY_CMD, {"op": "approve_add", "n": 0})
-        self.assertTrue(self.wait_for(lambda: self.enqueued or None), "approval did not queue the song")
+        guest.add(VID2, "Ask", "Act")                      # the room's add rule is "everyone": it goes straight into the queue
+        self.assertTrue(self.wait_for(lambda: self.enqueued or None), "the guest's add never reached the host's queue")
         self.assertEqual(self.enqueued[0], (VID2, "add"))
+        self.enqueued.clear()
         guest.search("calm piano", "r9")
         res = None
         for _ in range(20):

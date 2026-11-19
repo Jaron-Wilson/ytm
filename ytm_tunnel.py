@@ -41,7 +41,8 @@ HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,100}(:[0-9]{1,5})?$")
 TRY_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com")
 CTRL_RE = re.compile("[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
 # approval: new guests wait for the host to let them in. review: songs guests add (search or AI) wait in the host's requests list.
-DEFAULT_SETTINGS = {"listen": True, "add": True, "vote": 50, "approval": True, "review": False, "max": 10, "locked": False}
+XFER_TTL = 120.0
+DEFAULT_SETTINGS = {"listen": True, "add": True, "vote": 50, "approval": True, "review": False, "search": True, "ask": True, "max": 10, "locked": False}
 MODES = ("listen", "queue", "both")
 GUEST_FRAME_MAX = 8192
 HOST_FRAME_MAX = 65536
@@ -66,7 +67,7 @@ def sanitize_settings(inp, base: dict) -> dict | None:
         return out
     if not isinstance(inp, dict):
         return None
-    for k in ("listen", "add", "approval", "review", "locked"):
+    for k in ("listen", "add", "approval", "review", "search", "ask", "locked"):
         if k in inp:
             if not isinstance(inp[k], bool):
                 return None
@@ -227,7 +228,7 @@ class LocalRelay:
 
     def __init__(self, code: str, secret: str, settings: dict | None = None, host: str = "127.0.0.1", port: int = 0,
                  idle_s: float = 1800.0, host_grace_s: float = 120.0, member_grace_s: float = 120.0,
-                 page: Path | None = None, max_conns: int = MAX_CONNS) -> None:
+                 page: Path | None = None, max_conns: int = MAX_CONNS, preapproved: dict | None = None) -> None:
         if not CODE_RE.match(code):
             raise ValueError("bad room code")
         if host not in ("127.0.0.1", "::1", "localhost"):
@@ -238,6 +239,9 @@ class LocalRelay:
         self.code = code
         self.secret_hash = hashlib.sha256(secret.encode()).hexdigest()
         self.settings = s
+        # one-time tickets for the guests of a room this one replaces (host transfer): token -> (name, expires at). A guest who
+        # shows one is let in without a request; each works once and only for XFER_TTL seconds.
+        self.xfer = {str(k)[:32]: (str(v)[:24], time.time() + XFER_TTL) for k, v in (preapproved or {}).items()}
         self.lock = threading.RLock()
         self.win = Windows()
         self.conns: set[Conn] = set()
@@ -384,7 +388,8 @@ class LocalRelay:
         _, g = self.live()
         frame = {"t": "roster",
                  "members": [{"id": c.id, "name": self.members.get(c.id, {}).get("name", ""),
-                              "mode": self.members.get(c.id, {}).get("mode", "both")} for c in g],
+                              "mode": self.members.get(c.id, {}).get("mode", "both"),
+                              "ytm": bool(self.members.get(c.id, {}).get("ytm"))} for c in g],
                  "pending": [{"id": i, "name": p["name"], "mode": p["mode"]} for i, p in self.pending.items()],
                  "settings": self.settings,
                  "votes": {"n": self.vote_count(g), "needed": needed_votes(len(g), self.settings["vote"])}}
@@ -396,7 +401,7 @@ class LocalRelay:
     def state_frame(self, g, host_online: bool, c: Conn) -> dict:
         s = self.settings
         return {"t": "state", "v": self.v, "now": int(time.time() * 1000), "host_online": host_online,
-                "settings": {"listen": s["listen"], "add": s["add"], "review": s["review"], "vote": s["vote"], "locked": s["locked"]},
+                "settings": {"listen": s["listen"], "add": s["add"], "review": s["review"], "search": s["search"], "ask": s["ask"], "vote": s["vote"], "locked": s["locked"]},
                 "members": [{"name": self.members.get(x.id, {}).get("name", ""), "mode": self.members.get(x.id, {}).get("mode", "both")} for x in g],
                 "play": self.play, "queue": self.queue,
                 "votes": {"n": self.vote_count(g), "needed": needed_votes(len(g), s["vote"]), "mine": c.id in self.votes},
@@ -545,6 +550,29 @@ class LocalRelay:
             if g and g.st == "j":
                 g.send({"t": "results", "rid": rid, "items": sanitize_items(m.get("items"))})
             return
+        if t == "relay":
+            # the host passes a note to one ytm guest (a host-transfer offer); only ytm clients take part, never browser guests
+            gid = m.get("to") if isinstance(m.get("to"), str) else ""
+            msg = m.get("msg")
+            g = self.find_guest(gid)
+            if (g and g.st == "j" and self.members.get(gid, {}).get("ytm") and isinstance(msg, dict)
+                    and msg.get("t") in ("offer", "cancel") and len(json.dumps(msg)) <= 65536):
+                g.send({"t": "from_host", "msg": msg})
+            else:
+                c.send({"t": "relay_failed", "to": gid})
+            return
+        if t == "move":
+            # the jam lives at a new link now: every member gets it with their own one-time ticket, then this room ends
+            url = m.get("url") if isinstance(m.get("url"), str) else ""
+            if not re.match(r"^https?://[A-Za-z0-9.:_/-]{4,200}$", url):
+                return c.send({"t": "error", "msg": "bad link"})
+            tickets = m.get("tokens") if isinstance(m.get("tokens"), dict) else {}
+            for gid in list(self.members):
+                g = self.find_guest(gid)
+                if g and g.st == "j":
+                    g.send({"t": "moved", "url": url, "xt": str(tickets.get(gid) or "")[:32]})
+            threading.Timer(3.0, self.end_room).start()
+            return
         if t == "end":
             return self.end_room()
 
@@ -598,7 +626,7 @@ class LocalRelay:
 
     def admit(self, c: Conn, gid: str, name: str, mode: str) -> None:
         token = random_id(16)
-        self.members[gid] = {"name": name, "mode": mode, "token": token, "off": None}
+        self.members[gid] = {"name": name, "mode": mode, "token": token, "off": None, "ytm": getattr(c, "client", "") == "ytm"}
         c.id, c.st = gid, "j"
         c.send({"t": "joined", "id": gid, "token": token, "name": name})
         self.touch()
@@ -642,6 +670,12 @@ class LocalRelay:
                 return c.send({"t": "error", "msg": "host is offline"})
             self.touch()
             return c.send({"t": "ack", "what": "add"})
+        if t == "to_host":
+            msg = m.get("msg")
+            if (mem.get("ytm") and isinstance(msg, dict) and msg.get("t") in ("accept", "decline", "ready")
+                    and len(json.dumps(msg)) <= 4096):
+                self.send_host({"t": "from_guest", "id": gid, "msg": msg})
+            return
         if t == "vote":
             if gid in self.votes:
                 self.votes.remove(gid)
@@ -653,6 +687,8 @@ class LocalRelay:
         if t == "search":
             q = clean_str(m.get("q"), 100)
             rid = clean_str(m.get("rid"), 16) if isinstance(m.get("rid"), str) else ""
+            if not self.settings["search"]:
+                return c.send({"t": "error", "msg": "search is turned off"})
             if not q or not rid:
                 return c.send({"t": "error", "msg": "bad search"})
             if not self.win.hit("s:" + gid, 6, 60) or not self.win.hit("s:room", 30, 60):
@@ -663,7 +699,7 @@ class LocalRelay:
         if t == "ask":
             q = clean_str(m.get("text"), 120)
             rid = clean_str(m.get("rid"), 16) if isinstance(m.get("rid"), str) else ""
-            if not self.settings["add"]:
+            if not self.settings["add"] or not self.settings["ask"]:
                 return c.send({"t": "error", "msg": "the host is not taking requests"})
             if not q:
                 return c.send({"t": "error", "msg": "say what you want to hear"})
@@ -694,6 +730,13 @@ class LocalRelay:
 
     def guest_hello(self, c: Conn, m: dict) -> None:
         mode = m.get("mode") if m.get("mode") in MODES else "both"
+        c.client = "ytm" if m.get("client") == "ytm" else ""
+        xt = m.get("xt")
+        if isinstance(xt, str) and xt:
+            ticket = self.xfer.pop(xt[:32], None)           # single use
+            if ticket and ticket[1] >= time.time():
+                name = self.unique_name(clean_str(m.get("name"), 24) or ticket[0])
+                return self.admit(c, random_id(8), name, mode)
         tok = m.get("token")
         if isinstance(tok, str) and len(tok) == 16:
             for gid, mem in self.members.items():
@@ -1049,7 +1092,7 @@ def main(status_file: str, argv_extra: list[str] | None = None) -> int:
     status = Path(status_file)
     try:
         spec = json.loads(sys.stdin.read() or "{}")
-        relay = LocalRelay(str(spec["code"]), str(spec["secret"]), spec.get("settings"))
+        relay = LocalRelay(str(spec["code"]), str(spec["secret"]), spec.get("settings"), preapproved=spec.get("preapproved"))
     except (ValueError, KeyError, OSError) as exc:
         _write_status(status, {"state": "failed", "error": f"cannot start the relay ({exc.__class__.__name__})"})
         return 1

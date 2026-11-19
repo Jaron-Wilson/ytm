@@ -1,7 +1,8 @@
 // The guest page, one self-contained HTML document served at /r/<code>.
 // All relay and user text is written with textContent only. The page loads one
-// external script, the YouTube IFrame API, and only after the user taps
-// "Listen along".
+// external script, the YouTube IFrame API, and only after the guest starts
+// listening. This file is generated from ytm_jam_page.html (the same page the
+// local relay serves); change that file and regenerate, do not edit the copies apart.
 
 // Pure functions, also exported as source text so tests can evaluate them.
 export const PURE_JS = String.raw`
@@ -24,63 +25,133 @@ function targetPos(play, relayNow) {
   return p;
 }
 function driftAction(err) {
-  // err = player position minus target position, in seconds
+  // err = player position minus target position, in seconds. Small gaps are closed by a playback-rate nudge (silent);
+  // only a gap of 2 s or more is a seek.
   var a = Math.abs(err);
   if (a < 0.15) return { kind: "none", rate: 1 };
-  if (a < 1) return { kind: "rate", rate: err > 0 ? 0.95 : 1.05 };
+  if (a < 2) return { kind: "rate", rate: err > 0 ? 0.95 : 1.05 };
   return { kind: "seek", rate: 1 };
+}
+// Joining (and every track change): load muted, let it buffer, pause, ONE seek to the host position plus a lead for the time the
+// seek and the start take, play, fade in. Nothing is audible until the fade. Afterwards only rate nudges (see driftAction).
+// s = {phase, since, lead, locked}; i = {now (ms), ps (YT player state), cur (player seconds), target (host seconds), hostPaused}.
+// Returns the new s plus acts: [{a: "load", pos} | {a: "pause"} | {a: "seek", pos} | {a: "play"} | {a: "fade"} | {a: "unmute"} | {a: "rate", rate}].
+function joinStep(s, i) {
+  var n = { phase: s.phase, since: s.since, lead: s.lead || 0.3, locked: !!s.locked, acts: [] };
+  if (n.phase !== "idle" && n.phase !== "run" && i.now - s.since > 15000) n.phase = "idle";      // stuck: start over
+  if (n.phase === "idle") {
+    n.acts.push({ a: "load", pos: i.target });
+    n.phase = "load"; n.since = i.now; n.locked = false;
+  } else if (n.phase === "load") {
+    if (i.ps === 1) {                       // buffered enough to play (muted): hold it
+      n.acts.push({ a: "pause" });
+      n.lead = Math.min(0.6, 0.3 + (i.now - s.since) / 10000);     // a slower load means a slower seek and start
+      n.phase = "buffer";
+    }
+  } else if (n.phase === "buffer") {
+    if (i.ps === 1) n.acts.push({ a: "pause" });
+    else if (i.ps === 2) {
+      if (i.hostPaused) {
+        n.acts.push({ a: "seek", pos: i.target }, { a: "unmute" });
+        n.phase = "run"; n.locked = true;
+      } else {
+        n.acts.push({ a: "seek", pos: i.target + n.lead }, { a: "play" });
+        n.phase = "settle"; n.since = i.now;
+      }
+    }
+  } else if (n.phase === "settle") {
+    if (i.ps === 1) { n.acts.push({ a: "fade" }); n.phase = "run"; n.since = i.now; }
+  } else if (n.phase === "run") {
+    var d = driftAction(i.cur - i.target);
+    n.locked = Math.abs(i.cur - i.target) < 0.4;
+    if (d.kind === "seek") n.acts.push({ a: "seek", pos: i.target + 0.2 });
+    n.acts.push({ a: "rate", rate: d.rate });
+  }
+  return n;
 }
 function fmtTime(s) {
   s = Math.max(0, Math.floor(s || 0));
   var m = Math.floor(s / 60), r = s % 60;
   return m + ":" + (r < 10 ? "0" : "") + r;
 }
+
 `;
 
 const CSS = String.raw`
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html{-webkit-text-size-adjust:100%}
-body{margin:0;background:#0f1115;color:#e8eaed;font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:640px;margin:0 auto;padding:16px 16px 48px}
-h1{font-size:20px;margin:8px 0}
-h2{font-size:15px;margin:20px 0 8px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.06em}
-.code{font-family:ui-monospace,Menlo,Consolas,monospace;letter-spacing:.12em;color:#8ab4f8}
-button,input[type=text]{font:inherit;color:inherit}
-button{min-height:48px;min-width:48px;padding:0 18px;border-radius:12px;border:0;background:#2a2f3a;cursor:pointer}
-button.primary{background:#3b82f6;color:#fff;font-weight:600}
-button.danger{background:#3a2227;color:#ffb4b4}
-button:disabled{opacity:.5}
-input[type=text]{width:100%;min-height:48px;padding:0 14px;border-radius:12px;border:1px solid #3a4150;background:#171a21}
-label.chk{display:flex;align-items:center;gap:12px;min-height:48px}
-label.chk input{width:24px;height:24px}
-.card{background:#171a21;border-radius:14px;padding:14px;margin:12px 0}
-.row{display:flex;gap:8px;align-items:center}
-.row>input{flex:1}
-.muted{color:#9aa0a6;font-size:14px}
-.title{font-size:20px;font-weight:600;word-break:break-word}
-.bar{height:8px;background:#2a2f3a;border-radius:4px;overflow:hidden;margin:12px 0 4px}
-.fill{height:100%;width:0;background:#3b82f6}
-.times{display:flex;justify-content:space-between}
+:root{--bg:#0b0c10;--s1:#14161c;--s2:#1d2028;--tx:#eceef2;--mu:#8b909c;--ac:#8fa2ff;--bad:#ff8f8f}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:480px;margin:0 auto;padding:20px 20px 64px}
+button,input{font:inherit;color:inherit}
+button{min-height:44px;min-width:44px;padding:0 16px;border:0;border-radius:999px;background:var(--s2);cursor:pointer}
+button.primary{background:var(--ac);color:#0b0c10;font-weight:600}
+button.quiet{background:none;color:var(--mu)}
+button:disabled{opacity:.4;cursor:default}
+input[type=text]{width:100%;min-height:48px;padding:0 16px;border-radius:14px;border:1px solid transparent;background:var(--s1);outline:none}
+input[type=text]:focus{border-color:var(--ac)}
+.muted{color:var(--mu);font-size:14px}
+.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;color:var(--mu);font-size:13px;letter-spacing:.08em;text-transform:uppercase}
+.code{font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--ac)}
+.card{background:var(--s1);border-radius:20px;padding:20px;margin:12px 0}
+.stack>*+*{margin-top:12px}
+.chk{display:flex;align-items:center;gap:12px;min-height:44px}
+.chk input{width:22px;height:22px;accent-color:var(--ac)}
+.art{position:relative;width:100%;aspect-ratio:1;border-radius:22px;overflow:hidden;background:var(--s1)}
+.art img{width:100%;height:100%;object-fit:cover;display:block}
+#tap{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(11,12,16,.72);font-size:20px;font-weight:600;border:0;border-radius:0;width:100%;height:100%}
+#tap[hidden]{display:none}
+.title{font-size:26px;font-weight:700;line-height:1.2;margin:20px 0 4px;word-break:break-word}
+.artist{color:var(--mu);font-size:17px;word-break:break-word;min-height:1.4em}
+.bar{height:4px;background:var(--s2);border-radius:2px;overflow:hidden;margin:20px 0 6px}
+.fill{height:100%;width:0;background:var(--ac)}
+.times{display:flex;justify-content:space-between;align-items:center;color:var(--mu);font-size:13px;font-variant-numeric:tabular-nums}
+.sync{display:flex;align-items:center;gap:6px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mu)}
+.dot.on{background:var(--ac)}
+.dot.busy{background:#f5c26b}
+.controls{display:flex;align-items:center;gap:12px;margin:20px 0}
+.controls input[type=range]{flex:1;accent-color:var(--ac);min-width:0}
+.sbox{display:flex;gap:8px;margin-top:28px}
+.sbox input{flex:1}
 ul{list-style:none;margin:0;padding:0}
-li.item{display:flex;gap:8px;align-items:center;min-height:56px;padding:6px 0;border-bottom:1px solid #232834}
-li.item .txt{flex:1;min-width:0}
-li.item .t{word-break:break-word}
-li.item.cur{border-left:4px solid #3b82f6;padding-left:8px;background:#1b2130}
-.tag{font-size:12px;color:#8ab4f8;text-transform:uppercase}
-a{color:#8ab4f8}
-#toast{position:fixed;left:12px;right:12px;bottom:12px;background:#3a2227;color:#ffd6d6;padding:12px;border-radius:12px;display:none}
-.note{font-size:13px;color:#9aa0a6}
-.names span{display:inline-block;background:#232834;border-radius:999px;padding:6px 12px;margin:0 6px 6px 0}
-#yt{width:100%;aspect-ratio:16/9;max-height:240px;background:#000;border-radius:12px;overflow:hidden}
+h2{font-size:13px;margin:28px 0 8px;color:var(--mu);font-weight:600;letter-spacing:.08em;text-transform:uppercase}
+li.row{display:flex;gap:12px;align-items:center;padding:8px 0}
+li.row img,li.row .ph{width:48px;height:48px;border-radius:10px;object-fit:cover;background:var(--s2);flex:none}
+li.row .txt{flex:1;min-width:0}
+li.row .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+li.row .muted{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+li.row.wait{opacity:.6}
+li.row button.add{width:44px;padding:0;font-size:22px;line-height:1;background:var(--s2);color:var(--ac)}
+.tag{font-size:12px;color:var(--mu);border:1px solid var(--s2);border-radius:999px;padding:2px 10px;white-space:nowrap}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chips span{background:var(--s1);border-radius:999px;padding:4px 12px;font-size:14px;color:var(--mu)}
+.foot{margin-top:36px;text-align:center}
+.off{color:var(--bad);font-size:14px;margin-top:8px}
+a{color:var(--ac)}
+#toast{position:fixed;left:16px;right:16px;bottom:16px;max-width:448px;margin:0 auto;background:var(--s2);padding:12px 16px;border-radius:14px;display:none;text-align:center}
+#yt-wrap{position:fixed;left:-9999px;top:0;width:200px;height:200px;overflow:hidden}
+#yt-err{color:var(--bad);font-size:14px;margin-top:8px}
+body.term{background:#000;color:#d4d4d4;font:14px/1.25 ui-monospace,Menlo,Consolas,"DejaVu Sans Mono",monospace}
+body.term main{max-width:104ch;padding:12px}
+body.term .head{display:none}
+#look{position:fixed;top:8px;right:8px;z-index:5;min-height:32px;font-size:13px;padding:0 12px}
+#term{margin:0;white-space:pre;overflow:hidden;font:inherit}
+#term .b{font-weight:700}#term .d{color:#767676}#term .c{color:#4fc3d9}#term .g{color:#6bd36b}#term .y{color:#e5c07b}#term .r{color:#ff6b6b}#term .sel{background:#d4d4d4;color:#000}
+#term .k{cursor:pointer}
+#tin{position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;border:0;padding:0}
+@media (min-width:900px){main{padding-top:48px}.art{width:300px;margin:0 auto}.title,.artist{text-align:center}}
 `;
 
 const BODY = String.raw`
 <main>
-<h1>Jam <span class="code" id="code"></span></h1>
+<button class="quiet" id="look" aria-label="Switch look">Terminal</button>
+<div class="head"><span>Jam</span><span class="code" id="code"></span></div>
 
 <section id="v-join" hidden>
-  <div class="card">
-    <label for="name" class="muted">Your display name</label>
+  <div class="card stack">
+    <div class="muted">Your display name</div>
     <input type="text" id="name" maxlength="24" autocomplete="nickname" placeholder="Name">
     <label class="chk"><input type="checkbox" id="c-listen" checked> Listen along</label>
     <label class="chk"><input type="checkbox" id="c-add" checked> Add songs</label>
@@ -89,53 +160,50 @@ const BODY = String.raw`
 </section>
 
 <section id="v-wait" hidden>
-  <div class="card"><div class="title">Waiting for the host to accept</div><div class="muted">Keep this page open.</div>
-  <button id="b-cancel" style="margin-top:12px">Cancel</button></div>
+  <div class="card stack"><div class="title" style="margin:0">Waiting for the host</div><div class="muted">Keep this page open.</div>
+  <button class="quiet" id="b-cancel">Cancel</button></div>
 </section>
 
 <section id="v-end" hidden>
-  <div class="card"><div class="title" id="end-msg"></div></div>
+  <div class="card"><div class="title" id="end-msg" style="margin:0"></div></div>
 </section>
 
 <section id="v-main" hidden>
-  <div class="card">
-    <div class="tag" id="np-tag">Now playing</div>
-    <div class="title" id="np-title"></div>
-    <div class="muted" id="np-artist"></div>
-    <div class="bar"><div class="fill" id="np-fill"></div></div>
-    <div class="times muted"><span id="np-pos">0:00</span><span id="np-dur">0:00</span></div>
-    <div class="muted" id="host-off" hidden>The host is offline right now.</div>
-    <div style="margin-top:8px"><a id="np-link" target="_blank" rel="noopener noreferrer" hidden>Open in YouTube Music</a></div>
+<pre id="term" hidden></pre><input id="tin" type="text" autocomplete="off" autocapitalize="off" aria-hidden="true" tabindex="-1">
+<div id="simple">
+  <div class="art"><img id="np-art" alt="" referrerpolicy="no-referrer" hidden><button id="tap" hidden>Tap to start</button></div>
+  <div class="title" id="np-title"></div>
+  <div class="artist" id="np-artist"></div>
+  <div class="bar"><div class="fill" id="np-fill"></div></div>
+  <div class="times"><span id="np-pos">0:00</span><span class="sync" id="sync"><i class="dot" id="sync-dot"></i><span id="sync-state"></span></span><span id="np-dur">0:00</span></div>
+  <div class="off" id="host-off" hidden>The host is offline right now.</div>
+  <div id="yt-err" hidden></div>
+
+  <div class="controls">
+    <button class="primary" id="b-listen" hidden aria-label="Play or mute">Play</button>
+    <input type="range" id="vol" min="0" max="100" value="100" aria-label="Volume" hidden>
+    <button id="b-vote">Skip</button>
   </div>
 
-  <div class="card" id="listen-card" hidden>
-    <button class="primary" id="b-listen" style="width:100%">Listen along</button>
-    <div id="yt-wrap" hidden><div id="yt"></div></div>
-    <div id="yt-err" class="muted" hidden></div>
-    <p class="note">Honest limits: some videos do not allow embedding. Without YouTube Premium you may hear ads, which breaks sync for that track. Phones may need a tap to start audio. Sync is approximate, about a second.</p>
+  <div class="sbox" id="search-card">
+    <input type="text" id="q" maxlength="120" placeholder="Search songs" enterkeyhint="search" aria-label="Search or ask">
+    <button id="b-mode" aria-label="Switch between search and ask the AI" title="Search or ask the AI">Search</button>
+    <button class="primary" id="b-search" aria-label="Go">Go</button>
   </div>
+  <div class="muted" id="add-rule" style="margin-top:8px"></div>
+  <ul id="results"></ul>
 
-  <div class="row" style="margin:12px 0">
-    <button id="b-vote" style="flex:1"></button>
-    <button id="b-leave" class="danger">Leave</button>
-  </div>
+  <h2>Up next</h2>
+  <ul id="queue"></ul>
+  <div class="muted" id="queue-empty" hidden>Nothing queued.</div>
 
   <h2>In the jam</h2>
-  <div class="names" id="members"></div>
-
-  <div id="search-card">
-    <h2>Add a song</h2>
-    <div class="row"><input type="text" id="q" maxlength="100" placeholder="Search songs" enterkeyhint="search"><button id="b-search" class="primary">Search</button></div>
-    <ul id="results"></ul>
-    <h2>Ask the host</h2>
-    <div class="row"><input type="text" id="ask-q" maxlength="120" placeholder="e.g. calm piano to read to"><button id="b-ask">Ask</button></div>
-    <p class="muted">The host's AI suggests songs, and the host approves them before anything plays.</p>
-  </div>
-
-  <h2>Queue</h2>
-  <ul id="queue"></ul>
-  <div class="muted" id="queue-empty" hidden>The queue is empty.</div>
+  <div class="chips" id="members"></div>
+  <div class="foot"><button class="quiet" id="b-leave">Leave jam</button></div>
+</div>
+</section>
 </main>
+<div id="yt-wrap"><div id="yt"></div></div>
 <div id="toast"></div>
 `;
 
@@ -152,6 +220,13 @@ const APP_JS = String.raw`
     if (cls) e.className = cls;
     if (text !== undefined) e.textContent = text;
     return e;
+  }
+  function thumb(id) {
+    if (!VID.test(String(id || ""))) return el("div", "ph");
+    var im = el("img");
+    im.src = "https://i.ytimg.com/vi/" + id + "/mqdefault.jpg";
+    im.alt = ""; im.loading = "lazy"; im.referrerPolicy = "no-referrer";
+    return im;
   }
   function show(id) {
     ["v-join", "v-wait", "v-end", "v-main"].forEach(function (v) { $(v).hidden = v !== id; });
@@ -178,7 +253,9 @@ const APP_JS = String.raw`
   var offset = 0, samples = [], clockTimer = 0, clockBusy = false;
   var S = null; // last full state
   var myMode = "both";
-  var addButtons = [];
+  var addButtons = [];   // buttons waiting for the relay's answer to an add
+  var waiting = [];      // songs this guest sent that wait for the host: {id, title, artist}
+  var mode = "search";   // what the box does: search, or ask the host's AI
 
   function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 
@@ -231,12 +308,18 @@ const APP_JS = String.raw`
       case "state": onState(m); break;
       case "results": renderResults(m); break;
       case "ack":
-        if (m.what === "add") { var b = addButtons.shift(); if (b) { b.textContent = "Added"; b.disabled = true; } }
-        if (m.what === "ask") toast("Your request reached the host.");
+        if (m.what === "add") {
+          var b = addButtons.shift();
+          if (b) {
+            b.textContent = "✓"; b.disabled = true;
+            if (S && S.settings && S.settings.review && b._song) { waiting.push(b._song); renderQueue(); }
+          }
+        }
+        if (m.what === "ask") toast("Asking the host's AI...");
         break;
       case "error":
         var b2 = addButtons.shift();
-        if (b2) { b2.textContent = "Add"; b2.disabled = false; }
+        if (b2) { b2.textContent = "+"; b2.disabled = false; }
         toast(String(m.msg || "Something went wrong"));
         break;
     }
@@ -284,48 +367,86 @@ const APP_JS = String.raw`
     return -1;
   }
 
+  function renderQueue() {
+    var q = $("queue");
+    q.textContent = "";
+    var cur = curIndex();
+    var items = (S && S.queue) || [];
+    var ids = {};
+    items.forEach(function (it) { ids[it.id] = true; });
+    waiting = waiting.filter(function (w) { return !ids[w.id]; });      // it made it in: no longer waiting
+    var n = 0;
+    items.forEach(function (it, i) {
+      if (i <= cur) return;
+      n++;
+      var li = el("li", "row");
+      li.appendChild(thumb(it.id));
+      var txt = el("div", "txt");
+      txt.appendChild(el("div", "t", it.title || it.id));
+      txt.appendChild(el("div", "muted", (it.artist ? it.artist + " · " : "") + (it.by ? "added by " + it.by : "from the host")));
+      li.appendChild(txt);
+      q.appendChild(li);
+    });
+    waiting.forEach(function (w) {
+      n++;
+      var li = el("li", "row wait");
+      li.appendChild(thumb(w.id));
+      var txt = el("div", "txt");
+      txt.appendChild(el("div", "t", w.title || w.id));
+      txt.appendChild(el("div", "muted", w.artist || ""));
+      li.appendChild(txt);
+      li.appendChild(el("span", "tag", "waiting for host"));
+      q.appendChild(li);
+    });
+    $("queue-empty").hidden = n > 0;
+  }
+
   function renderAll() {
     renderNow();
     var mem = $("members");
     mem.textContent = "";
     (S.members || []).forEach(function (x) {
-      var s = el("span", "", x.name + (x.mode === "queue" ? " (queue)" : x.mode === "listen" ? " (listening)" : ""));
-      mem.appendChild(s);
+      mem.appendChild(el("span", "", x.name + (x.mode === "queue" ? " (queue)" : x.mode === "listen" ? " (listening)" : "")));
     });
-    var q = $("queue");
-    q.textContent = "";
-    var cur = curIndex();
-    (S.queue || []).forEach(function (it, i) {
-      var li = el("li", "item" + (i === cur ? " cur" : ""));
-      var txt = el("div", "txt");
-      txt.appendChild(el("div", "t", it.title || it.id));
-      var sub = (it.artist || "") + (it.artist ? " - " : "") + (it.by ? "added by " + it.by : "from the host");
-      txt.appendChild(el("div", "muted", sub));
-      li.appendChild(txt);
-      if (i === cur) li.appendChild(el("span", "tag", "now"));
-      q.appendChild(li);
-    });
-    $("queue-empty").hidden = (S.queue || []).length > 0;
+    renderQueue();
+    renderTerm();
     var v = S.votes || { n: 0, needed: 0, mine: false };
-    var vb = $("b-vote");
-    vb.textContent = (v.mine ? "Voted skip" : "Vote skip") + " (" + v.n + "/" + v.needed + ")";
-    $("search-card").hidden = !(S.settings && S.settings.add) || myMode === "listen";
-    $("listen-card").hidden = !(S.settings && S.settings.listen);
-    if ($("listen-card").hidden) stopListening();
+    $("b-vote").textContent = (v.mine ? "Voted, tap to undo" : "Skip") + (v.n ? " · " + v.n + " of " + v.needed : "");
+    $("b-vote").title = v.mine ? "Tap again to take your skip vote back" : "Vote to skip this song";
+    var canAdd = !!(S.settings && S.settings.add);
+    $("search-card").hidden = myMode === "listen";
+    applyRules();
+    var canListen = !!(S.settings && S.settings.listen) && myMode !== "queue";
+    $("b-listen").hidden = !canListen;
+    $("vol").hidden = !canListen;
+    if (!canListen) stopListening();
+    else if (!listening && !autoTried) { autoTried = true; startListening(); }
+  }
+
+  // what the box may do under the host's current rules (they arrive with every state frame, so a change shows at once)
+  function applyRules() {
+    if (!S || !S.settings) return;
+    var st = S.settings, canAdd = !!st.add;
+    var kindOk = mode === "ask" ? st.ask !== false : st.search !== false;
+    var why = !canAdd ? "The host is not taking requests right now" : !kindOk ? (mode === "ask" ? "The host turned off asking the AI" : "The host turned off search") : "";
+    ["q", "b-search"].forEach(function (id) { $(id).disabled = !!why; $(id).title = why; });
+    $("b-mode").disabled = !canAdd;
+    $("b-mode").title = canAdd ? "Search or ask the AI" : "The host is not taking requests right now";
+    $("add-rule").textContent = why ? why + "." : (st.review ? "Songs you add wait for the host to approve them." : "");
   }
 
   function renderNow() {
     if (!S || !S.play) return;
     var p = S.play;
     $("np-title").textContent = p.vid ? (p.title || p.vid) : "Nothing playing";
-    $("np-artist").textContent = p.artist || "";
-    $("np-tag").textContent = p.state === "paused" ? "Paused" : p.state === "stopped" ? "Stopped" : "Now playing";
+    $("np-artist").textContent = (p.artist || "") + (p.state === "paused" ? (p.artist ? " · " : "") + "paused" : "");
     $("host-off").hidden = !!S.host_online;
-    var link = $("np-link");
+    var art = $("np-art");
     if (VID.test(p.vid || "")) {
-      link.href = "https://music.youtube.com/watch?v=" + p.vid;
-      link.hidden = false;
-    } else link.hidden = true;
+      var u = "https://i.ytimg.com/vi/" + p.vid + "/mqdefault.jpg";
+      if (art.getAttribute("src") !== u) art.src = u;
+      art.hidden = false;
+    } else art.hidden = true;
     updateBar();
   }
 
@@ -339,22 +460,36 @@ const APP_JS = String.raw`
   }
   setInterval(updateBar, 250);
 
+  function addSong(it, b) {
+    b.disabled = true; b.textContent = "\u2026";
+    b._song = { id: it.id, title: String(it.title || ""), artist: String(it.artist || "") };
+    addButtons.push(b);
+    send({ t: "add", vid: it.id, title: String(it.title || ""), artist: String(it.artist || "") });
+  }
+  var lastResults = [], termNote = "";
   function renderResults(m) {
-    if (m.rid !== lastRid) return;
+    if (m.rid !== lastRid && m.rid !== lastAskRid) return;
+    lastResults = (Array.isArray(m.items) ? m.items : []).filter(function (it) { return it && VID.test(String(it.id)); });
+    term.sel = 0; term.showResults = true; renderTerm();
     var ul = $("results");
     ul.textContent = "";
     var items = Array.isArray(m.items) ? m.items : [];
-    if (!items.length) { ul.appendChild(el("li", "muted", "No results.")); return; }
+    if (!items.length) { ul.appendChild(el("li", "muted", "Nothing found.")); return; }
+    var canAdd = !!(S && S.settings && S.settings.add);
     items.forEach(function (it) {
       if (!it || !VID.test(String(it.id))) return;
-      var li = el("li", "item");
+      var li = el("li", "row");
+      li.appendChild(thumb(it.id));
       var txt = el("div", "txt");
       txt.appendChild(el("div", "t", String(it.title || it.id)));
-      txt.appendChild(el("div", "muted", String(it.artist || "") + (it.duration ? " - " + fmtTime(it.duration) : "")));
+      txt.appendChild(el("div", "muted", String(it.artist || "") + (it.duration ? (it.artist ? " · " : "") + fmtTime(it.duration) : "")));
       li.appendChild(txt);
-      var b = el("button", "", "Add");
+      var b = el("button", "add", "+");
+      b.setAttribute("aria-label", "Add " + String(it.title || it.id));
+      if (!canAdd) { b.disabled = true; b.title = "The host is not taking requests right now"; }
       b.onclick = function () {
-        b.disabled = true; b.textContent = "Adding";
+        b.disabled = true; b.textContent = "…";
+        b._song = { id: it.id, title: String(it.title || ""), artist: String(it.artist || "") };
         addButtons.push(b);
         send({ t: "add", vid: it.id, title: String(it.title || ""), artist: String(it.artist || "") });
       };
@@ -364,22 +499,30 @@ const APP_JS = String.raw`
   }
 
   // ---------- actions ----------
-  var lastRid = "";
-  function doSearch() {
+  var lastRid = "", lastAskRid = "";
+  function go() {
     var q = $("q").value.trim();
     if (!q) return;
-    lastRid = Math.random().toString(36).slice(2, 10);
+    var rid = Math.random().toString(36).slice(2, 10);
     $("results").textContent = "";
-    $("results").appendChild(el("li", "muted", "Searching..."));
-    send({ t: "search", q: q.slice(0, 100), rid: lastRid });
+    if (mode === "ask") {
+      lastAskRid = rid;
+      $("results").appendChild(el("li", "muted", "The host's AI is thinking..."));
+      send({ t: "ask", text: q.slice(0, 120), rid: rid });
+    } else {
+      lastRid = rid;
+      $("results").appendChild(el("li", "muted", "Searching..."));
+      send({ t: "search", q: q.slice(0, 100), rid: rid });
+    }
   }
-  $("b-search").onclick = doSearch;
-  $("q").onkeydown = function (e) { if (e.key === "Enter") doSearch(); };
-  $("b-ask").onclick = function () {
-    var t = $("ask-q").value.trim();
-    if (!t) return;
-    send({ t: "ask", text: t.slice(0, 120) });
-    $("ask-q").value = "";
+  $("b-search").onclick = go;
+  $("q").onkeydown = function (e) { if (e.key === "Enter") go(); };
+  $("b-mode").onclick = function () {
+    mode = mode === "search" ? "ask" : "search";
+    $("b-mode").textContent = mode === "search" ? "Search" : "Ask AI";
+    $("q").placeholder = mode === "search" ? "Search songs" : "Ask the host's AI, e.g. calm piano to read to";
+    applyRules();
+    $("q").focus();
   };
   $("b-vote").onclick = function () { send({ t: "vote" }); };
   $("b-leave").onclick = function () {
@@ -396,31 +539,38 @@ const APP_JS = String.raw`
     myMode = l && a ? "both" : l ? "listen" : "queue";
     joining = true;
     sendHello(null);
+    wantAudio = l;                         // the tap on this button is the gesture that lets the page start audio
   };
   $("name").value = ls("ytm_jam_name") || "";
 
   // ---------- listen along ----------
   var player = null, playerReady = false, listening = false, curVid = "", loadedAt = 0, seekedAt = 0, apiLoading = false;
-  var driftTimer = 0, curRate = 1;
+  var driftTimer = 0, curRate = 1, autoTried = false, wantAudio = true, userMuted = false, userVol = 100;
+
+  function setPlayLabel() {
+    var b = $("b-listen");
+    b.textContent = !listening ? "Play" : userMuted ? "Unmute" : "Mute";
+  }
 
   function stopListening() {
     listening = false;
     clearInterval(driftTimer);
     if (player && player.destroy) { try { player.destroy(); } catch (e) {} }
     player = null; playerReady = false; curVid = "";
-    $("yt-wrap").hidden = true;
+    join = { phase: "idle", since: 0, lead: 0.3, locked: false };
+    clearInterval(fadeTimer);
+    setSync("");
+    $("tap").hidden = true;
     $("yt-err").hidden = true;
-    var b = $("b-listen");
-    if (b) b.textContent = "Listen along";
+    setPlayLabel();
     // the destroyed player removes its target node, so put it back
     if (!$("yt")) { var d = el("div"); d.id = "yt"; $("yt-wrap").appendChild(d); }
   }
 
-  $("b-listen").onclick = function () {
-    if (listening) { stopListening(); return; }
+  function startListening() {
+    if (listening) return;
     listening = true;
-    $("b-listen").textContent = "Stop listening";
-    $("yt-wrap").hidden = false;
+    setPlayLabel();
     if (window.YT && window.YT.Player) makePlayer();
     else if (!apiLoading) {
       apiLoading = true;
@@ -429,6 +579,22 @@ const APP_JS = String.raw`
       s.src = "https://www.youtube.com/iframe_api";
       document.head.appendChild(s);
     }
+  }
+
+  $("b-listen").onclick = function () {
+    if (!listening) { userMuted = false; startListening(); return; }
+    userMuted = !userMuted;
+    try { if (userMuted) player.mute(); else if (join.phase === "run") { player.unMute(); player.setVolume(userVol); } } catch (e) {}
+    setPlayLabel();
+  };
+  $("vol").oninput = function () {
+    userVol = +$("vol").value;
+    try { if (player && join.phase === "run") player.setVolume(userVol); } catch (e) {}
+  };
+  $("tap").onclick = function () {
+    $("tap").hidden = true;
+    join = { phase: "idle", since: 0, lead: 0.3, locked: false };       // start the join again, this time from a tap
+    try { if (player) { player.mute(); player.playVideo(); } } catch (e) {}
   };
 
   function makePlayer() {
@@ -439,27 +605,60 @@ const APP_JS = String.raw`
       playerVars: { playsinline: 1, controls: 0, rel: 0, modestbranding: 1, disablekb: 1 },
       events: {
         onReady: function () { playerReady = true; curVid = vid || ""; loadedAt = Date.now(); },
+        onAutoplayBlocked: function () { if (listening) $("tap").hidden = false; },
         onError: onPlayerError
       }
     });
     clearInterval(driftTimer);
-    driftTimer = setInterval(driftTick, 500);
+    driftTimer = setInterval(driftTick, 250);
   }
 
+  var blockedVid = "";     // a track the browser cannot play (embedding turned off by the owner): skipped until the host moves on
   function onPlayerError(e) {
     var c = e && e.data;
     var box = $("yt-err");
     box.textContent = "";
     var vid = S && S.play && S.play.vid;
-    if (c === 101 || c === 150) box.appendChild(document.createTextNode("This video cannot be played here: "));
-    else box.appendChild(document.createTextNode("This video could not be played here: "));
+    blockedVid = vid || "";
+    clearInterval(fadeTimer);
+    $("tap").hidden = true;
+    setSync("can't play here");
+    box.appendChild(document.createTextNode("This song can't play in the browser" + (c === 101 || c === 150 ? " (the owner turned off embedding)" : "") + ". It will pick up with the next song. "));
     if (vid && VID.test(vid)) {
-      var a = el("a", "", "open in YouTube Music");
+      var a = el("a", "", "Open in YouTube Music");
       a.href = "https://music.youtube.com/watch?v=" + vid;
       a.target = "_blank"; a.rel = "noopener noreferrer";
       box.appendChild(a);
     }
     box.hidden = false;
+  }
+
+  var join = { phase: "idle", since: 0, lead: 0.3, locked: false }, fadeTimer = 0;
+  function setSync(txt) {
+    $("sync-state").textContent = txt;
+    $("sync-dot").className = "dot" + (txt === "in sync" ? " on" : txt === "syncing..." ? " busy" : "");
+  }
+
+  function doAct(x) {
+    try {
+      if (x.a === "load") { player.mute(); player.setVolume(100); curRate = 1; player.loadVideoById({ videoId: curVid, startSeconds: Math.max(0, x.pos) }); }
+      else if (x.a === "pause") player.pauseVideo();
+      else if (x.a === "seek") { player.seekTo(Math.max(0, x.pos), true); seekedAt = Date.now(); }
+      else if (x.a === "play") player.playVideo();
+      else if (x.a === "unmute") { if (!userMuted) player.unMute(); player.setVolume(userVol); }
+      else if (x.a === "rate") setRate(x.rate);
+      else if (x.a === "fade") {
+        clearInterval(fadeTimer);
+        var v = 0;
+        player.setVolume(0);
+        if (!userMuted) player.unMute();
+        fadeTimer = setInterval(function () {
+          v += 10;
+          try { player.setVolume(Math.min(userVol, v)); } catch (e) {}
+          if (v >= userVol) clearInterval(fadeTimer);
+        }, 50);
+      }
+    } catch (e) {}
   }
 
   function driftTick() {
@@ -470,29 +669,37 @@ const APP_JS = String.raw`
     try { ps = player.getPlayerState(); } catch (e) { return; }
     if (!VID.test(p.vid || "") || p.state === "stopped") {
       if (ps === 1 || ps === 3) player.pauseVideo();
+      join.phase = "idle"; curVid = "";
+      setSync("");
       return;
     }
     if (p.vid !== curVid) {
       curVid = p.vid; loadedAt = now; curRate = 1;
       $("yt-err").hidden = true;
-      player.loadVideoById({ videoId: p.vid, startSeconds: target });
-      if (p.state === "paused") setTimeout(function () { try { player.pauseVideo(); } catch (e) {} }, 300);
+      join = { phase: "idle", since: 0, lead: 0.3, locked: false };
+    }
+    if (blockedVid && p.vid !== blockedVid) blockedVid = "";
+    if (blockedVid && p.vid === blockedVid) {       // this one cannot play here: stay quiet (no reloads, no overlay) until the next track
+      $("tap").hidden = true;
+      setSync("can't play here");
+      try { if (ps === 1 || ps === 3) player.pauseVideo(); } catch (x) {}
       return;
     }
-    if (p.state === "paused") {
+    if (join.phase === "load" && now - join.since > 6000 && ps !== 1 && ps !== 3) $("tap").hidden = false;   // nothing starts: the browser wants a tap
+    else if (join.phase === "run" || ps === 1) $("tap").hidden = true;
+    if (p.state === "paused" && join.phase === "run") {
       if (ps === 1 || ps === 3) player.pauseVideo();
+      setSync("in sync");
       return;
     }
-    if (ps === 2 || ps === 5 || ps === -1 || ps === 0) { player.playVideo(); return; }
-    if (ps !== 1) return;
-    if (now - loadedAt < 2500 || now - seekedAt < 2500) return;
-    var err = player.getCurrentTime() - target;
-    var act = driftAction(err);
-    if (act.kind === "seek") {
-      player.seekTo(target, true); seekedAt = now; setRate(1);
-    } else if (act.kind === "rate") {
-      if (!setRate(act.rate) && Math.abs(err) > 0.5) { player.seekTo(target, true); seekedAt = now; }
-    } else setRate(1);
+    if (join.phase === "run" && p.state === "playing" && (ps === 2 || ps === 5 || ps === -1 || ps === 0)) { player.playVideo(); return; }
+    var cur = 0;
+    try { cur = player.getCurrentTime(); } catch (e) {}
+    if (join.phase === "run" && (now - seekedAt < 1500 || ps !== 1)) return;
+    var r = joinStep(join, { now: now, ps: ps, cur: cur, target: target, hostPaused: p.state === "paused" });
+    join = { phase: r.phase, since: r.since, lead: r.lead, locked: r.locked };
+    r.acts.forEach(doAct);
+    setSync(join.phase === "run" && join.locked ? "in sync" : "syncing...");
   }
 
   function setRate(r) {
@@ -505,6 +712,179 @@ const APP_JS = String.raw`
       return true;
     } catch (e) { return false; }
   }
+
+  // ---------- Terminal look: a character grid in the style of the ytm viewer, drawn from the same jam state (never a real terminal) ----------
+  var term = { input: null, kind: "search", sel: 0, help: false, showResults: false };
+  var look = ls("ytm_jam_look") === "terminal" ? "terminal" : "simple";
+  var artCells = null, artVid = "";
+
+  function applyLook() {
+    var t = look === "terminal";
+    document.body.className = t ? "term" : "";
+    $("simple").hidden = t;
+    $("term").hidden = !t;
+    $("look").textContent = t ? "Simple" : "Terminal";
+    if (t) renderTerm();
+  }
+  $("look").onclick = function () { look = look === "terminal" ? "simple" : "terminal"; ls("ytm_jam_look", look); applyLook(); };
+
+  function loadArt(vid) {
+    if (artVid === vid) return;
+    artVid = vid; artCells = null;
+    if (!VID.test(vid || "")) return;
+    var im = new Image();
+    im.crossOrigin = "anonymous";
+    im.onload = function () {
+      try {
+        var w = 40, h = 11, c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        var x = c.getContext("2d");
+        x.drawImage(im, 0, 0, w, h);
+        var d = x.getImageData(0, 0, w, h).data, ramp = " .:-=+*#%@", rows = [];
+        for (var y = 0; y < h; y++) {
+          var r = [];
+          for (var i = 0; i < w; i++) {
+            var k = (y * w + i) * 4, R = d[k], G = d[k + 1], B = d[k + 2];
+            var l = (0.299 * R + 0.587 * G + 0.114 * B) / 255;
+            r.push([ramp.charAt(Math.min(9, Math.floor(l * 10))), "rgb(" + R + "," + G + "," + B + ")"]);
+          }
+          rows.push(r);
+        }
+        if (artVid === vid) { artCells = rows; renderTerm(); }
+      } catch (e) { /* a tainted canvas: the frame shows a plain logo box instead */ }
+    };
+    im.src = "https://i.ytimg.com/vi/" + vid + "/mqdefault.jpg";
+  }
+
+  function tlen(line) { var n = 0; for (var i = 0; i < line.length; i++) n += line[i][0].length; return n; }
+  function tfit(str, w) { str = String(str); return str.length > w ? str.slice(0, Math.max(0, w - 1)) + "~" : str; }
+  function T(text, cls) { return [text, cls || ""]; }
+
+  function termLines(cols) {
+    var out = [], p = (S && S.play) || {}, v = (S && S.votes) || { n: 0, needed: 0, mine: false };
+    var artW = 42, hasArt = cols >= 70;
+    var left = [];
+    if (hasArt) {
+      left.push([T("+" + "-".repeat(40) + "+", "d")]);
+      for (var y = 0; y < 11; y++) {
+        var row = [T("|", "d")];
+        if (artCells) artCells[y].forEach(function (c) { row.push(T(c[0], c[1])); });
+        else row.push(T(y === 5 ? "               ytm jam               " .slice(0, 40).padEnd(40) : " ".repeat(40), "d"));
+        row.push(T("|", "d"));
+        left.push(row);
+      }
+      left.push([T("+" + "-".repeat(40) + "+", "d")]);
+    }
+    var rw = cols - (hasArt ? artW + 3 : 0) - 1;
+    var right = [];
+    right.push([T("jam " + code, "c")]);
+    right.push([T(tfit(p.vid ? (p.title || p.vid) : "Nothing playing", rw), "b")]);
+    right.push([T(tfit(p.artist || "", rw))]);
+    right.push([T("")]);
+    var pos = targetPos(p, relayNow()), dur = p.dur || 0;
+    var bw = Math.max(4, rw - 14), fill = dur ? Math.floor(bw * Math.min(1, pos / dur)) : 0;
+    right.push([T(fmtTime(pos) + " [" + "=".repeat(Math.max(0, fill - 1)) + (fill ? ">" : "") + "-".repeat(bw - fill) + "] " + fmtTime(dur))]);
+    var st = (p.state === "paused" ? "PAUSED" : p.state === "stopped" ? "STOPPED" : "PLAYING");
+    right.push([T(st + "   ", "g"), T(((S && S.host_online) === false ? "host offline   " : "")), T(join.phase === "run" && join.locked ? "in sync" : (listening ? "syncing..." : "not listening"), listening && join.phase === "run" && join.locked ? "g" : "y"),
+                T(v.needed ? "   skip votes " + v.n + "/" + v.needed + (v.mine ? " (yours)" : "") : "")]);
+    var q = (S && S.queue) || [], cur = curIndex();
+    var nx = q[cur + 1];
+    right.push([T(tfit("next: " + (nx ? (nx.title || nx.id) : "(end of queue)"), rw), "d")]);
+    right.push([T(tfit("in the jam: " + ((S && S.members) || []).map(function (m) { return m.name; }).join(", "), rw), "d")]);
+    var n = Math.max(left.length, right.length);
+    for (var i = 0; i < n; i++) {
+      var l = left[i] || [T(" ".repeat(hasArt ? artW : 0))];
+      out.push(hasArt ? l.concat([T("   ")], right[i] || []) : (right[i] || []));
+    }
+    out.push([T("")]);
+    var rows = Math.max(6, Math.floor(window.innerHeight / 18) - n - 6);
+    if (term.showResults && lastResults.length) {
+      out.push([T("Results (j/k move, Enter adds, Esc closes)", "b")]);
+      lastResults.slice(0, rows).forEach(function (it, i) {
+        out.push([T(tfit((i === term.sel ? "> " : "  ") + (i + 1) + " " + (it.title || it.id) + (it.artist ? " - " + it.artist : ""), cols - 1), i === term.sel ? "sel" : "")]);
+      });
+    } else {
+      out.push([T("Up next: " + Math.max(0, q.length - cur - 1) + " track(s)", "b")]);
+      q.slice(cur + 1, cur + 1 + rows).forEach(function (it, i) {
+        out.push([T(tfit("  " + (cur + 2 + i) + " " + (it.title || it.id) + (it.artist ? " - " + it.artist : "") + "   " + (it.by ? "added by " + it.by : ""), cols - 1))]);
+      });
+      waiting.forEach(function (w) { out.push([T(tfit("    " + (w.title || w.id) + "   waiting for host", cols - 1), "d")]); });
+    }
+    if (term.help) {
+      var h = ["Keys", "  space   play / mute", "  n       vote to skip", "  /       search          a   ask the host's AI", "  j k     move in results; Enter adds", "  v       Simple look", "  ?       close this", "Only jam state is shown here, never a real terminal."];
+      out.push([T("")]);
+      out.push([T("+" + "-".repeat(56) + "+", "d")]);
+      h.forEach(function (x) { out.push([T("| ", "d"), T(x.padEnd(55).slice(0, 55)), T("|", "d")]); });
+      out.push([T("+" + "-".repeat(56) + "+", "d")]);
+    }
+    out.push([T("")]);
+    if (term.input !== null) out.push([T((term.kind === "ask" ? "ask> " : "search> "), "c"), T(term.input + "_")]);
+    else if (termNote) out.push([T(termNote, "y")]);
+    else out.push([T("")]);
+    var keys = [["space", "play/mute"], ["n", "skip vote"], ["/", "search"], ["a", "ask"], ["?", "help"], ["v", "simple"]];
+    var foot = [];
+    keys.forEach(function (k) { var sp = T(cols < 60 ? k[0] + " " + k[1].split("/")[0].slice(0, 4) + " " : k[0] + " " + k[1] + "  ", "d k"); sp.push(k[0]); foot.push(sp); });
+    out.push(foot);
+    return out;
+  }
+
+  function renderTerm() {
+    if (look !== "terminal" || !S || $("v-main").hidden) return;
+    var pre = $("term");
+    var probe = pre._cw || (function () { var s = el("span", "", "0000000000"); pre.appendChild(s); var w = s.getBoundingClientRect().width / 10; pre.textContent = ""; return (pre._cw = w || 8); })();
+    var cols = Math.max(40, Math.min(104, Math.floor((pre.parentNode.clientWidth || window.innerWidth) / probe) - 1));
+    loadArt((S.play && S.play.vid) || "");
+    var lines = termLines(cols);
+    pre.textContent = "";
+    lines.forEach(function (line) {
+      line.forEach(function (seg) {
+        var sp = document.createElement("span");
+        sp.textContent = seg[0];
+        var cls = seg[1] || "";
+        if (cls.indexOf("rgb(") === 0) sp.style.color = cls; else if (cls) sp.className = cls;
+        if (seg[2]) sp.onclick = function () { termKey(seg[2] === "space" ? " " : seg[2]); };
+        pre.appendChild(sp);
+      });
+      pre.appendChild(document.createTextNode("\n"));
+    });
+  }
+  setInterval(function () { if (look === "terminal") renderTerm(); }, 500);
+
+  function termKey(k) {
+    termNote = "";
+    if (k === " ") $("b-listen").click();
+    else if (k === "n") $("b-vote").click();
+    else if (k === "/" || k === "a") {
+      term.input = ""; term.kind = k === "a" ? "ask" : "search"; $("tin").value = ""; $("tin").focus();
+    } else if (k === "?") term.help = !term.help;
+    else if (k === "v") { look = "simple"; ls("ytm_jam_look", look); applyLook(); return; }
+    else if (k === "Escape") { term.help = false; term.showResults = false; }
+    else if ((k === "j" || k === "ArrowDown") && lastResults.length) term.sel = Math.min(lastResults.length - 1, term.sel + 1);
+    else if ((k === "k" || k === "ArrowUp") && lastResults.length) term.sel = Math.max(0, term.sel - 1);
+    else if (k === "Enter" && term.showResults && lastResults[term.sel]) {
+      var fake = { textContent: "", disabled: false }, it = lastResults[term.sel];
+      if (S && S.settings && !S.settings.add) termNote = "The host is not taking requests right now";
+      else { addSong(it, fake); termNote = "adding: " + (it.title || it.id); }
+    }
+    renderTerm();
+  }
+  function termInputKey(e) {
+    if (e.key === "Enter") {
+      var text = term.input.trim(); term.input = null; $("tin").blur();
+      if (text) { mode = term.kind; $("q").value = text; go(); termNote = mode === "ask" ? "asking the host's AI..." : "searching..."; }
+      e.preventDefault();
+    } else if (e.key === "Escape") { term.input = null; $("tin").blur(); e.preventDefault(); }
+    renderTerm();
+  }
+  $("tin").oninput = function () { if (term.input !== null) { term.input = $("tin").value.slice(0, 120); renderTerm(); } };
+  $("tin").onkeydown = termInputKey;
+  document.addEventListener("keydown", function (e) {
+    if (look !== "terminal" || $("v-main").hidden || term.input !== null || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target && e.target.tagName === "INPUT") return;
+    var k = e.key;
+    if ([" ", "n", "/", "a", "?", "v", "Escape", "j", "k", "ArrowDown", "ArrowUp", "Enter"].indexOf(k) >= 0) { e.preventDefault(); termKey(k); }
+  });
+  applyLook();
 
   connect();
 })();
